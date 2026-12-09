@@ -1238,7 +1238,7 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease {
   }
   private readonly listeners = new Set<() => void>()
   private readonly telemetry: NatsailTelemetryReporter
-  private readonly controller: ReturnType<typeof createJetStreamProcessorController>
+  private readonly controller: ReturnType<typeof createJetStreamProcessorControllerForRecovery>
 
   constructor(
     private readonly runtime: NatsRuntime,
@@ -1565,7 +1565,10 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease {
   }
 
   recoveryResumeAfter(): number | undefined {
-    return this.recoveryBoundary
+    // A replacement and its rollback can both fail after the delete, before a boundary is recorded.
+    const pending = this.controller.pendingReplacementBoundary()
+    if (pending === undefined) return this.recoveryBoundary
+    return this.recoveryBoundary === undefined ? pending : Math.min(this.recoveryBoundary, pending)
   }
 
   private setRecoveryBoundary(boundary: number): void {
