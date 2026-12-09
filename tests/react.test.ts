@@ -1,11 +1,13 @@
 /** @vitest-environment jsdom */
 
 import { act, createElement, Fragment } from 'react'
+import { createRoot } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   NatsailBatchItemTooLargeError,
   type NatsailBatchPolicy,
+  type NatsailScheduler,
   type NatsRuntime,
 } from '@natsail/core'
 import {
@@ -13,6 +15,7 @@ import {
   useNatsCoreSubscriptionReducer,
   useNatsCoreSubscriptionSelector,
   useNatsJetStreamReducer,
+  useNatsRuntime,
   useNatsRuntimeStatus,
   useNatsSession,
   useNatsSessionSelector,
@@ -46,6 +49,37 @@ function jetStreamDefinition(key: string) {
   const controlled = controllableSource<JetStreamStateSnapshot<number>>()
   const definition = defineSession({ key, contract: 'conversation:v1', source: controlled.source })
   return { controlled, definition }
+}
+
+/** Each lease can finish or fail; leases after the first never become ready, so a restart stays connecting. */
+function restartableDefinition(key: string) {
+  let accept!: (value: JetStreamStateSnapshot<number>) => Promise<void>
+  const leases: Array<{ finish(): void; fail(error: unknown): void }> = []
+  const source: SessionSource<JetStreamStateSnapshot<number>> = (next) => {
+    accept = next
+    let finish!: () => void
+    let fail!: (error: unknown) => void
+    const closed = new Promise<void>((resolve, reject) => {
+      finish = resolve
+      fail = reject
+    })
+    leases.push({ finish, fail })
+    return {
+      ready: leases.length === 1 ? Promise.resolve() : new Promise<void>(() => undefined),
+      closed,
+      close: async () => finish(),
+    }
+  }
+  return {
+    definition: defineSession({ key, contract: 'conversation:v1', source }),
+    deliver: (value: JetStreamStateSnapshot<number>) => accept(value),
+    lease: () => leases.at(-1)!,
+  }
+}
+
+const tenBytesPerItem: NatsailBatchPolicy<JetStreamStateSnapshot<number>> = {
+  maxBytes: 15,
+  sizeOf: (state) => state.data * 10,
 }
 
 function Probe<T>({
@@ -389,4 +423,192 @@ describe('React session adapter', () => {
       await view.sessions.close()
     }
   )
+
+  it('keeps a policy failure fixed until the session key changes or the hook remounts', async () => {
+    const first = jetStreamDefinition('conversation:react-sticky-failure')
+    const second = jetStreamDefinition('conversation:react-sticky-failure-next')
+    let renders = 0
+    let failure: unknown
+
+    function StickyProbe({
+      definition,
+      batchPolicy,
+    }: {
+      definition: typeof first.definition
+      batchPolicy: NatsailBatchPolicy<JetStreamStateSnapshot<number>>
+    }) {
+      renders += 1
+      const snapshot = useNatsJetStreamReducer(definition, {
+        notifications: 'microtask',
+        batchPolicy,
+      })
+      if (snapshot.phase === 'error') failure = snapshot.error
+      return createElement('output', null, `${snapshot.phase}:${snapshot.value?.data}`)
+    }
+    const probe = (
+      definition: typeof first.definition,
+      batchPolicy = tenBytesPerItem,
+      key = 'probe'
+    ) => createElement(StickyProbe, { key, definition, batchPolicy })
+
+    const view = await renderInProvider(probe(first.definition), {
+      sessions: createSessionRegistry({ idleCloseMs: 1_000 }),
+    })
+    await act(async () => {
+      await first.controlled.deliver(live(1))
+      await first.controlled.deliver(live(2))
+    })
+    expect(view.container.textContent).toBe('error:2')
+    const rendersAfterFailure = renders
+    const firstFailure = failure
+    expect(firstFailure).toMatchObject({ name: 'NatsailBatchItemTooLargeError', size: 20 })
+
+    await act(async () => {
+      for (const data of [3, 1, 4]) await first.controlled.deliver(live(data))
+    })
+    expect(view.container.textContent).toBe('error:2')
+    expect(renders).toBe(rendersAfterFailure)
+    expect(failure).toBe(firstFailure)
+
+    await view.render(probe(first.definition, { ...tenBytesPerItem }))
+    expect(view.container.textContent).toBe('error:2')
+
+    await view.render(probe(first.definition, tenBytesPerItem, 'remounted'))
+    expect(view.container.textContent).toBe('live:4')
+
+    await view.render(probe(second.definition, tenBytesPerItem, 'remounted'))
+    await act(async () => second.controlled.deliver(live(1)))
+    expect(view.container.textContent).toBe('live:1')
+
+    await view.unmount()
+    await view.sessions.close()
+  })
+
+  it.each([
+    ['fails', (source: ReturnType<typeof restartableDefinition>) => source.lease().fail(new Error('source failed')), 'error:2'],
+    ['closes', (source: ReturnType<typeof restartableDefinition>) => source.lease().finish(), 'closed:2'],
+  ] as const)(
+    'renders the session phase at once when the session %s with a coalesced live state pending',
+    async (_case, transition, expected) => {
+      vi.useFakeTimers()
+      const source = restartableDefinition(`conversation:react-transition-${_case}`)
+
+      function TransitionProbe() {
+        const snapshot = useNatsJetStreamReducer(source.definition)
+        return createElement('output', null, `${snapshot.phase}:${snapshot.value?.data}`)
+      }
+
+      const view = await renderInProvider(createElement(TransitionProbe))
+      await act(async () => {
+        await source.deliver(live(1))
+        await source.deliver(live(2))
+      })
+      expect(view.container.textContent).toBe('live:1')
+
+      await act(async () => {
+        transition(source)
+        await Promise.resolve()
+      })
+      expect(view.container.textContent).toBe(expected)
+
+      await view.unmount()
+      await view.sessions.close()
+    }
+  )
+
+  it('renders a restart at once with a coalesced live state pending', async () => {
+    vi.useFakeTimers()
+    const source = restartableDefinition('conversation:react-transition-restart')
+
+    function TransitionProbe() {
+      const snapshot = useNatsJetStreamReducer(source.definition)
+      return createElement('output', null, `${snapshot.phase}:${snapshot.value?.data}`)
+    }
+
+    const view = await renderInProvider(createElement(TransitionProbe))
+    await act(async () => {
+      await source.deliver(live(1))
+      await source.deliver(live(2))
+    })
+    await act(async () => {
+      void view.sessions.restart(source.definition.key)
+      await Promise.resolve()
+    })
+    expect(view.container.textContent).toBe('connecting:2')
+
+    await view.unmount()
+    await view.sessions.close()
+  })
+
+  it('closes cleanly after a first live state larger than maxBytes', async () => {
+    const source = restartableDefinition('conversation:react-oversized-first-live')
+
+    function ClosingProbe() {
+      const snapshot = useNatsJetStreamReducer(source.definition, {
+        notifications: 'microtask',
+        batchPolicy: tenBytesPerItem,
+      })
+      return createElement('output', null, `${snapshot.phase}:${snapshot.value?.data}`)
+    }
+
+    const view = await renderInProvider(createElement(ClosingProbe))
+    await act(async () => source.deliver(live(2)))
+    expect(view.container.textContent).toBe('live:2')
+
+    await act(async () => {
+      source.lease().finish()
+      await Promise.resolve()
+    })
+    expect(view.container.textContent).toBe('closed:2')
+
+    await view.unmount()
+    await view.sessions.close()
+  })
+
+  it('keeps scheduling after a custom scheduler runs its task synchronously', async () => {
+    const { controlled, definition } = jetStreamDefinition('conversation:react-sync-scheduler')
+    const scheduler: NatsailScheduler = {
+      now: () => 0,
+      schedule: (task) => {
+        task()
+        return { cancel: () => undefined }
+      },
+      yield: async () => undefined,
+    }
+    const batchPolicy = { maxWaitMs: 5 }
+
+    function SyncProbe() {
+      const snapshot = useNatsJetStreamReducer(definition, { batchPolicy, scheduler })
+      return createElement('output', null, String(snapshot.value?.data))
+    }
+
+    const view = await renderInProvider(createElement(SyncProbe))
+    for (const data of [1, 2, 3, 4]) {
+      await act(async () => controlled.deliver(live(data)))
+      expect(view.container.textContent).toBe(String(data))
+    }
+
+    await view.unmount()
+    await view.sessions.close()
+  })
+
+  it('returns the provider runtime and rejects use outside a provider', async () => {
+    const runtime = runtimeStub()
+    let seen: NatsRuntime | undefined
+
+    function RuntimeProbe() {
+      seen = useNatsRuntime()
+      return null
+    }
+
+    const view = await renderInProvider(createElement(RuntimeProbe), { runtime })
+    expect(seen).toBe(runtime)
+    await view.unmount()
+
+    const root = createRoot(document.createElement('div'))
+    await expect(act(async () => root.render(createElement(RuntimeProbe)))).rejects.toThrow(
+      'This hook requires a NatsProvider'
+    )
+    await act(async () => root.unmount())
+  })
 })

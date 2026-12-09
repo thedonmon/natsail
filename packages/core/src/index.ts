@@ -402,18 +402,20 @@ function defineNatsailWorkBudget(budget: NatsailWorkBudget): Readonly<NatsailWor
 export interface NatsailBatchWindow<T> {
   /**
    * Measures and counts one value. `flush-then-append` means the caller must
-   * flush the values it already holds before storing this one; the reset that
-   * flush performs keeps this value counted. Throws `TypeError` for an invalid
-   * `sizeOf` result and `NatsailBatchItemTooLargeError` above `maxBytes`,
-   * without counting the value.
+   * flush the values it already holds before storing this one; the `reset()`
+   * that flush performs keeps this value counted. Throws `TypeError` for an
+   * invalid `sizeOf` result and `NatsailBatchItemTooLargeError` above
+   * `maxBytes`, without counting the value.
    */
   admit(value: T): 'append' | 'flush-then-append'
   /** The bound the counted values reached, or undefined while the batch has room. */
   full(): 'count' | 'bytes' | undefined
   /** Number of values counted since the last reset. */
   pending(): number
-  /** Starts the next batch after a flush, or clears the batch on cancel. */
+  /** Starts the next batch after a flush, keeping a value admitted with `flush-then-append`. */
   reset(): void
+  /** Drops every counted value, including one admitted with `flush-then-append`. */
+  clear(): void
 }
 
 /** Creates the shared count/byte rule used by every NATSail batching adapter. */
@@ -452,6 +454,11 @@ export function createNatsailBatchWindow<T>(
     reset: () => {
       items = carried === undefined ? 0 : 1
       bytes = carried ?? 0
+      carried = undefined
+    },
+    clear: () => {
+      items = 0
+      bytes = 0
       carried = undefined
     },
   }
@@ -608,7 +615,7 @@ export function createNatsailBatcher<T>(
       const error = new NatsailBatchCancelledError()
       for (const entry of pending) entry.reject(error)
       pending = []
-      window.reset()
+      window.clear()
     },
   }
 }

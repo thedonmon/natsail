@@ -11,6 +11,7 @@ import {
 import {
   batchWithPolicy,
   observeNatsCoreSubscription,
+  observeNatsJetStreamReducer,
   observeNatsJetStreamState,
   observeNatsRuntimeEvents,
   observeNatsRuntimeStatus,
@@ -199,6 +200,42 @@ describe('RxJS session adapter', () => {
     expect(types).toEqual(expect.arrayContaining(['opened', 'retained', 'released', 'closed']))
     subscription.unsubscribe()
     await registry.close()
+  })
+
+  it('emits reduced JetStream session snapshots and completes when the session closes', async () => {
+    const registry = createSessionRegistry()
+    const controlled = controllableSource<JetStreamStateSnapshot<number>>()
+    const definition = defineSession({
+      key: 'conversation:rxjs-reducer-snapshots',
+      contract: 'conversation:v1',
+      source: controlled.source,
+    })
+    const snapshots: Array<{ phase: string; state: string | undefined }> = []
+    let completions = 0
+    observeNatsJetStreamReducer(registry, definition).subscribe({
+      next: (snapshot) => snapshots.push({ phase: snapshot.phase, state: snapshot.value?.phase }),
+      complete: () => {
+        completions += 1
+      },
+    })
+    await Promise.resolve()
+
+    await controlled.deliver({
+      phase: 'live',
+      data: 1,
+      restarts: 0,
+      replay: { delivered: 1, remaining: 0 },
+    })
+    controlled.finish()
+    await vi.waitFor(() => expect(completions).toBe(1))
+
+    expect(snapshots).toEqual([
+      { phase: 'connecting' },
+      { phase: 'live' },
+      { phase: 'live', state: 'live' },
+      { phase: 'closed', state: 'live' },
+    ])
+    expect(registry.inspect().activeSessions).toBe(0)
   })
 
   it('emits each reduced JetStream value once without session lifecycle duplicates', async () => {

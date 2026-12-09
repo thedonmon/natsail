@@ -80,7 +80,7 @@ function createPolicyBuffer<T>(
     cancel: () => {
       cancelled = true
       cancelTimer()
-      window.reset()
+      window.clear()
     },
   }
 }
