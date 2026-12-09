@@ -8,7 +8,11 @@ import type {
   NatsRuntimeEvent,
   NatsRuntimeStatusEvent,
 } from '@natsail/core'
-import { defineNatsailBatchPolicy, NatsailBatchItemTooLargeError } from '@natsail/core'
+import {
+  classifyStateNotification,
+  createNatsailBatchWindow,
+  defineNatsailBatchPolicy,
+} from '@natsail/core'
 import {
   createJetStreamSessionSource,
   type JetStreamDelivery,
@@ -38,8 +42,7 @@ function createPolicyBuffer<T>(
   scheduler: SchedulerLike,
   sink: { store(value: T): void; emit(): void }
 ): PolicyBuffer<T> {
-  let pendingItems = 0
-  let pendingBytes = 0
+  const window = createNatsailBatchWindow(policy)
   let timer: Subscription | undefined
   let cancelled = false
 
@@ -49,34 +52,20 @@ function createPolicyBuffer<T>(
   }
   const flush = () => {
     cancelTimer()
-    if (pendingItems === 0) return
-    pendingItems = 0
-    pendingBytes = 0
+    if (window.pending() === 0) return
+    window.reset()
     sink.emit()
   }
 
   return {
     add: (value) => {
-      let size = 0
-      if (policy.maxBytes !== undefined) {
-        size = policy.sizeOf!(value)
-        if (!Number.isFinite(size) || size < 0) {
-          throw new TypeError('NATSail batch sizeOf must return a finite non-negative number')
-        }
-        if (size > policy.maxBytes) throw new NatsailBatchItemTooLargeError(size, policy.maxBytes)
-        if (pendingItems > 0 && pendingBytes + size > policy.maxBytes) {
-          flush()
-          // A downstream operator may have unsubscribed during the flush.
-          if (cancelled) return
-        }
+      if (window.admit(value) === 'flush-then-append') {
+        flush()
+        // A downstream operator may have unsubscribed during the flush.
+        if (cancelled) return
       }
       sink.store(value)
-      pendingItems += 1
-      pendingBytes += size
-      if (
-        (policy.maxItems !== undefined && pendingItems >= policy.maxItems) ||
-        (policy.maxBytes !== undefined && pendingBytes >= policy.maxBytes)
-      ) {
+      if (window.full()) {
         flush()
       } else if (timer === undefined && policy.maxWaitMs !== undefined) {
         let ranSynchronously = false
@@ -91,8 +80,7 @@ function createPolicyBuffer<T>(
     cancel: () => {
       cancelled = true
       cancelTimer()
-      pendingItems = 0
-      pendingBytes = 0
+      window.reset()
     },
   }
 }
@@ -293,7 +281,7 @@ export function observeNatsJetStreamState<State>(
   const scheduler = options.scheduler ?? asyncScheduler
 
   return new Observable((subscriber) => {
-    let seenLive = false
+    let previousPhase: string | undefined
     let latest: JetStreamStateSnapshot<State> | undefined
     const buffer = createPolicyBuffer(policy, scheduler, {
       store: (value) => (latest = value),
@@ -301,14 +289,10 @@ export function observeNatsJetStreamState<State>(
     })
     const source = values.subscribe({
       next: (value) => {
-        if (value.phase !== 'live') {
+        const notification = classifyStateNotification(previousPhase, value.phase)
+        previousPhase = value.phase
+        if (notification === 'immediate') {
           buffer.flush()
-          seenLive = false
-          subscriber.next(value)
-          return
-        }
-        if (!seenLive) {
-          seenLive = true
           subscriber.next(value)
           return
         }

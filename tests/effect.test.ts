@@ -537,6 +537,46 @@ describe('Effect adapter', () => {
     expect(controlled.close).toHaveBeenCalledOnce()
   })
 
+  it('drops a pending live state when the shared session fails', async () => {
+    const controlled = controllableSource<JetStreamStateSnapshot<number>>()
+    const sessions = createSessionRegistry()
+    const definition = defineSession({
+      key: 'conversation:effect-jetstream-failure',
+      contract: 'conversation:v1',
+      source: controlled.source,
+    })
+    const service = makeNatsail({ runtime: runtimeStub(), sessions })
+    const seen: number[] = []
+    const fiber = Effect.runFork(
+      service.jetStreamStates(definition, { liveBatchWithin: '1 minute' }).pipe(
+        Stream.runForEach((state) => Effect.sync(() => seen.push(state.data))),
+        Effect.flip
+      )
+    )
+
+    await vi.waitFor(() => expect(sessions.inspect().activeSessions).toBe(1))
+    await controlled.deliver({
+      phase: 'live',
+      data: 1,
+      restarts: 0,
+      replay: { delivered: 1, remaining: 0 },
+    })
+    await controlled.deliver({
+      phase: 'live',
+      data: 2,
+      restarts: 0,
+      replay: { delivered: 1, remaining: 0 },
+    })
+    const cause = new Error('source failed')
+    controlled.fail(cause)
+
+    const error = await Effect.runPromise(Fiber.join(fiber))
+    expect(seen).toEqual([1])
+    expect(error).toBeInstanceOf(NatsailSessionError)
+    expect(error).toMatchObject({ key: definition.key, stage: 'source', cause })
+    expect(sessions.inspect().activeSessions).toBe(0)
+  })
+
   it.each([
     [
       'subject bufferSize',

@@ -74,7 +74,9 @@ NATSail stops with a `retention-gap` error when stream retention removes require
 
 `defineReducingJetStreamSession()` folds the initial replay without publishing partial application state. It publishes one complete snapshot at catch-up, then publishes serially reduced live state.
 
-React selectors and RxJS state Observables can coalesce live notifications. Every delivery still reaches the reducer in stream order.
+React selectors, RxJS state Observables, and Effect state Streams can coalesce live notifications. Every delivery still reaches the reducer in stream order. Phase changes and the first live state go out right away. RxJS and Effect drop a pending live state when the session fails and emit it when the session completes.
+
+A shared session isolates its observers. A listener that throws is reported as a `listener-failed` registry event; it does not reject the source delivery or change the session phase for other observers.
 
 Effect materialization reduces bounded replay batches and supports bounded live queues. Effect owns downstream demand and structured interruption.
 
