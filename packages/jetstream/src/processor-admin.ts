@@ -678,12 +678,16 @@ function deliverySequenceAfter(boundary: number): number {
   return boundary + 1
 }
 
-function rollbackConfigAtBoundary(config: ConsumerConfig, boundary: number): ConsumerConfig {
+/** Restores the replaced consumer: unchanged when its own start is the boundary, else marked. */
+function rollbackConfigAtBoundary(info: ConsumerInfo, boundary: number): ConsumerConfig {
+  const config = info.config
+  if (config.deliver_policy !== DeliverPolicy.New && startBoundary(info) === boundary) return config
   const { opt_start_seq: _startSequence, opt_start_time: _startTime, ...retained } = config
   return {
     ...retained,
     deliver_policy: DeliverPolicy.StartSequence,
     opt_start_seq: deliverySequenceAfter(boundary),
+    metadata: { ...config.metadata, [resumeAfterMetadataKey]: String(boundary) },
   }
 }
 
@@ -910,6 +914,18 @@ class ProcessorController implements JetStreamProcessorController {
     this.desiredStart = start
   }
 
+  /**
+   * Bounds a replacement boundary: never past this processor's recovery boundary, which would skip
+   * work it has not processed, and never before the configured start, which config excludes. The
+   * result is either the configured boundary or one `recoveredStart` adopts.
+   */
+  private boundedBoundary(boundary: number): number {
+    const resumeAfter = this.context.resumeAfter
+    const configured = configuredBoundary(this.options.start)
+    const capped = resumeAfter === undefined ? boundary : Math.min(boundary, resumeAfter)
+    return configured === undefined ? capped : Math.max(capped, configured)
+  }
+
   /** The start a consumer recreated after `boundary` uses: the configured start when they coincide. */
   private startAfter(boundary: number): JetStreamProcessorStart {
     return boundary === configuredBoundary(this.options.start)
@@ -977,10 +993,11 @@ class ProcessorController implements JetStreamProcessorController {
       if (this.options.consumer.mode === 'bind') {
         return this.rejected(policy, 'missing', [], ['durableName'])
       }
-      const boundary =
+      const recorded =
         this.options.consumer.mode === 'owned'
           ? (this.replacementBoundary ?? this.context.resumeAfter)
           : undefined
+      const boundary = recorded === undefined ? undefined : this.boundedBoundary(recorded)
       const deliveryBoundary = boundary === undefined ? undefined : deliverySequenceAfter(boundary)
       const start = boundary === undefined ? this.options.start : this.startAfter(boundary)
       await consumers.add(
@@ -1028,13 +1045,14 @@ class ProcessorController implements JetStreamProcessorController {
       if (this.options.consumer.mode !== 'owned' || policy !== 'recreate-owned') {
         return this.rejected(policy, 'drift', drift.editable, drift.immutable, before)
       }
-      const boundary = recoveryBoundary(beforeInfo)
-      if (boundary === undefined) {
+      const consumerBoundary = recoveryBoundary(beforeInfo)
+      if (consumerBoundary === undefined) {
         throw new JetStreamProcessorConfigurationError(
           'reconciliation-rejected',
           'The JetStream consumer has no safe recovery boundary; refusing unsafe recreation'
         )
       }
+      const boundary = this.boundedBoundary(consumerBoundary)
       const deliveryBoundary = deliverySequenceAfter(boundary)
       const replacementStart = this.startAfter(boundary)
       await consumers.delete(this.options.stream, this.options.consumer.name)
@@ -1048,7 +1066,7 @@ class ProcessorController implements JetStreamProcessorController {
         try {
           rollbackInfo = await consumers.add(
             this.options.stream,
-            rollbackConfigAtBoundary(beforeInfo.config, boundary)
+            rollbackConfigAtBoundary(beforeInfo, boundary)
           )
         } catch (rollbackError) {
           this.active = undefined

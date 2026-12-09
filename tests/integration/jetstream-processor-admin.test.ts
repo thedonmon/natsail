@@ -332,8 +332,10 @@ describe('durable JetStream processor administration', () => {
     await lease.close()
   }, 20_000)
 
-  it('refuses to recreate a delivered start:new consumer that has no acknowledgement boundary', async () => {
-    const { client, consumer, controller, manager, stream, subject } = await fixture(
+  it.each([undefined, 0])(
+    'refuses to recreate a delivered start:new consumer that has no acknowledgement boundary (resumeAfter %s)',
+    async (resumeAfter) => {
+    const { client, consumer, controller, manager, runtime, stream, subject } = await fixture(
       'admin-unsafe-boundary'
     )
     await expect(controller('owned', { start: 'new' }).reconcile()).resolves.toMatchObject({
@@ -344,7 +346,17 @@ describe('durable JetStream processor administration', () => {
     expect(delivery).not.toBeNull()
     const before = await manager.consumers.info(stream, consumer)
 
-    await expect(controller('owned').reconcile()).rejects.toMatchObject({
+    const options: JetStreamProcessorAdminOptions = {
+      stream,
+      consumer: { mode: 'owned', name: consumer },
+      filter: subject,
+      start: 'all',
+    }
+    const recreator =
+      resumeAfter === undefined
+        ? controller('owned')
+        : createJetStreamProcessorControllerForRecovery(runtime, options, resumeAfter)
+    await expect(recreator.reconcile()).rejects.toMatchObject({
       code: 'reconciliation-rejected',
     })
     const after = await manager.consumers.info(stream, consumer)
@@ -848,6 +860,193 @@ describe('durable JetStream processor administration', () => {
         status: 'unchanged',
       })
       expect((await manager.consumers.info(stream, consumer)).created).toBe(recreated.created)
+    }
+  )
+
+  /** Replaces the owned consumer with an unmarked one that starts at `startSequence`. */
+  async function moveOwnedConsumer(
+    fx: Awaited<ReturnType<typeof fixture>>,
+    startSequence: number
+  ) {
+    await fx.manager.consumers.delete(fx.stream, fx.consumer)
+    await fx.manager.consumers.add(fx.stream, {
+      durable_name: fx.consumer,
+      ack_policy: AckPolicy.Explicit,
+      deliver_policy: DeliverPolicy.StartSequence,
+      opt_start_seq: startSequence,
+      replay_policy: ReplayPolicy.Instant,
+      filter_subject: fx.subject,
+      metadata: ownerMetadata,
+    })
+  }
+
+  function recovering(
+    fx: Awaited<ReturnType<typeof fixture>>,
+    resumeAfter: number,
+    patch: AdminPatch = {}
+  ) {
+    return createJetStreamProcessorControllerForRecovery(
+      fx.runtime,
+      {
+        stream: fx.stream,
+        consumer: { mode: 'owned', name: fx.consumer },
+        filter: fx.subject,
+        start: 'all',
+        ...patch,
+      },
+      resumeAfter
+    )
+  }
+
+  it('recreates a moved consumer no later than the processor recovery boundary', async () => {
+    const fx = await fixture('admin-cap-boundary')
+    const { client, consumer, controller, manager, stream, subject } = fx
+    await expect(controller('owned').reconcile()).resolves.toMatchObject({ status: 'created' })
+    for (let value = 1; value <= 20; value += 1) await client.publish(subject, String(value))
+    const original = await client.consumers.get(stream, consumer)
+    for (let value = 1; value <= 10; value += 1) {
+      await (await original.next({ expires: 1_000 }))!.ackAck()
+    }
+    await moveOwnedConsumer(fx, 15)
+
+    const recreator = recovering(fx, 10)
+    await expect(recreator.reconcile()).resolves.toMatchObject({
+      status: 'recreated',
+      deliveryBoundary: 11,
+    })
+    expect((await manager.consumers.info(stream, consumer)).config.opt_start_seq).toBe(11)
+    const recreated = await client.consumers.get(stream, consumer)
+    const received: number[] = []
+    for (let index = 0; index < 4; index += 1) {
+      const message = await recreated.next({ expires: 1_000 })
+      received.push(message!.seq)
+      await message!.ackAck()
+    }
+    expect(received).toEqual([11, 12, 13, 14])
+    await expect(recovering(fx, 10).reconcile()).resolves.toMatchObject({ status: 'unchanged' })
+  })
+
+  it('recreates a moved consumer from the start when the recovery boundary is 0', async () => {
+    const fx = await fixture('admin-zero-boundary')
+    await expect(fx.controller('owned').reconcile()).resolves.toMatchObject({ status: 'created' })
+    for (let value = 1; value <= 6; value += 1) await fx.client.publish(fx.subject, String(value))
+    await moveOwnedConsumer(fx, 5)
+
+    await expect(recovering(fx, 0).reconcile()).resolves.toMatchObject({
+      status: 'recreated',
+      deliveryBoundary: 1,
+    })
+    const recreated = await fx.manager.consumers.info(fx.stream, fx.consumer)
+    expect(recreated.config.deliver_policy).toBe(DeliverPolicy.All)
+    await expect(recovering(fx, 0).reconcile()).resolves.toMatchObject({ status: 'unchanged' })
+    expect((await fx.manager.consumers.info(fx.stream, fx.consumer)).created).toBe(recreated.created)
+  })
+
+  it.each([
+    ['an unacknowledged consumer', 0],
+    ['a consumer acknowledged through 2', 2],
+  ] as const)(
+    'recreates %s below the configured start at the configured start without churn',
+    async (_name, acknowledged) => {
+      const fx = await fixture('admin-floor-boundary')
+      const { client, consumer, controller, manager, stream, subject } = fx
+      await expect(controller('owned').reconcile()).resolves.toMatchObject({ status: 'created' })
+      for (let value = 1; value <= 6; value += 1) await client.publish(subject, String(value))
+      const original = await client.consumers.get(stream, consumer)
+      for (let index = 0; index < acknowledged; index += 1) {
+        await (await original.next({ expires: 1_000 }))!.ackAck()
+      }
+
+      await expect(controller('owned', { start: { after: 4 } }).reconcile()).resolves.toMatchObject({
+        status: 'recreated',
+        deliveryBoundary: 5,
+      })
+      const recreated = await manager.consumers.info(stream, consumer)
+      expect(recreated.config.opt_start_seq).toBe(5)
+      await expect(controller('owned', { start: { after: 4 } }).reconcile()).resolves.toMatchObject({
+        status: 'unchanged',
+      })
+      expect((await manager.consumers.info(stream, consumer)).created).toBe(recreated.created)
+    }
+  )
+
+  it.each(['missing', 'moved'] as const)(
+    'lets the configured start win over a lower recovery boundary for a %s consumer',
+    async (state) => {
+      const fx = await fixture('admin-config-wins')
+      if (state === 'moved') {
+        await expect(fx.controller('owned', { start: { after: 10 } }).reconcile()).resolves.toMatchObject({
+          status: 'created',
+        })
+        await moveOwnedConsumer(fx, 20)
+      }
+
+      await expect(recovering(fx, 5, { start: { after: 10 } }).reconcile()).resolves.toMatchObject({
+        status: state === 'missing' ? 'created' : 'recreated',
+      })
+      const recreated = await fx.manager.consumers.info(fx.stream, fx.consumer)
+      expect(recreated.config.opt_start_seq).toBe(11)
+      await expect(recovering(fx, 5, { start: { after: 10 } }).reconcile()).resolves.toMatchObject({
+        status: 'unchanged',
+      })
+      expect((await fx.manager.consumers.info(fx.stream, fx.consumer)).created).toBe(recreated.created)
+    }
+  )
+
+  it('converges when two recovering controllers with different boundaries reconcile together', async () => {
+    const fx = await fixture('admin-concurrent-boundaries')
+    await expect(fx.controller('owned').reconcile()).resolves.toMatchObject({ status: 'created' })
+    for (let value = 1; value <= 20; value += 1) await fx.client.publish(fx.subject, String(value))
+    await moveOwnedConsumer(fx, 15)
+    const lower = recovering(fx, 5)
+    const higher = recovering(fx, 10)
+
+    await Promise.allSettled([lower.reconcile(), higher.reconcile()])
+    await lower.reconcile()
+    await higher.reconcile()
+    const settled = await fx.manager.consumers.info(fx.stream, fx.consumer)
+    expect(settled.config.opt_start_seq).toBe(6)
+    await expect(lower.reconcile()).resolves.toMatchObject({ status: 'unchanged' })
+    await expect(higher.reconcile()).resolves.toMatchObject({ status: 'unchanged' })
+    expect((await fx.manager.consumers.info(fx.stream, fx.consumer)).created).toBe(settled.created)
+  })
+
+  it.each([
+    ['new', 'new', 0],
+    ['all at boundary 0', 'all', 0],
+    ['all with acknowledgements', 'all', 2],
+  ] as const)(
+    'rolls a failed replacement back to a consumer the original %s config accepts',
+    async (_name, start, acknowledged) => {
+      const fx = await fixture('admin-rollback-accepted')
+      const { client, consumer, controller, manager, runtimeConnection, stream, subject } = fx
+      for (let value = 1; value <= 3; value += 1) await client.publish(subject, String(value))
+      await expect(controller('owned', { start }).reconcile()).resolves.toMatchObject({
+        status: 'created',
+      })
+      const original = await client.consumers.get(stream, consumer)
+      for (let index = 0; index < acknowledged; index += 1) {
+        await (await original.next({ expires: 1_000 }))!.ackAck()
+      }
+      const fired = beforeRequest(
+        runtimeConnection,
+        `$JS.API.CONSUMER.CREATE.${stream}.${consumer}`,
+        async () => {
+          throw new Error('injected replacement failure')
+        }
+      )
+
+      await expect(
+        controller('owned', { start, memoryStorage: true }).reconcile()
+      ).rejects.toThrow('injected replacement failure')
+      expect(fired()).toBe(1)
+      const restored = await manager.consumers.info(stream, consumer)
+      if (start === 'all' && acknowledged === 0) {
+        expect(restored.config.deliver_policy).toBe(DeliverPolicy.All)
+      }
+      await expect(
+        controller('owned', { start, driftPolicy: 'error' }).reconcile()
+      ).resolves.toMatchObject({ status: 'unchanged' })
     }
   )
 

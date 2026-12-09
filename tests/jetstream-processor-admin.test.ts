@@ -100,6 +100,8 @@ describe('JetStream processor administration', () => {
     [{ ackSamplePercent: 101 }, 'ackSamplePercent'],
     [{ replicas: 0 }, 'replicas'],
     [{ metadata: { _nats_internal: 'no' } }, 'metadata'],
+    [{ metadata: { 'natsail.io/processor-owner': 'natsail' } }, 'metadata'],
+    [{ metadata: { 'natsail.io/processor-resume-after': '1' } }, 'metadata'],
     [{ driftPolicy: 'recreate-owned' }, 'cannot use driftPolicy recreate-owned'],
     [{ start: 'latest' }, 'start must be all, new, or an after sequence'],
     [{ consumer: { mode: 'adopt', name: 'processor' } }, 'consumer.mode'],
