@@ -165,6 +165,15 @@ This distinction follows the [NATS drain and shutdown guide](https://docs.nats.i
 
 `maxBufferedEvents` bounds each runtime-event iterator (default 256). Slow iterators lose oldest events and receive an `event-buffer-overflow` diagnostic before retained events. `runtime.inspect()` supplies current state.
 
+## Bounded subscriptions
+
+By default, Core subscriptions deliver through the nats.js iterator with no application queue cap. Set `maxPending` to buffer at most that many unread messages in an O(1) ring buffer and choose what happens when a slow handler falls behind:
+
+- `overflow: 'close'` (the default when `maxPending` is set) unsubscribes, clears pending messages, reports a `'core-subscription-overflow'` diagnostic and `'natsail.buffer.signals'` counter, and rejects `lease.closed` with `NatsSubscriptionOverflowError` (`code: 'core-subscription-overflow'`).
+- `overflow: 'drop-oldest'` overwrites the oldest unread message so the newest `maxPending` messages arrive in order, reports `'core-subscription-overflow'` once per overflow episode, and records `'natsail.buffer.signals'`.
+
+`maxPending` counts against `limits.maxBufferedMessages`; exceeding the limit throws `NatsRuntimeLimitError` synchronously before subscribing, and closing or failing the subscription releases the reservation. Call `lease.inspect()` on any `CoreSubscriptionLease` to read `{ pending, dropped }`. Graceful `lease.close()` and `runtime.close()` drain buffered messages in the ring buffer before completing, while explicit `AbortSignal` cancellation or shutdown-timeout expiry clears pending messages immediately.
+
 See the [production guide](https://github.com/thedonmon/natsail/blob/main/docs/PRODUCTION.md) for supported versions, worker tuning, and deployment checks.
 
 ## License

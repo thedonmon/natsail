@@ -39,7 +39,7 @@ No JavaScript library can stop arbitrary application code that ignores cancellat
 
 Each `runtime.events` iterator retains at most `maxBufferedEvents` events, default 256. A slow iterator loses the oldest events and receives `event-buffer-overflow` with a dropped count before the retained events. Use `runtime.inspect()` to recover current state. Close abandoned iterators with `return()` or exit their `for await` loop.
 
-JetStream pull budgets reserve capacity; they are not a cap on total JavaScript heap. Core NATS transport queues, decoded objects, framework queues, and application state need their own limits. A slow Core subscriber cannot backpressure the publisher reliably; choose JetStream when dropping live traffic is unacceptable.
+JetStream pull budgets reserve capacity; they are not a cap on total JavaScript heap. Core NATS transport queues, decoded objects, framework queues, and application state need their own limits. Configure `maxPending` and `overflow` (`'close'` by default, or `'drop-oldest'`) on `runtime.subscribe()` to bound per-subscription unread messages against `limits.maxBufferedMessages` and surface overflow diagnostics (`'core-subscription-overflow'`) and telemetry (`'natsail.buffer.signals'`). A slow Core subscriber cannot backpressure the publisher reliably; choose JetStream when dropping live traffic is unacceptable.
 
 ## Durable worker recipe
 
