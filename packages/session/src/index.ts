@@ -81,6 +81,8 @@ export type SessionRegistryEventType =
   | 'restarting'
   | 'updated'
   | 'closed'
+  /** A snapshot listener threw. Other listeners and the source are unaffected. */
+  | 'listener-failed'
 
 export interface SessionRegistryEvent {
   readonly type: SessionRegistryEventType
@@ -91,6 +93,7 @@ export interface SessionRegistryEvent {
   readonly references: number
   readonly revision: number
   readonly valueRevision: number
+  /** The session error, or the listener's error for `listener-failed`. */
   readonly error?: unknown
 }
 
@@ -379,11 +382,16 @@ class SharedSession<T> {
     }
     this.report('updated')
     for (const listener of this.listeners) {
-      listener()
+      try {
+        listener()
+      } catch (error) {
+        this.report('listener-failed', error)
+      }
     }
   }
 
-  private report(type: SessionRegistryEventType): void {
+  private report(type: SessionRegistryEventType, listenerError?: unknown): void {
+    const error = type === 'listener-failed' ? listenerError : this.snapshot.error
     this.emit({
       type,
       key: this.key,
@@ -393,7 +401,7 @@ class SharedSession<T> {
       references: this.references,
       revision: this.snapshot.revision,
       valueRevision: this.snapshot.valueRevision,
-      ...(this.snapshot.error === undefined ? {} : { error: this.snapshot.error }),
+      ...(error === undefined ? {} : { error }),
     })
   }
 
@@ -480,11 +488,12 @@ class SessionEventStream implements AsyncIterable<SessionRegistryEvent> {
       if (subscriber.waiting) {
         subscriber.waiting.resolve({ done: false, value: event })
         subscriber.waiting = undefined
-      } else if (event.type === 'updated') {
+      } else if (event.type === 'updated' || event.type === 'listener-failed') {
+        // Data-driven events keep only the latest per key so an unread iterator stays bounded.
         let existing = -1
         for (let index = subscriber.queue.length - 1; index >= 0; index -= 1) {
           const queued = subscriber.queue[index]!
-          if (queued.type === 'updated' && queued.key === event.key) {
+          if (queued.type === event.type && queued.key === event.key) {
             existing = index
             break
           }
