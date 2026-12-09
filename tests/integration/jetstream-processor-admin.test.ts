@@ -20,9 +20,13 @@ import {
   type JetStreamProcessorImmutableField,
 } from '@natsail/jetstream'
 
+import { createJetStreamProcessorControllerForRecovery } from '../../packages/jetstream/src/processor-admin.js'
 import { connectToTestNats, uniqueSubject } from './helpers.js'
 
 type AdminPatch = Partial<Omit<JetStreamProcessorAdminOptions, 'stream' | 'consumer'>>
+
+const ownerMetadata = { 'natsail.io/processor-owner': 'natsail' }
+const resumeAfterMetadataKey = 'natsail.io/processor-resume-after'
 
 describe('durable JetStream processor administration', () => {
   const closeAfterTest: Array<() => Promise<void>> = []
@@ -493,6 +497,8 @@ describe('durable JetStream processor administration', () => {
 
       if (deletion === 'controller delete') {
         await expect(owned.delete()).resolves.toEqual({ status: 'deleted' })
+        expect(owned.inspect().desired).toMatchObject({ deliverPolicy: DeliverPolicy.New })
+        expect(owned.inspect().desired).not.toHaveProperty('startSequence')
       } else {
         await manager.consumers.delete(stream, consumer)
       }
@@ -588,7 +594,14 @@ describe('durable JetStream processor administration', () => {
       metadata,
     }
     const controller = createJetStreamProcessorController(runtime, options)
-    await expect(controller.reconcile()).resolves.toMatchObject({ status: 'created' })
+    const created = await controller.reconcile()
+    expect(created).toMatchObject({ status: 'created' })
+    ;(created.after!.filters as string[]).push(other)
+    ;(created.editableDrift as string[]).push('maxAckPending')
+    expect(controller.inspect().lastReconciliation).toMatchObject({
+      editableDrift: [],
+      after: { filters: [subject] },
+    })
     const before = await manager.consumers.info(stream, consumer)
 
     options.maxAckPending = 50
@@ -673,6 +686,170 @@ describe('durable JetStream processor administration', () => {
     const delivery = await (await client.consumers.get(stream, consumer)).next({ expires: 1_000 })
     expect(delivery?.seq).toBe(pending.seq)
   })
+
+  it.each<
+    [
+      string,
+      JetStreamProcessorAdminOptions['start'],
+      number | undefined,
+      number,
+      string | undefined,
+      'unchanged' | 'rejected',
+    ]
+  >([
+    ['a recovering start:new processor past its resume boundary', 'new', 10, 500, '499', 'rejected'],
+    ['a fresh start:new controller on an unmarked consumer', 'new', undefined, 1, undefined, 'rejected'],
+    ['a recovering start after 100 below its configured start', { after: 100 }, 105, 1, '0', 'rejected'],
+    ['a recovering start:all processor on an operator replacement', 'all', 50, 10, undefined, 'rejected'],
+    ['a marker that disagrees with the start sequence', 'all', 50, 41, '30', 'rejected'],
+    ['a recovering start:all processor on its recovered consumer', 'all', 50, 41, '40', 'unchanged'],
+    ['a fresh start:new controller on its recovered consumer', 'new', undefined, 6, '5', 'unchanged'],
+  ])(
+    'adopts an owned start sequence only with NATSail provenance: %s',
+    async (_name, start, resumeAfter, startSequence, marker, status) => {
+      const { consumer, manager, runtime, stream, subject } = await fixture('admin-provenance')
+      await manager.consumers.add(stream, {
+        durable_name: consumer,
+        ack_policy: AckPolicy.Explicit,
+        deliver_policy: DeliverPolicy.StartSequence,
+        opt_start_seq: startSequence,
+        filter_subject: subject,
+        metadata: {
+          ...ownerMetadata,
+          ...(marker === undefined ? {} : { [resumeAfterMetadataKey]: marker }),
+        },
+      })
+      const before = await manager.consumers.info(stream, consumer)
+      const options: JetStreamProcessorAdminOptions = {
+        stream,
+        consumer: { mode: 'owned', name: consumer },
+        filter: subject,
+        start,
+        driftPolicy: 'error',
+      }
+      const controller =
+        resumeAfter === undefined
+          ? createJetStreamProcessorController(runtime, options)
+          : createJetStreamProcessorControllerForRecovery(runtime, options, resumeAfter)
+
+      const result = await controller.reconcile()
+      if (status === 'unchanged') {
+        expect(result).toMatchObject({ status: 'unchanged' })
+      } else {
+        expect(result).toMatchObject({
+          status: 'rejected',
+          reason: 'drift',
+          immutableDrift: expect.arrayContaining(['startSequence']),
+        })
+      }
+      const after = await manager.consumers.info(stream, consumer)
+      expect(after.created).toBe(before.created)
+      expect(after.config).toEqual(before.config)
+    }
+  )
+
+  it.each(['a live reconciliation', 'delete()'] as const)(
+    'forgets a failed replacement boundary after %s',
+    async (forget) => {
+    const { client, consumer, controller, manager, runtimeConnection, stream, subject } =
+      await fixture('admin-stale-replacement')
+    await expect(controller('owned').reconcile()).resolves.toMatchObject({ status: 'created' })
+    await client.publish(subject, 'pending')
+    const recreator = controller('owned', { start: 'new' })
+    await recreator.refresh()
+    const fired = beforeRequest(
+      runtimeConnection,
+      `$JS.API.CONSUMER.CREATE.${stream}.${consumer}`,
+      async () => {
+        throw new Error('injected consumer create failure')
+      },
+      2
+    )
+    await expect(recreator.reconcile()).rejects.toBeInstanceOf(AggregateError)
+    expect(fired()).toBe(2)
+
+    await expect(controller('owned', { start: 'new' }).reconcile()).resolves.toMatchObject({
+      status: 'created',
+    })
+    if (forget === 'delete()') {
+      await expect(recreator.delete()).resolves.toEqual({ status: 'deleted' })
+    } else {
+      await expect(recreator.reconcile()).resolves.toMatchObject({ status: 'unchanged' })
+      await manager.consumers.delete(stream, consumer)
+    }
+    await expect(recreator.reconcile()).resolves.toMatchObject({ status: 'created' })
+    expect((await manager.consumers.info(stream, consumer)).config.deliver_policy).toBe(
+      DeliverPolicy.New
+    )
+  })
+
+  it('does not keep an adopted start from a reconciliation that was rejected', async () => {
+    const { client, consumer, controller, manager, other, stream, subject } = await fixture(
+      'admin-rejected-adoption'
+    )
+    await expect(controller('owned').reconcile()).resolves.toMatchObject({ status: 'created' })
+    await client.publish(subject, 'one')
+    await (await (await client.consumers.get(stream, consumer)).next({ expires: 1_000 }))!.ackAck()
+    await expect(controller('owned', { start: 'new' }).reconcile()).resolves.toMatchObject({
+      status: 'recreated',
+    })
+    await manager.consumers.update(stream, consumer, { filter_subject: other })
+
+    const strict = controller('owned', { start: 'new', driftPolicy: 'error' })
+    await expect(strict.reconcile()).resolves.toMatchObject({
+      status: 'rejected',
+      editableDrift: ['filters'],
+      immutableDrift: [],
+    })
+    expect(strict.inspect().desired).toMatchObject({ deliverPolicy: DeliverPolicy.New })
+    expect(strict.inspect().desired).not.toHaveProperty('startSequence')
+    await manager.consumers.delete(stream, consumer)
+    await manager.consumers.add(stream, {
+      durable_name: consumer,
+      ack_policy: AckPolicy.Explicit,
+      deliver_policy: DeliverPolicy.New,
+      replay_policy: ReplayPolicy.Instant,
+      filter_subject: subject,
+      metadata: ownerMetadata,
+    })
+    await expect(strict.reconcile()).resolves.toMatchObject({ status: 'unchanged' })
+  })
+
+  it.each([
+    ['all', 'memoryStorage'],
+    ['all', 'replayPolicy'],
+    ['new', 'memoryStorage'],
+    ['new', 'replayPolicy'],
+    ['after N', 'memoryStorage'],
+    ['after N', 'replayPolicy'],
+  ] as const)(
+    'recreates an unacknowledged start:%s consumer for %s drift that a fresh controller accepts',
+    async (startName, field) => {
+      const { client, consumer, controller, manager, stream, subject } = await fixture(
+        'admin-recreate-start'
+      )
+      const start = startName === 'after N' ? { after: 2 } : startName
+      for (const value of ['one', 'two', 'three']) await client.publish(subject, value)
+      const [initial, changed]: [AdminPatch, AdminPatch] =
+        field === 'memoryStorage'
+          ? [{ memoryStorage: true }, { memoryStorage: false }]
+          : [{ replayPolicy: ReplayPolicy.Original }, { replayPolicy: ReplayPolicy.Instant }]
+      await expect(controller('owned', { start, ...initial }).reconcile()).resolves.toMatchObject({
+        status: 'created',
+      })
+
+      await expect(controller('owned', { start, ...changed }).reconcile()).resolves.toMatchObject({
+        status: 'recreated',
+        immutableDrift: [field],
+      })
+      const recreated = await manager.consumers.info(stream, consumer)
+      if (startName === 'all') expect(recreated.config.deliver_policy).toBe(DeliverPolicy.All)
+      await expect(controller('owned', { start, ...changed }).reconcile()).resolves.toMatchObject({
+        status: 'unchanged',
+      })
+      expect((await manager.consumers.info(stream, consumer)).created).toBe(recreated.created)
+    }
+  )
 
   it('serializes concurrent reconciliations of one controller', async () => {
     const { consumer, controller, manager, stream } = await fixture('admin-concurrent')

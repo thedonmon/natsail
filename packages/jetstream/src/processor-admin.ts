@@ -30,7 +30,7 @@ export interface JetStreamProcessorAdminOptions {
   backoffMs?: readonly number[]
   maxDeliver?: number
   maxAckPending?: number
-  /** Consumer metadata. Keys beginning with `_nats` and NATSail's ownership key are reserved. */
+  /** Consumer metadata. Keys beginning with `_nats` and NATSail's ownership and resume keys are reserved. */
   metadata?: Readonly<Record<string, string>>
   /** Percentage of acknowledgements sampled by the server, from 0 through 100. */
   ackSamplePercent?: number
@@ -44,6 +44,12 @@ export interface JetStreamProcessorAdminOptions {
 }
 
 const ownedMetadataKey = 'natsail.io/processor-owner'
+/** Boundary an owned consumer was recreated from; lets a later controller adopt its start. */
+const resumeAfterMetadataKey = 'natsail.io/processor-resume-after'
+const reservedMetadataKeys: ReadonlySet<string> = new Set([
+  ownedMetadataKey,
+  resumeAfterMetadataKey,
+])
 const ownedMetadataValue = 'natsail'
 
 export type JetStreamProcessorEditableField =
@@ -336,7 +342,7 @@ export function validateJetStreamProcessorAdminOptions(
       if (
         key.trim().length === 0 ||
         key.startsWith('_nats') ||
-        key === ownedMetadataKey ||
+        reservedMetadataKeys.has(key) ||
         typeof value !== 'string'
       ) {
         throw new TypeError(
@@ -511,9 +517,15 @@ const fields: {
   metadata: {
     mutability: 'editable',
     requested: (options) => options.metadata !== undefined || options.consumer.mode === 'owned',
-    desired: (options) =>
+    desired: (options, start) =>
       options.consumer.mode === 'owned'
-        ? normalizedMetadata({ ...options.metadata, [ownedMetadataKey]: ownedMetadataValue })
+        ? normalizedMetadata({
+            ...options.metadata,
+            [ownedMetadataKey]: ownedMetadataValue,
+            ...(typeof start === 'object' && start.after !== configuredBoundary(options.start)
+              ? { [resumeAfterMetadataKey]: String(start.after) }
+              : {}),
+          })
         : normalizedMetadata(options.metadata),
     active: (info) => normalizedMetadata(info.config.metadata),
     write: (value, config) => {
@@ -723,8 +735,8 @@ class ProcessorController implements JetStreamProcessorController {
   private active: JetStreamProcessorNormalizedConfig | undefined
   private state: JetStreamProcessorConsumerStateInspection | undefined
   private lastReconciliation?: JetStreamProcessorReconciliationResult
-  private startAdopted = false
   private desired: JetStreamProcessorNormalizedConfig
+  private desiredStart: JetStreamProcessorStart
   /** Boundary of an owned consumer this controller deleted but could not replace. */
   private replacementBoundary: number | undefined
 
@@ -733,6 +745,7 @@ class ProcessorController implements JetStreamProcessorController {
     private readonly options: JetStreamProcessorAdminOptions,
     private readonly context: JetStreamProcessorReconcileContext
   ) {
+    this.desiredStart = options.start
     this.desired = normalizeJetStreamProcessorDesired(options, options.start)
   }
 
@@ -834,7 +847,8 @@ class ProcessorController implements JetStreamProcessorController {
       }
       this.active = undefined
       this.state = undefined
-      this.adoptStart(undefined)
+      this.replacementBoundary = undefined
+      this.commitDesired(this.options.start)
       return { status: 'deleted' }
     })
   }
@@ -883,29 +897,48 @@ class ProcessorController implements JetStreamProcessorController {
     return info
   }
 
-  /** Adopts a start that differs from the configured one, or returns to the configured start. */
-  private adoptStart(start: JetStreamProcessorStart | undefined): void {
-    this.startAdopted = start !== undefined
-    this.desired = normalizeJetStreamProcessorDesired(this.options, start ?? this.options.start)
+  /** Normalized desired config for a start, rebuilt only when the start changes. */
+  private desiredFor(start: JetStreamProcessorStart): JetStreamProcessorNormalizedConfig {
+    if (!same(start, this.desiredStart)) {
+      return normalizeJetStreamProcessorDesired(this.options, start)
+    }
+    return this.desired
   }
 
-  private adoptRecoveredStart(info: ConsumerInfo): void {
+  private commitDesired(start: JetStreamProcessorStart): void {
+    this.desired = this.desiredFor(start)
+    this.desiredStart = start
+  }
+
+  /** The start a consumer recreated after `boundary` uses: the configured start when they coincide. */
+  private startAfter(boundary: number): JetStreamProcessorStart {
+    return boundary === configuredBoundary(this.options.start)
+      ? this.options.start
+      : { after: boundary }
+  }
+
+  /**
+   * The recovery start of an owned consumer NATSail recreated, proven by its resume marker. The
+   * boundary must not precede the configured start and, for a recovering processor, must not pass
+   * its own recovery boundary. Without one, the marker is the only evidence: this controller has
+   * no local progress that the consumer could skip.
+   */
+  private recoveredStart(info: ConsumerInfo): JetStreamProcessorStart | undefined {
+    if (this.options.consumer.mode !== 'owned') return undefined
+    const boundary = startBoundary(info)
     if (
-      !this.startAdopted &&
-      this.options.consumer.mode === 'owned' &&
-      info.config.deliver_policy === DeliverPolicy.StartSequence
+      info.config.deliver_policy !== DeliverPolicy.StartSequence ||
+      boundary === undefined ||
+      info.config.metadata?.[resumeAfterMetadataKey] !== String(boundary)
     ) {
-      // NATSail recreates owned consumers from a safe boundary: a start:new consumer at any
-      // boundary, and a recovering processor at or before its own recovery boundary.
-      const boundary = startBoundary(info)
-      const resumeAfter = this.context.resumeAfter
-      if (
-        boundary !== undefined &&
-        (this.options.start === 'new' || (resumeAfter !== undefined && boundary <= resumeAfter))
-      ) {
-        this.adoptStart({ after: boundary })
-      }
+      return undefined
     }
+    const configured = configuredBoundary(this.options.start)
+    const resumeAfter = this.context.resumeAfter
+    const inRange =
+      (configured === undefined || boundary > configured) &&
+      (resumeAfter === undefined || boundary <= resumeAfter)
+    return inRange ? { after: boundary } : undefined
   }
 
   private isOwned(info: ConsumerInfo): boolean {
@@ -949,14 +982,13 @@ class ProcessorController implements JetStreamProcessorController {
           ? (this.replacementBoundary ?? this.context.resumeAfter)
           : undefined
       const deliveryBoundary = boundary === undefined ? undefined : deliverySequenceAfter(boundary)
-      // A boundary at the configured start recreates the configured consumer, not a StartSequence one.
-      this.adoptStart(
-        boundary === undefined || boundary === configuredBoundary(this.options.start)
-          ? undefined
-          : { after: boundary }
+      const start = boundary === undefined ? this.options.start : this.startAfter(boundary)
+      await consumers.add(
+        this.options.stream,
+        jetStreamProcessorConsumerConfig(this.desiredFor(start))
       )
-      await consumers.add(this.options.stream, jetStreamProcessorConsumerConfig(this.desired))
       this.replacementBoundary = undefined
+      this.commitDesired(start)
       const afterInfo = await this.read(consumers)
       return {
         status: 'created',
@@ -972,9 +1004,12 @@ class ProcessorController implements JetStreamProcessorController {
     if (this.options.consumer.mode === 'owned' && !this.isOwned(beforeInfo)) {
       return this.rejected(policy, 'ownership', [], [], before)
     }
-    this.adoptRecoveredStart(beforeInfo)
-    const drift = classifyJetStreamProcessorDrift(this.options, this.desired, before)
+    this.replacementBoundary = undefined
+    const start = this.recoveredStart(beforeInfo) ?? this.options.start
+    const desired = this.desiredFor(start)
+    const drift = classifyJetStreamProcessorDrift(this.options, desired, before)
     if (drift.editable.length === 0 && drift.immutable.length === 0) {
+      this.commitDesired(start)
       return {
         status: 'unchanged',
         policy,
@@ -1001,13 +1036,12 @@ class ProcessorController implements JetStreamProcessorController {
         )
       }
       const deliveryBoundary = deliverySequenceAfter(boundary)
+      const replacementStart = this.startAfter(boundary)
       await consumers.delete(this.options.stream, this.options.consumer.name)
       try {
         await consumers.add(
           this.options.stream,
-          jetStreamProcessorConsumerConfig(
-            normalizeJetStreamProcessorDesired(this.options, { after: boundary })
-          )
+          jetStreamProcessorConsumerConfig(this.desiredFor(replacementStart))
         )
       } catch (error) {
         let rollbackInfo: ConsumerInfo
@@ -1027,10 +1061,9 @@ class ProcessorController implements JetStreamProcessorController {
         }
         this.active = normalizeJetStreamProcessorActive(rollbackInfo)
         this.state = inspectJetStreamProcessorConsumerState(rollbackInfo)
-        this.adoptStart({ after: boundary })
         throw error
       }
-      this.adoptStart({ after: boundary })
+      this.commitDesired(replacementStart)
       const afterInfo = await this.read(consumers)
       return {
         status: 'recreated',
@@ -1046,12 +1079,12 @@ class ProcessorController implements JetStreamProcessorController {
     await consumers.update(
       this.options.stream,
       this.options.consumer.name,
-      writeConsumerFields(this.desired, drift.editable)
+      writeConsumerFields(desired, drift.editable)
     )
     const afterInfo = await this.read(consumers)
     const remaining = classifyJetStreamProcessorDrift(
       this.options,
-      this.desired,
+      desired,
       normalizeJetStreamProcessorActive(afterInfo)
     )
     if (remaining.editable.length > 0 || remaining.immutable.length > 0) {
@@ -1060,6 +1093,7 @@ class ProcessorController implements JetStreamProcessorController {
         `JetStream consumer update did not produce the requested configuration (editable: ${remaining.editable.join(', ') || 'none'}; immutable: ${remaining.immutable.join(', ') || 'none'})`
       )
     }
+    this.commitDesired(start)
     return {
       status: 'updated',
       policy,
