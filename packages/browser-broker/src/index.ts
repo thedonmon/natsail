@@ -3,8 +3,6 @@ export {
   BrowserBrokerResumeRequiredError,
   NATS_BROWSER_BROKER_PROTOCOL,
   NATS_BROWSER_BROKER_PROTOCOL_VERSION,
-  parseBrowserBrokerCommand,
-  parseBrowserBrokerMessage,
 } from './protocol.js'
 export type {
   BrowserBrokerBatchItem,

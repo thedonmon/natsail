@@ -73,6 +73,8 @@ interface HostClient {
   credentialKey?: string
   lastSeenAt: number
   queuedCommands: number
+  queuedItems: number
+  queuedBytes: number
   readonly activeCommands: Set<Promise<void>>
   closing: boolean
   closed: boolean
@@ -157,6 +159,8 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
   private readonly sweepTimer?: ReturnType<typeof setInterval>
   private activeConnections = 0
   private activeOperations = 0
+  private queuedItems = 0
+  private queuedBytes = 0
   private closed = false
   private resourcesActive = false
   private idleResourceClose: Promise<void> | undefined
@@ -203,6 +207,8 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
       subscriptions: new Map(),
       lastSeenAt: this.now(),
       queuedCommands: 0,
+      queuedItems: 0,
+      queuedBytes: 0,
       activeCommands: new Set(),
       closing: false,
       closed: false,
@@ -252,22 +258,14 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
 
   inspect(): BrowserBrokerStats {
     let subscriptionCount = 0
-    let queuedItems = 0
-    let queuedBytes = 0
-    for (const source of this.sources.values()) {
-      subscriptionCount += source.subscriptions.size
-      for (const subscription of source.subscriptions) {
-        queuedItems += subscription.pending.length + (subscription.inflight?.items ?? 0)
-        queuedBytes += subscription.pendingBytes + (subscription.inflight?.bytes ?? 0)
-      }
-    }
+    for (const source of this.sources.values()) subscriptionCount += source.subscriptions.size
     return {
-      tabCount: [...this.clients.values()].filter((client) => client.identity !== undefined).length,
+      tabCount: this.tabCount(),
       activeConnectionCount: this.activeConnections,
       physicalSourceCount: this.sources.size,
       subscriptionCount,
-      queuedItems,
-      queuedBytes,
+      queuedItems: this.queuedItems,
+      queuedBytes: this.queuedBytes,
     }
   }
 
@@ -442,7 +440,7 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     client.identity = identity
     client.credentialKey = key
     this.telemetryEvent('tab-connected')
-    this.telemetryGauge('natsail.browser.broker.tabs.active', this.inspect().tabCount)
+    this.recordTabTelemetry()
   }
 
   private async attach(
@@ -512,6 +510,7 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
       if (client.subscriptions.get(subscription.id) === subscription) {
         client.subscriptions.delete(subscription.id)
         source.subscriptions.delete(subscription)
+        this.dropQueue(subscription)
         if (source.subscriptions.size === 0) await this.scheduleTeardown(source)
       }
       throw error
@@ -633,35 +632,44 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
 
   private enqueue(subscription: HostSubscription, entry: LogEntry): void {
     if (subscription.resumeRequired) return
-    const queued = this.clientQueueUsage(subscription.client)
+    const client = subscription.client
+    const bytes = entry.data.byteLength
     if (
-      entry.data.byteLength > this.maxBatchBytes ||
-      queued.items + 1 > this.maxTabQueueItems ||
-      queued.bytes + entry.data.byteLength > this.maxTabQueueBytes
+      bytes > this.maxBatchBytes ||
+      client.queuedItems + 1 > this.maxTabQueueItems ||
+      client.queuedBytes + bytes > this.maxTabQueueBytes
     ) {
       this.requireResume(subscription)
       return
     }
     subscription.pending.push(entry)
-    subscription.pendingBytes += entry.data.byteLength
+    subscription.pendingBytes += bytes
+    this.trackQueue(client, 1, bytes)
     this.flush(subscription)
   }
 
-  private clientQueueUsage(client: HostClient): { readonly items: number; readonly bytes: number } {
-    let items = 0
-    let bytes = 0
-    for (const subscription of client.subscriptions.values()) {
-      items += subscription.pending.length + (subscription.inflight?.items ?? 0)
-      bytes += subscription.pendingBytes + (subscription.inflight?.bytes ?? 0)
-    }
-    return { items, bytes }
+  // Queue counters change only here, so the delivery, flush, and ack paths never walk subscriptions.
+  private trackQueue(client: HostClient, items: number, bytes: number): void {
+    client.queuedItems += items
+    client.queuedBytes += bytes
+    this.queuedItems += items
+    this.queuedBytes += bytes
+  }
+
+  private dropQueue(subscription: HostSubscription): void {
+    this.trackQueue(
+      subscription.client,
+      -(subscription.pending.length + (subscription.inflight?.items ?? 0)),
+      -(subscription.pendingBytes + (subscription.inflight?.bytes ?? 0))
+    )
+    subscription.pending = []
+    subscription.pendingBytes = 0
+    subscription.inflight = undefined
   }
 
   private requireResume(subscription: HostSubscription): void {
     subscription.resumeRequired = true
-    subscription.pending = []
-    subscription.pendingBytes = 0
-    subscription.inflight = undefined
+    this.dropQueue(subscription)
     this.postState(subscription, 'resume-required', 'lagged', subscription.lastCursor)
     this.telemetryEvent('tab-lagged')
     this.recordQueueTelemetry()
@@ -715,7 +723,6 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
       message,
       items.map((item) => item.data)
     )
-    this.recordQueueTelemetry()
   }
 
   private ack(client: HostClient, command: Extract<BrowserBrokerCommand, { type: 'ack' }>): void {
@@ -729,6 +736,7 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     }
     subscription.lastCursor = copyCursor(command.cursor)
     subscription.inflight = undefined
+    this.trackQueue(client, -inflight.items, -inflight.bytes)
     this.flush(subscription)
     this.recordQueueTelemetry()
   }
@@ -758,6 +766,7 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     const subscription = this.subscription(client, subscriptionId)
     client.subscriptions.delete(subscriptionId)
     subscription.source.subscriptions.delete(subscription)
+    this.dropQueue(subscription)
     this.telemetryEvent('subscription-detached')
     this.recordQueueTelemetry()
     if (subscription.source.subscriptions.size === 0) {
@@ -861,7 +870,7 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     client.port.onmessageerror = null
     if (client.identity) {
       this.telemetryEvent('tab-disconnected')
-      this.telemetryGauge('natsail.browser.broker.tabs.active', this.inspect().tabCount)
+      this.recordTabTelemetry()
     }
     if (client.credentialKey) this.cleanupCredentials(client.credentialKey)
   }
@@ -888,7 +897,7 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
       })
     await Promise.all(invalidations)
     this.cleanupCredentials(key)
-    this.telemetryGauge('natsail.browser.broker.tabs.active', this.inspect().tabCount)
+    this.recordTabTelemetry()
   }
 
   private enqueueClientClose(client: HostClient): Promise<void> {
@@ -986,9 +995,20 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
   }
 
   private recordQueueTelemetry(): void {
-    const inspection = this.inspect()
-    this.telemetryGauge('natsail.browser.broker.queue.depth', inspection.queuedItems)
-    this.telemetryGauge('natsail.browser.broker.queue.bytes', inspection.queuedBytes)
+    if (!this.telemetry.enabled) return
+    this.telemetryGauge('natsail.browser.broker.queue.depth', this.queuedItems)
+    this.telemetryGauge('natsail.browser.broker.queue.bytes', this.queuedBytes)
+  }
+
+  private recordTabTelemetry(): void {
+    if (!this.telemetry.enabled) return
+    this.telemetryGauge('natsail.browser.broker.tabs.active', this.tabCount())
+  }
+
+  private tabCount(): number {
+    let count = 0
+    for (const client of this.clients.values()) if (client.identity !== undefined) count += 1
+    return count
   }
 
   private recordTelemetry(event: NatsailTelemetryEvent): void {
