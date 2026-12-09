@@ -2,9 +2,11 @@ import { describe, expect, it, vi } from 'vitest'
 
 import {
   createNatsailBatcher,
+  createNatsailBatchWindow,
   createNatsailTelemetryReporter,
   createNatsailWorkController,
-  defineNatsailBatchPolicy,
+  NatsailBatchItemTooLargeError,
+  type NatsailBatchPolicy,
   type NatsailTelemetryEvent,
 } from '@natsail/core'
 
@@ -84,11 +86,7 @@ describe('shared batching and cooperative work', () => {
     expect(apply).not.toHaveBeenCalled()
   })
 
-  it('validates bounded policies and yields only after the configured time slice', async () => {
-    expect(() => defineNatsailBatchPolicy({})).toThrow('at least one bound')
-    expect(() => defineNatsailBatchPolicy({ maxBytes: 10 })).toThrow('requires sizeOf')
-    expect(() => defineNatsailBatchPolicy({ maxItems: 0 })).toThrow('positive safe integer')
-
+  it('yields only after the configured time slice', async () => {
     const scheduler = new ManualScheduler()
     const work = createNatsailWorkController({ yieldAfterMs: 4, scheduler })
     scheduler.advance(100)
@@ -125,5 +123,86 @@ describe('shared batching and cooperative work', () => {
       'natsail.work.yields',
     ])
     expect(JSON.stringify(events)).not.toContain('private-payload')
+  })
+})
+
+describe('batch window', () => {
+  const sizeOf = (value: string) => value.length
+
+  it('admits values up to exactly maxBytes and reports the byte bound', () => {
+    const window = createNatsailBatchWindow({ maxBytes: 4, sizeOf })
+    expect(window.admit('abcd')).toBe('append')
+    expect(window.full()).toBe('bytes')
+
+    window.reset()
+    expect(window.admit('aa')).toBe('append')
+    expect(window.full()).toBeUndefined()
+    expect(window.admit('bb')).toBe('append')
+    expect(window.full()).toBe('bytes')
+    expect(window.pending()).toBe(2)
+  })
+
+  it('asks for a flush before an overflowing value and keeps that value after the reset', () => {
+    const window = createNatsailBatchWindow({ maxBytes: 4, sizeOf })
+    window.admit('aa')
+    expect(window.admit('bbb')).toBe('flush-then-append')
+    expect(window.pending()).toBe(1)
+
+    window.reset()
+    expect(window.pending()).toBe(1)
+    expect(window.admit('c')).toBe('append')
+    expect(window.full()).toBe('bytes')
+
+    window.reset()
+    expect(window.pending()).toBe(0)
+    expect(window.full()).toBeUndefined()
+  })
+
+  it('rejects an oversized value or an invalid size without counting it', () => {
+    const window = createNatsailBatchWindow({ maxBytes: 4, sizeOf })
+    window.admit('aa')
+    let oversized: unknown
+    try {
+      window.admit('12345')
+    } catch (error) {
+      oversized = error
+    }
+    expect(oversized).toBeInstanceOf(NatsailBatchItemTooLargeError)
+    expect(oversized).toMatchObject({ size: 5, limit: 4 })
+    expect(window.pending()).toBe(1)
+    expect(window.admit('bb')).toBe('append')
+    expect(window.full()).toBe('bytes')
+
+    for (const size of [Number.NaN, -1, Number.POSITIVE_INFINITY]) {
+      const invalid = createNatsailBatchWindow({ maxBytes: 4, sizeOf: () => size })
+      expect(() => invalid.admit('x')).toThrow('finite non-negative')
+      expect(invalid.pending()).toBe(0)
+    }
+  })
+
+  it('counts items and starts a new count after reset', () => {
+    const window = createNatsailBatchWindow<string>({ maxItems: 2, maxWaitMs: 10 })
+    window.admit('a')
+    expect(window.full()).toBeUndefined()
+    window.admit('b')
+    expect(window.full()).toBe('count')
+
+    window.reset()
+    expect(window.pending()).toBe(0)
+    window.admit('c')
+    expect(window.full()).toBeUndefined()
+  })
+
+  it.each<[string, NatsailBatchPolicy<string>, string]>([
+    ['no bound', {}, 'at least one bound'],
+    ['zero maxItems', { maxItems: 0 }, 'positive safe integer'],
+    ['fractional maxItems', { maxItems: 1.5 }, 'positive safe integer'],
+    ['zero maxBytes', { maxBytes: 0, sizeOf }, 'positive safe integer'],
+    ['negative maxBytes', { maxBytes: -1, sizeOf }, 'positive safe integer'],
+    ['maxBytes without sizeOf', { maxBytes: 10 }, 'requires sizeOf'],
+    ['zero maxWaitMs', { maxWaitMs: 0 }, 'positive finite'],
+    ['NaN maxWaitMs', { maxWaitMs: Number.NaN }, 'positive finite'],
+  ])('rejects a policy with %s', (_case, policy, message) => {
+    expect(() => createNatsailBatchWindow(policy)).toThrow(message)
   })
 })
