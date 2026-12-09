@@ -106,11 +106,17 @@ try {
           react: '^19.0.0',
           rxjs: '^7.8.0',
         },
-        pnpm: { overrides: localPackages },
       },
       null,
       2
     )}\n`
+  )
+  // pnpm 11+ ignores the package.json `pnpm` field; the workspace file works on every version.
+  await writeFile(
+    join(consumerRoot, 'pnpm-workspace.yaml'),
+    `overrides:\n${Object.entries(localPackages)
+      .map(([name, specifier]) => `  '${name}': '${specifier}'\n`)
+      .join('')}`
   )
   await writeFile(
     join(consumerRoot, 'smoke.mjs'),
