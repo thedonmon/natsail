@@ -92,6 +92,10 @@ try {
   const localPackages = Object.fromEntries(
     [...tarballs].map(([name, archivePath]) => [name, `file:${archivePath}`])
   )
+  // Pin the consumer to the repository's pnpm so it never runs whatever pnpm is installed globally.
+  const { devEngines, packageManager } = JSON.parse(
+    await readFile(join(repositoryRoot, 'package.json'), 'utf8')
+  )
   await writeFile(
     join(consumerRoot, 'package.json'),
     `${JSON.stringify(
@@ -99,6 +103,8 @@ try {
         name: 'natsail-package-smoke-test',
         private: true,
         type: 'module',
+        packageManager,
+        devEngines,
         dependencies: {
           ...localPackages,
           '@opentelemetry/api': '^1.9.0',
