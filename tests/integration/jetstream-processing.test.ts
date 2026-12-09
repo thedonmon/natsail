@@ -7,7 +7,7 @@ import {
 } from '@nats-io/jetstream'
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { createNatsRuntime, natsCodecs } from '@natsail/core'
+import { createNatsRuntime, natsCodecs, type NatsailTelemetryEvent } from '@natsail/core'
 import { JetStreamProcessorConfigurationError, processJetStream } from '@natsail/jetstream'
 
 import { connectToTestNats, uniqueSubject } from './helpers.js'
@@ -289,7 +289,11 @@ describe('managed explicit-ack JetStream processing', () => {
     const subject = uniqueSubject('processing-recovery')
 
     await manager.streams.add({ name: stream, subjects: [subject], storage: StorageType.Memory })
-    const runtime = createNatsRuntime({ connect: async () => runtimeConnection })
+    const telemetry: NatsailTelemetryEvent[] = []
+    const runtime = createNatsRuntime({
+      connect: async () => runtimeConnection,
+      telemetry: { record: (event) => telemetry.push(event) },
+    })
     closeAfterTest.push(async () => {
       await runtime.close()
       await manager.streams.delete(stream)
@@ -324,11 +328,125 @@ describe('managed explicit-ack JetStream processing', () => {
     await expect.poll(() => lease.inspect().phase, { timeout: 10_000 }).toBe('live')
     await expect(manager.consumers.info(stream, consumerName)).resolves.toBeDefined()
     await expect.poll(() => received, { timeout: 10_000 }).toEqual(['one', 'two'])
+    expect(
+      telemetry.filter(
+        (event) => event.type === 'counter' && event.name === 'natsail.jetstream.recoveries'
+      )
+    ).toHaveLength(lease.inspect().restarts)
 
     await runtime.close()
     await expect(lease.closed).resolves.toBeUndefined()
     await expect(manager.consumers.info(stream, consumerName)).rejects.toThrow()
   }, 20_000)
+
+  describe('handler retry outcomes', () => {
+    async function retryFixture(prefix: string) {
+      const adminConnection = await connectToTestNats()
+      const runtimeConnection = await connectToTestNats()
+      const manager = await jetstreamManager(adminConnection)
+      const client = jetstream(adminConnection)
+      const stream = `PROCESS_${crypto.randomUUID().replaceAll('-', '_').toUpperCase()}`
+      const consumerName = `processor_${crypto.randomUUID().replaceAll('-', '_')}`
+      const subject = uniqueSubject(prefix)
+      await manager.streams.add({ name: stream, subjects: [subject], storage: StorageType.Memory })
+      const telemetry: NatsailTelemetryEvent[] = []
+      const runtime = createNatsRuntime({
+        connect: async () => runtimeConnection,
+        telemetry: { record: (event) => telemetry.push(event) },
+      })
+      closeAfterTest.push(async () => {
+        await runtime.close()
+        await manager.streams.delete(stream)
+        await adminConnection.drain()
+      })
+      const acknowledgements = (operation: string) =>
+        telemetry.filter(
+          (event) =>
+            event.type === 'counter' &&
+            event.name === 'natsail.jetstream.acknowledgements' &&
+            event.attributes?.['operation'] === operation &&
+            event.attributes?.['outcome'] === 'success'
+        ).length
+      return { manager, client, runtime, stream, consumerName, subject, acknowledgements }
+    }
+
+    it('settles a retried delivery that is acknowledged on redelivery', async () => {
+      const setup = await retryFixture('processing-retry')
+      const attempts: number[] = []
+      const lease = processJetStream(
+        setup.runtime,
+        {
+          stream: setup.stream,
+          consumer: { mode: 'ensure', name: setup.consumerName },
+          filter: setup.subject,
+          start: 'all',
+          maxDeliver: 3,
+          codec: natsCodecs.text,
+        },
+        ({ deliveryAttempt }) => {
+          attempts.push(deliveryAttempt)
+          return deliveryAttempt === 1 ? { action: 'retry', delayMs: 0 } : undefined
+        }
+      )
+      await lease.ready
+      const published = await setup.client.publish(setup.subject, 'job')
+
+      await expect
+        .poll(
+          async () =>
+            (await setup.manager.consumers.info(setup.stream, setup.consumerName)).ack_floor
+              .stream_seq
+        )
+        .toBe(published.seq)
+      expect(attempts).toEqual([1, 2])
+      expect(lease.inspect()).toMatchObject({
+        phase: 'live',
+        pendingAcknowledgements: 0,
+        acknowledged: { stream: published.seq },
+        redeliveries: 1,
+      })
+      expect(setup.acknowledgements('nak')).toBe(1)
+      expect(setup.acknowledgements('ack')).toBe(1)
+    })
+
+    it('keeps its state consistent when a delivery is retried past maxDeliver', async () => {
+      const setup = await retryFixture('processing-retry-exhausted')
+      const attempts: Array<{ value: string; attempt: number }> = []
+      const lease = processJetStream(
+        setup.runtime,
+        {
+          stream: setup.stream,
+          consumer: { mode: 'ensure', name: setup.consumerName },
+          filter: setup.subject,
+          start: 'all',
+          maxDeliver: 2,
+          codec: natsCodecs.text,
+        },
+        ({ value, deliveryAttempt }) => {
+          attempts.push({ value, attempt: deliveryAttempt })
+          return value === 'poison' ? { action: 'retry', delayMs: 0 } : undefined
+        }
+      )
+      await lease.ready
+      await setup.client.publish(setup.subject, 'poison')
+      await expect.poll(() => attempts.length).toBe(2)
+      const healthy = await setup.client.publish(setup.subject, 'healthy')
+
+      await expect.poll(() => lease.inspect().acknowledged.stream).toBe(healthy.seq)
+      expect(attempts).toEqual([
+        { value: 'poison', attempt: 1 },
+        { value: 'poison', attempt: 2 },
+        { value: 'healthy', attempt: 1 },
+      ])
+      expect(lease.inspect()).toMatchObject({
+        phase: 'live',
+        pendingAcknowledgements: 0,
+        redeliveries: 1,
+      })
+      expect(setup.acknowledgements('nak')).toBe(2)
+      expect(setup.acknowledgements('ack')).toBe(1)
+    })
+  })
 
   it('applies the supported durable-consumer delivery and redelivery configuration', async () => {
     const adminConnection = await connectToTestNats()
