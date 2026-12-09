@@ -610,11 +610,12 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     }
   }
 
+  // Unregisters before any post or telemetry, so a synchronous hook cannot re-enter or reuse it.
   private failSource(source: PhysicalSource): void {
     if (source.closed) return
-    this.telemetryEvent('physical-source-failed')
-    for (const subscription of [...source.subscriptions]) {
-      this.postState(subscription, 'error', 'source-error', subscription.lastCursor)
+    this.unregisterSource(source)
+    const subscriptions = [...source.subscriptions]
+    for (const subscription of subscriptions) {
       const client = subscription.client
       if (client.subscriptions.get(subscription.id) === subscription) {
         client.subscriptions.delete(subscription.id)
@@ -622,7 +623,11 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
       source.subscriptions.delete(subscription)
       this.dropQueue(subscription)
     }
-    void this.teardownSource(source).catch(() => {
+    this.telemetryEvent('physical-source-failed')
+    for (const subscription of subscriptions) {
+      this.postState(subscription, 'error', 'source-error', subscription.lastCursor)
+    }
+    void this.releaseSource(source).catch(() => {
       this.telemetryEvent('idle-resource-close-failed')
     })
   }
@@ -736,10 +741,11 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     if (client.closed) throw new BrowserBrokerError('unavailable', 'The broker port closed')
   }
 
+  // A closed client means the port failed; a detach on an open client means the source failed.
   private assertAttached(subscription: HostSubscription): void {
-    if (!this.attached(subscription)) {
-      throw new BrowserBrokerError('unavailable', 'The broker port closed')
-    }
+    if (this.attached(subscription)) return
+    this.assertOpenClient(subscription.client)
+    throw new BrowserBrokerError('source-failed', 'The physical broker source failed')
   }
 
   private requireResume(subscription: HostSubscription): void {
@@ -861,10 +867,18 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
 
   private async teardownSource(source: PhysicalSource): Promise<void> {
     if (source.closed) return
+    this.unregisterSource(source)
+    await this.releaseSource(source)
+  }
+
+  private unregisterSource(source: PhysicalSource): void {
     source.closed = true
     if (source.idleTimer) clearTimeout(source.idleTimer)
     source.unsubscribe()
     if (this.sources.get(source.key) === source) this.sources.delete(source.key)
+  }
+
+  private async releaseSource(source: PhysicalSource): Promise<void> {
     await source.handle.release().catch(() => undefined)
     source.log = []
     source.logBytes = 0

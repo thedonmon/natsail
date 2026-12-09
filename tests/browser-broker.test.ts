@@ -1925,6 +1925,136 @@ describe('@natsail/browser-broker', () => {
     await closeAll(clients, [host], [sessions])
   })
 
+  it('fails an attach with source-failed when its source fails before becoming ready', async () => {
+    const source = keyedSource()
+    const sessions = createSessionRegistry()
+    const host = createBrowserBrokerWorker({ sessions, createSource: source.factory, sweepIntervalMs: 0 })
+    const tab = fakeTab(host)
+    expect(await tab.hello()).toMatchObject({ ok: true })
+    expect(await tab.attach('subscription-1', 'beta')).toMatchObject({ ok: true })
+    const start = source.deferNextStart('alpha')
+
+    const attaching = tab.attach('subscription-2', 'alpha')
+    await settle()
+    await source.emit('alpha', 'not-bytes' as unknown as Uint8Array, cursor(1))
+    start.resolve()
+
+    expect(await attaching).toMatchObject({ ok: false, error: { code: 'source-failed' } })
+    expect(tab.states).toContainEqual(
+      expect.objectContaining({ subscriptionId: 'subscription-2', state: 'error' })
+    )
+    expect(host.inspect()).toMatchObject({
+      tabCount: 1,
+      physicalSourceCount: 1,
+      subscriptionCount: 1,
+    })
+    await source.emit('beta', encoder.encode('healthy'), cursor(1))
+    expect(tab.batches.get('subscription-1')).toHaveLength(1)
+    await host.close()
+    await sessions.close()
+  })
+
+  it('keeps the port and healthy leases when a reattached source fails before becoming ready', async () => {
+    const firstSource = keyedSource()
+    const firstSessions = createSessionRegistry()
+    const firstHost = createBrowserBrokerWorker({
+      sessions: firstSessions,
+      createSource: firstSource.factory,
+      sweepIntervalMs: 0,
+    })
+    const secondSource = keyedSource()
+    const secondSessions = createSessionRegistry()
+    const secondHost = createBrowserBrokerWorker({
+      sessions: secondSessions,
+      createSource: secondSource.factory,
+      sweepIntervalMs: 0,
+    })
+    let activeHost = firstHost
+    const client = await createBrowserBrokerClient({
+      identity,
+      credentials,
+      connect: () => connector(activeHost)(),
+      heartbeatIntervalMs: 0,
+    })
+    const failing = client.createSource({ key: 'alpha', contract: 'events:v1' })(
+      async () => undefined
+    )
+    const received: string[] = []
+    const healthy = client.createSource({ key: 'beta', contract: 'events:v1' })(async (delivery) => {
+      received.push(decoder.decode(delivery.data))
+    })
+    await Promise.all([failing.ready, healthy.ready])
+    const start = secondSource.deferNextStart('alpha')
+
+    activeHost = secondHost
+    const reconnecting = client.reconnect()
+    await vi.waitFor(() => expect(secondSource.starts).toBe(1))
+    await secondSource.emit('alpha', 'not-bytes' as unknown as Uint8Array, cursor(1))
+    start.resolve()
+
+    await expect(reconnecting).resolves.toBeUndefined()
+    await expect(failing.closed).rejects.toMatchObject({ code: 'source-failed' })
+    await secondSource.emit('beta', encoder.encode('after-reconnect'), cursor(1))
+    await vi.waitFor(() => expect(received).toEqual(['after-reconnect']))
+    await expect(client.stats()).resolves.toMatchObject({ tabCount: 1, subscriptionCount: 1 })
+
+    await healthy.close()
+    await closeAll([client], [firstHost, secondHost], [firstSessions, secondSessions])
+  })
+
+  it('reports a failed source once when a tab hook re-enters it during the error post', async () => {
+    const source = keyedSource()
+    const sessions = createSessionRegistry()
+    const telemetry: NatsailTelemetryEvent[] = []
+    const host = createBrowserBrokerWorker({
+      sessions,
+      createSource: source.factory,
+      sweepIntervalMs: 0,
+      telemetry: { record: (event) => telemetry.push(event) },
+    })
+    const first = fakeTab(host)
+    const second = fakeTab(host)
+    for (const tab of [first, second]) {
+      expect(await tab.hello()).toMatchObject({ ok: true })
+      expect(await tab.attach('subscription-1', 'alpha')).toMatchObject({ ok: true })
+    }
+    let reentered = false
+    first.failOn = (message) => {
+      if (!reentered && message.type === 'state' && message.state === 'error') {
+        reentered = true
+        void source.emit('alpha', 'still-not-bytes' as unknown as Uint8Array, cursor(2))
+        first.post({
+          ...protocolEnvelope,
+          requestId: 99,
+          type: 'attach',
+          subscriptionId: 'subscription-2',
+          source: { key: 'alpha', contract: 'events:v1' },
+          reattach: false,
+        })
+      }
+      return false
+    }
+
+    await source.emit('alpha', 'not-bytes' as unknown as Uint8Array, cursor(1))
+    await settle()
+
+    expect(reentered).toBe(true)
+    expect(
+      telemetry.filter((event) => event.attributes?.action === 'physical-source-failed')
+    ).toHaveLength(1)
+    for (const tab of [first, second]) {
+      expect(tab.states.filter((state) => state.state === 'error')).toHaveLength(1)
+    }
+    // The re-entrant attach opened a fresh source instead of joining the failed one.
+    expect(first.results.find((result) => result.requestId === 99)).toMatchObject({ ok: true })
+    expect(source.starts).toBe(2)
+    expect(host.inspect()).toMatchObject({ physicalSourceCount: 1, subscriptionCount: 1 })
+    await source.emit('alpha', encoder.encode('fresh'), cursor(3))
+    expect(first.batches.get('subscription-2')).toHaveLength(1)
+    await host.close()
+    await sessions.close()
+  })
+
   it('releases a source whose initial broker snapshot is invalid', async () => {
     const sessions = createSessionRegistry()
     let closes = 0
