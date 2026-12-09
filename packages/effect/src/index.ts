@@ -443,14 +443,9 @@ function jetStreamError(
 }
 
 function reportBufferOverflow(runtime: NatsRuntime, source: 'effect' | 'session'): void {
-  const telemetry = runtime[NATS_RUNTIME_ADAPTER]?.telemetry
-  if (!telemetry?.enabled) return
-  telemetry.record({
-    type: 'counter',
-    name: 'natsail.buffer.signals',
-    value: 1,
-    at: telemetry.now(),
-    attributes: { signal: 'overflow', source },
+  runtime[NATS_RUNTIME_ADAPTER]?.telemetry.counter('natsail.buffer.signals', 1, {
+    signal: 'overflow',
+    source,
   })
 }
 
