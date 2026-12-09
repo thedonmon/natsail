@@ -164,7 +164,10 @@ describe('managed explicit-ack JetStream processing', () => {
       async () => undefined
     )
 
-    await expect(lease.ready).rejects.toMatchObject({ code: 'filter-mismatch' })
+    await expect(lease.ready).rejects.toMatchObject({
+      code: 'reconciliation-rejected',
+      result: { status: 'rejected', reason: 'drift', editableDrift: ['filters'] },
+    })
     await expect(lease.closed).rejects.toBeInstanceOf(JetStreamProcessorConfigurationError)
   })
 
@@ -207,7 +210,10 @@ describe('managed explicit-ack JetStream processing', () => {
       async () => undefined
     )
 
-    await expect(lease.ready).rejects.toMatchObject({ code: 'filter-mismatch' })
+    await expect(lease.ready).rejects.toMatchObject({
+      code: 'reconciliation-rejected',
+      result: { status: 'rejected', reason: 'drift', editableDrift: ['filters'] },
+    })
     await expect(lease.closed).rejects.toBeInstanceOf(JetStreamProcessorConfigurationError)
   })
 
@@ -246,7 +252,10 @@ describe('managed explicit-ack JetStream processing', () => {
     )
 
     await expect(lease.ready).rejects.toBeInstanceOf(JetStreamProcessorConfigurationError)
-    await expect(lease.closed).rejects.toMatchObject({ code: 'ack-policy' })
+    await expect(lease.closed).rejects.toMatchObject({
+      code: 'reconciliation-rejected',
+      result: { status: 'rejected', reason: 'drift', immutableDrift: ['ackPolicy'] },
+    })
   })
 
   it('deletes an owned consumer when its local lease closes', async () => {

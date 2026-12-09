@@ -56,6 +56,7 @@ import {
   createJetStreamProcessorController,
   createJetStreamProcessorControllerForRecovery,
   inspectJetStreamProcessorConsumerState,
+  recoveryBoundary,
   validateJetStreamProcessorAdminOptions,
   JetStreamProcessorConfigurationError,
   JetStreamProcessorReconciliationError,
@@ -1324,20 +1325,8 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease {
       }
       this.consumerState = inspectJetStreamProcessorConsumerState(consumerInfo)
       if (this.recoveryBoundary === undefined) {
-        const active = managed.active
-        if (
-          active?.deliverPolicy === DeliverPolicy.StartSequence &&
-          active.startSequence !== undefined &&
-          active.startSequence > 0
-        ) {
-          this.setRecoveryBoundary(active.startSequence - 1)
-        } else if (
-          this.options.start === 'new' &&
-          this.consumerState.delivered.consumer === 0 &&
-          this.consumerState.pendingAcknowledgements === 0
-        ) {
-          this.setRecoveryBoundary(this.consumerState.delivered.stream)
-        }
+        const boundary = recoveryBoundary(consumerInfo)
+        if (boundary !== undefined) this.setRecoveryBoundary(boundary)
       }
 
       if (this.closeRequested || this.options.signal?.aborted) {
