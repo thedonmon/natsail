@@ -6,7 +6,7 @@
 
 Reducing JetStream sessions now save their in-memory cursor once per batch instead of after every delivery. Each consumer attempt still saves its last applied cursor before it ends, so recovery resumes right after the last applied message.
 
-A recovering JetStream session, including every reducing session, now restarts as soon as its consumer is deleted. Before, it stalled for about 40 seconds until the client noticed missed heartbeats. A plain `consumeJetStream()` lease still relies on the client's own reset.
+A recovering JetStream session, including every reducing session, now restarts as soon as the server confirms its consumer was deleted. Before, it stalled for about 40 seconds until the client noticed missed heartbeats. A no-responders reply while the consumer still exists, or while the client is already recreating it, does not restart the session. Recovering sessions also request idle heartbeats every 5 seconds. A plain `consumeJetStream()` lease still relies on the client's own reset.
 
 A JetStream lease no longer notifies `subscribe()` listeners for every replayed message. Listeners run on phase and restart changes; replay progress is still available from `inspect()`.
 

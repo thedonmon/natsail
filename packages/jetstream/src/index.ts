@@ -691,8 +691,8 @@ async function observeConsumerStatus(
   runtime: NatsRuntime,
   messages: ConsumerMessages,
   options: JetStreamConsumerDiagnosticOptions & { readonly consumer?: { readonly name: string } },
-  onConsumerLost?: () => Promise<void>,
-  lostOn: readonly ConsumerNotification['type'][] = ['consumer_deleted']
+  onConsumerDeleted?: () => Promise<void>,
+  onNotification?: (notification: ConsumerNotification) => void
 ): Promise<void> {
   const adapter = runtime[NATS_RUNTIME_ADAPTER]
   try {
@@ -700,8 +700,9 @@ async function observeConsumerStatus(
       reportConsumerBufferSignal(adapter.telemetry, notification)
       const diagnostic = consumerDiagnostic(notification, options)
       if (diagnostic) adapter.reportDiagnostic(diagnostic)
-      if (onConsumerLost && lostOn.includes(notification.type)) {
-        await onConsumerLost()
+      onNotification?.(notification)
+      if (notification.type === 'consumer_deleted' && onConsumerDeleted) {
+        await onConsumerDeleted()
         return
       }
     }
@@ -818,13 +819,15 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
   private readonly replayStartedAt: number
   private batchSettlement = Promise.resolve()
   private statusFailure?: Error
+  private consumerResets = 0
+  private confirmingLoss = false
 
   constructor(
     private readonly runtime: NatsRuntime,
     private readonly options: JetStreamSubscriptionOptions<T>,
     private readonly handler: JetStreamHandler<T>,
     private readonly batchControl?: JetStreamBatchHandlerControl,
-    /** Fails the attempt on a lost consumer instead of waiting for the SDK's heartbeat reset. */
+    /** Fails the attempt once the server confirms its consumer is gone, instead of waiting for heartbeats. */
     private readonly recovered = false
   ) {
     this.telemetry = runtime[NATS_RUNTIME_ADAPTER].telemetry
@@ -964,28 +967,25 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
         this.options.maxBufferedBytes === undefined
           ? { max_messages: this.options.maxBufferedMessages ?? 32 }
           : { max_bytes: this.options.maxBufferedBytes }
-      this.messages = await this.consumer.consume(consumeOptions)
+      // Like processors, recovering leases detect a stalled pull within seconds.
+      this.messages = await this.consumer.consume(
+        this.recovered ? { ...consumeOptions, idle_heartbeat: 5_000 } : consumeOptions
+      )
       if (this.closeRequested || this.options.signal?.aborted) {
         if (!this.caughtUpSettled) this.rejectCaughtUp(new JetStreamCatchUpCancelledError())
         this.resolveReady()
         return
       }
+      const consumer = this.consumer
       const messages = this.messages
       void observeConsumerStatus(
         runtime,
         messages,
         this.options,
+        undefined,
         this.recovered
-          ? async () => {
-              if (this.closeRequested) return
-              this.statusFailure = new Error(
-                `The ordered JetStream consumer on ${this.options.stream} was deleted`
-              )
-              await messages.close().catch(() => undefined)
-            }
-          : undefined,
-        // A pull to a deleted ordered consumer answers 503, not 409.
-        ['consumer_deleted', 'no_responders']
+          ? (notification) => this.watchConsumer(consumer, messages, notification)
+          : undefined
       )
       abort = () => {
         void this.close().catch(() => undefined)
@@ -1169,6 +1169,50 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
       this.readySettled = true
       this.readyState.resolve()
     }
+  }
+
+  private watchConsumer(
+    consumer: Consumer,
+    messages: ConsumerMessages,
+    notification: ConsumerNotification
+  ): void {
+    if (notification.type === 'reset' || notification.type === 'ordered_consumer_recreated') {
+      this.consumerResets += 1
+    }
+    if (
+      (notification.type === 'consumer_deleted' || notification.type === 'no_responders') &&
+      !this.confirmingLoss
+    ) {
+      this.confirmingLoss = true
+      void this.confirmConsumerLoss(consumer, messages)
+        .catch(() => undefined)
+        .finally(() => {
+          this.confirmingLoss = false
+        })
+    }
+  }
+
+  /**
+   * A 503 also follows leader moves and brief outages, so fail the attempt only
+   * when the server confirms the consumer is gone and the client is not
+   * already recreating it; a racing client reset would otherwise be orphaned.
+   */
+  private async confirmConsumerLoss(consumer: Consumer, messages: ConsumerMessages) {
+    const resets = this.consumerResets
+    const { name } = await consumer.info(true)
+    try {
+      await consumer.info()
+      return
+    } catch (error) {
+      const missing = (error as { name?: unknown } | null)?.name
+      if (missing !== 'ConsumerNotFoundError' && missing !== 'StreamNotFoundError') return
+    }
+    if (this.closeRequested || resets !== this.consumerResets) return
+    if ((await consumer.info(true)).name !== name) return
+    this.statusFailure = new Error(
+      `The ordered JetStream consumer on ${this.options.stream} was deleted`
+    )
+    await messages.close().catch(() => undefined)
   }
 
   private advanceInitialReplay(cursor?: StreamCursor): void {
