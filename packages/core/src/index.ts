@@ -74,6 +74,17 @@ export interface CoreSubscriptionBaseOptions {
 
 export type CoreSubscriptionOptions<T> = CoreSubscriptionBaseOptions & PayloadDecoding<T, Msg>
 
+export {
+  defineSubject,
+  NatsSubjectTemplateError,
+  wildcard,
+  type NatsSubjectTemplateErrorCode,
+  type SubjectDefinition,
+  type SubjectParams,
+  type SubjectSubscribeParams,
+  type SubjectWildcard,
+} from './subject-template.js'
+
 export interface CoreRequestBaseOptions {
   subject: string
   data?: Payload
