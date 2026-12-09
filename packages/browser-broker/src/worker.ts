@@ -521,6 +521,7 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
       if (!subscription.resumeRequired) {
         this.postState(subscription, 'live', undefined, subscription.lastCursor)
         this.flush(subscription)
+        this.assertAttached(subscription)
       }
       this.recordQueueTelemetry()
     } catch (error) {
@@ -586,10 +587,16 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
         physical.closed = true
         if (this.sources.get(key) === physical) this.sources.delete(key)
       }
-      unsubscribe()
-      const released = (handle?.release() ?? Promise.resolve()).catch(() => {
-        this.telemetryEvent('physical-source-release-failed')
-      })
+      // Cleanup runs deferred so a throwing registry cannot replace the open failure.
+      const opened = handle
+      const released = Promise.resolve()
+        .then(() => {
+          unsubscribe()
+          return opened?.release()
+        })
+        .catch(() => {
+          this.telemetryEvent('physical-source-release-failed')
+        })
       return { error, released }
     }
   }
