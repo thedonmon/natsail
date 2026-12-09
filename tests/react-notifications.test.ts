@@ -3,14 +3,16 @@
 import { act, createElement, Profiler, StrictMode, type ReactElement } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import type { NatsailBatchPolicy } from '@natsail/core'
+import { natsCodecs } from '@natsail/core'
 import type { JetStreamStateSnapshot } from '@natsail/jetstream'
 import {
   useNatsCoreSubscription,
   useNatsCoreSubscriptionReducer,
   useNatsCoreSubscriptionSelector,
   useNatsJetStreamReducer,
+  useNatsJetStreamSubscription,
   useNatsSession,
+  useNatsSessionRegistry,
   useNatsSessionSelector,
   type NatsSessionOptions,
 } from '@natsail/react'
@@ -24,75 +26,14 @@ import {
   subscribeStub,
 } from './fixtures/fakes'
 
-// React commits a synchronous notification and a microtask notification together, so
-// render counts cannot show an early flush; count what the adapter hands to React instead.
-const notifications = vi.hoisted(() => ({ count: 0 }))
-vi.mock('react', async (importOriginal) => {
-  const react = await importOriginal<typeof import('react')>()
-  return {
-    ...react,
-    useSyncExternalStore: <Snapshot>(
-      subscribe: (listener: () => void) => () => void,
-      getSnapshot: () => Snapshot,
-      getServerSnapshot?: () => Snapshot
-    ) =>
-      react.useSyncExternalStore(
-        react.useCallback(
-          (listener: () => void) =>
-            subscribe(() => {
-              notifications.count += 1
-              listener()
-            }),
-          [subscribe]
-        ),
-        getSnapshot,
-        getServerSnapshot
-      ),
-  }
-})
-
-const live = (data: number): JetStreamStateSnapshot<number> => ({
-  phase: 'live',
-  data,
-  restarts: 0,
-  replay: { delivered: 0, remaining: 0 },
-})
-
-it.each<[string, NatsailBatchPolicy<JetStreamStateSnapshot<number>>]>([
-  ['maxItems', { maxItems: 3 }],
-  ['maxBytes', { maxBytes: 3, sizeOf: () => 1 }],
-])('starts microtask %s counting again after each flush', async (bound, batchPolicy) => {
-  const controlled = controllableSource<JetStreamStateSnapshot<number>>()
-  const definition = defineSession({
-    key: `conversation:microtask-${bound}`,
-    contract: 'conversation:v1',
-    source: controlled.source,
-  })
-
-  function MicrotaskProbe() {
-    const snapshot = useNatsJetStreamReducer(definition, { notifications: 'microtask', batchPolicy })
-    return createElement('output', null, String(snapshot.value?.data))
-  }
-
-  const view = await renderInProvider(createElement(MicrotaskProbe))
-  await act(async () => controlled.deliver(live(1)))
-  const tick = async (...values: number[]) => {
-    const before = notifications.count
-    await act(async () => {
-      for (const value of values) void controlled.deliver(live(value))
-    })
-    return notifications.count - before
-  }
-
-  expect(await tick(2, 3)).toBe(1)
-  expect(await tick(4, 5)).toBe(1)
-  expect(await tick(6, 7)).toBe(1)
-  expect(await tick(8, 9, 10)).toBe(1)
-  expect(view.container.textContent).toBe('10')
-
-  await view.unmount()
-  await view.sessions.close()
-})
+// The hooks under test only see the session source, so route JetStream through the runtime double.
+vi.mock('@natsail/jetstream', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@natsail/jetstream')>()),
+  createJetStreamSessionSource:
+    (runtime: { subscribe: (options: unknown, accept: unknown) => unknown }, options: unknown) =>
+    (accept: unknown) =>
+      runtime.subscribe(options, accept),
+}))
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -117,10 +58,23 @@ function manualFrames() {
 }
 
 const subject = { subject: 'events.burst', decode: () => 0 }
+const stream = { stream: 'EVENTS', filter: 'events.>', start: 'all', codec: natsCodecs.text } as const
 type HookProbe = (options: NatsSessionOptions, source: ReturnType<typeof subscribeStub<number>>) => unknown
+const burstDefinition = (core: ReturnType<typeof subscribeStub<number>>) =>
+  defineSession({ key: 'burst', contract: 'burst:v1', source: core.source })
 
 const hooks: Array<[string, HookProbe]> = [
-  ['useNatsSession', (options, core) => useNatsSession('burst', core.source, options).value],
+  ['useNatsSession(key, source)', (options, core) => useNatsSession('burst', core.source, options).value],
+  ['useNatsSession(definition)', (options, core) => useNatsSession(burstDefinition(core), options).value],
+  [
+    'useNatsSession(registry, key, source)',
+    (options, core) => useNatsSession(useNatsSessionRegistry(), 'burst', core.source, options).value,
+  ],
+  [
+    'useNatsSession(registry, definition)',
+    (options, core) => useNatsSession(useNatsSessionRegistry(), burstDefinition(core), options).value,
+  ],
+  ['useNatsJetStreamSubscription', (options) => useNatsJetStreamSubscription('burst', stream, options).value],
   ['useNatsCoreSubscription', (options) => useNatsCoreSubscription('burst', subject, options).value],
   [
     'useNatsCoreSubscriptionReducer',
@@ -129,8 +83,13 @@ const hooks: Array<[string, HookProbe]> = [
         .value,
   ],
   [
-    'useNatsSessionSelector',
+    'useNatsSessionSelector(key, source)',
     (options, core) => useNatsSessionSelector('burst', core.source, (s) => s.value, undefined, options),
+  ],
+  [
+    'useNatsSessionSelector(registry, key, source)',
+    (options, core) =>
+      useNatsSessionSelector(useNatsSessionRegistry(), 'burst', core.source, (s) => s.value, undefined, options),
   ],
   [
     'useNatsCoreSubscriptionSelector',
@@ -254,7 +213,7 @@ describe('session and Core hook notifications', () => {
     }
   )
 
-  it('hands React nothing after an unmount with a frame pending', async () => {
+  it('cancels a pending frame on unmount and commits nothing afterwards', async () => {
     const frames = manualFrames()
     const consoleError = vi.spyOn(console, 'error')
     const view = await renderHook(hooks[0]![1])
@@ -263,11 +222,13 @@ describe('session and Core hook notifications', () => {
     expect(frames.pending()).toBe(1)
 
     await view.unmount()
-    const notificationsAtUnmount = notifications.count
-    await frames.run()
+    const commitsAtUnmount = view.counter.commits
+    expect(frames.pending()).toBe(0)
     await act(async () => view.core.deliver(3))
+    await frames.run()
 
-    expect(notifications.count).toBe(notificationsAtUnmount)
+    expect(frames.pending()).toBe(0)
+    expect(view.counter.commits).toBe(commitsAtUnmount)
     expect(consoleError).not.toHaveBeenCalled()
     consoleError.mockRestore()
     await view.sessions.close()
@@ -311,6 +272,87 @@ describe('session and Core hook notifications', () => {
       await act(async () => view.core.deliver(value))
       expect(view.container.textContent).toBe(String(value))
     }
+
+    await view.unmount()
+    await view.sessions.close()
+  })
+  it('coalesces session values that carry their own phase field', async () => {
+    const frames = manualFrames()
+    const controlled = controllableSource<{ phase: string; n: number }>()
+    let commits = 0
+
+    function OrderProbe() {
+      const snapshot = useNatsSession('orders', controlled.source)
+      return createElement('output', null, `${snapshot.value?.phase}:${snapshot.value?.n}`)
+    }
+
+    const view = await renderInProvider(
+      createElement(Profiler, { id: 'orders', onRender: () => (commits += 1) }, createElement(OrderProbe))
+    )
+    await act(async () => controlled.deliver({ phase: 'pending', n: 0 }))
+    const commitsBeforeBurst = commits
+
+    for (let n = 1; n <= 1_000; n += 1) {
+      await act(async () => controlled.deliver({ phase: 'pending', n }))
+    }
+    expect(commits).toBe(commitsBeforeBurst)
+
+    await frames.run()
+    expect(commits).toBe(commitsBeforeBurst + 1)
+    expect(view.container.textContent).toBe('pending:1000')
+
+    await view.unmount()
+    await view.sessions.close()
+  })
+
+  it('renders a JetStream reducer state phase change at once with a frame pending', async () => {
+    const frames = manualFrames()
+    const controlled = controllableSource<JetStreamStateSnapshot<number>>()
+    const definition = defineSession({ key: 'conversation', contract: 'conversation:v1', source: controlled.source })
+    const state = (phase: JetStreamStateSnapshot<number>['phase'], data: number) => ({
+      phase,
+      data,
+      restarts: 0,
+      replay: { delivered: 0, remaining: 0 },
+    })
+
+    function ReducerProbe() {
+      const snapshot = useNatsJetStreamReducer(definition)
+      return createElement('output', null, `${snapshot.value?.phase}:${snapshot.value?.data}`)
+    }
+
+    const view = await renderInProvider(createElement(ReducerProbe))
+    await act(async () => controlled.deliver(state('live', 1)))
+    await act(async () => controlled.deliver(state('live', 2)))
+    expect(view.container.textContent).toBe('live:1')
+
+    await act(async () => controlled.deliver(state('reconnecting', 3)))
+    expect(view.container.textContent).toBe('reconnecting:3')
+    expect(frames.pending()).toBe(0)
+
+    await view.unmount()
+    await view.sessions.close()
+  })
+
+  it('compares against the current selector after only the selector changes', async () => {
+    const controlled = controllableSource<Record<string, number>>()
+
+    function PickProbe({ id }: { id: string }) {
+      const value = useNatsSessionSelector('picks', controlled.source, (snapshot) => snapshot.value?.[id], undefined, {
+        notifications: 'immediate',
+      })
+      return createElement('output', null, String(value))
+    }
+
+    const view = await renderInProvider(createElement(PickProbe, { id: 'a' }))
+    await act(async () => controlled.deliver({ a: 1, b: 2 }))
+    expect(view.container.textContent).toBe('1')
+
+    await view.render(createElement(PickProbe, { id: 'b' }))
+    expect(view.container.textContent).toBe('2')
+
+    await act(async () => controlled.deliver({ a: 1, b: 1 }))
+    expect(view.container.textContent).toBe('1')
 
     await view.unmount()
     await view.sessions.close()

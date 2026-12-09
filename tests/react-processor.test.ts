@@ -206,7 +206,7 @@ describe('React explicit-ack processor adapter', () => {
     await view.sessions.close()
   })
 
-  it('commits only when phase, restarts or error change, not on every delivery notification', async () => {
+  it('commits when phase, restarts or error change, not on every delivery notification', async () => {
     let inspection = processorInspection()
     const listeners = new Set<() => void>()
     mocks.processJetStream.mockReturnValue({
@@ -238,7 +238,8 @@ describe('React explicit-ack processor adapter', () => {
         },
         async () => undefined
       )
-      return createElement('output', null, `${snapshot.phase}:${snapshot.restarts}`)
+      const error = snapshot.error instanceof Error ? `:${snapshot.error.message}` : ''
+      return createElement('output', null, `${snapshot.phase}:${snapshot.restarts}${error}`)
     }
 
     const view = await renderInProvider(
@@ -254,10 +255,16 @@ describe('React explicit-ack processor adapter', () => {
     }
     expect(commits - commitsBeforeDeliveries).toBe(0)
 
-    const failure = new Error('handler failed')
-    await notify({ phase: 'error', error: failure })
-    expect(view.container.textContent).toBe('error:0')
+    await notify({ phase: 'error', error: new Error('handler failed') })
+    expect(view.container.textContent).toBe('error:0:handler failed')
     expect(commits - commitsBeforeDeliveries).toBe(1)
+
+    await notify({ restarts: 1 })
+    expect(view.container.textContent).toBe('error:1:handler failed')
+
+    await notify({ error: new Error('handler failed again') })
+    expect(view.container.textContent).toBe('error:1:handler failed again')
+    expect(commits - commitsBeforeDeliveries).toBe(3)
 
     await view.unmount()
     await view.sessions.close()

@@ -339,7 +339,9 @@ export function useNatsSession<T>(
         ? maybeOptions
         : sourceOrOptions
   ) as NatsSessionOptions | undefined
-  return useSessionSelection(resolved, selectSnapshot, Object.is, options?.notifications)
+  return useSessionSelection(resolved, selectSnapshot, Object.is, {
+    notifications: options?.notifications,
+  })
 }
 
 /** Opens a shared Core NATS subscription through the nearest NatsProvider. */
@@ -372,14 +374,12 @@ export function useNatsJetStreamReducer<State>(
     () => (options.batchPolicy ? defineNatsailBatchPolicy(options.batchPolicy) : undefined),
     [options.batchPolicy]
   )
-  return useSessionSelection(
-    resolved,
-    selectSnapshot,
-    Object.is,
-    options.notifications,
+  return useSessionSelection(resolved, selectSnapshot, Object.is, {
+    notifications: options.notifications,
     batchPolicy,
-    options.scheduler
-  )
+    batchScheduler: options.scheduler,
+    statePhase: true,
+  })
 }
 
 /** Selects one projection while preserving atomic replay and coalesced live renders. */
@@ -394,14 +394,12 @@ export function useNatsJetStreamReducerSelector<State, Selected>(
     () => (options.batchPolicy ? defineNatsailBatchPolicy(options.batchPolicy) : undefined),
     [options.batchPolicy]
   )
-  return useSessionSelection(
-    resolved,
-    selector,
-    isEqual,
-    options.notifications,
+  return useSessionSelection(resolved, selector, isEqual, {
+    notifications: options.notifications,
     batchPolicy,
-    options.scheduler
-  )
+    batchScheduler: options.scheduler,
+    statePhase: true,
+  })
 }
 
 export interface NatsJetStreamProcessorSnapshot {
@@ -585,7 +583,7 @@ export function useNatsSessionSelector<T, Selected>(
     | undefined
   const options = (providerCall ? isEqualOrOptions : maybeOptions) as NatsSessionOptions | undefined
 
-  return useSessionSelection(resolved, selector, isEqual, options?.notifications)
+  return useSessionSelection(resolved, selector, isEqual, { notifications: options?.notifications })
 }
 
 function useRequiredContext(): NatsContextValue {
@@ -652,13 +650,24 @@ function isSessionDefinition<T>(value: unknown): value is SessionDefinition<T> {
   )
 }
 
+interface SelectionNotifications<T> {
+  notifications?: SessionNotificationMode | undefined
+  batchPolicy?: NatsailBatchPolicy<T> | undefined
+  batchScheduler?: NatsailScheduler | undefined
+  /** The session value is a JetStream state snapshot whose own phase is a notification boundary. */
+  statePhase?: boolean
+}
+
 function useSessionSelection<T, Selected>(
   { registry, key, contract, source }: ResolvedSession<T>,
   selector: (snapshot: SessionSnapshot<T>) => Selected,
   isEqual: (previous: Selected, next: Selected) => boolean = Object.is,
-  notifications: SessionNotificationMode = 'animation-frame',
-  batchPolicy?: NatsailBatchPolicy<T>,
-  batchScheduler?: NatsailScheduler
+  {
+    notifications = 'animation-frame',
+    batchPolicy,
+    batchScheduler,
+    statePhase = false,
+  }: SelectionNotifications<T> = {}
 ): Selected {
   const handle = useSessionHandle(registry, key, contract, source)
   const selectorRef = useRef(selector)
@@ -695,13 +704,12 @@ function useSessionSelection<T, Selected>(
       // A failed hook keeps its error snapshot until the handle changes or it remounts.
       if (!handle || failureRef.current?.handle === handle) return () => undefined
 
-      let selected = getSelection()
       let cancelled = false
       let failed = false
       let unsubscribe: () => void = () => undefined
       let cancelScheduled: (() => void) | undefined
       const window = batchPolicy ? createNatsailBatchWindow(batchPolicy) : undefined
-      let previousPhase = notificationPhase(getSnapshot())
+      let previousPhase = notificationPhase(getSnapshot(), statePhase)
       const cancelPending = () => {
         cancelScheduled?.()
         cancelScheduled = undefined
@@ -780,14 +788,13 @@ function useSessionSelection<T, Selected>(
         if (failed) return
         const snapshot = getSnapshot()
         // Follow every phase change, even one the selection ignores.
-        const phase = notificationPhase(snapshot)
+        const phase = notificationPhase(snapshot, statePhase)
         const notification = classifyStateNotification(previousPhase, phase)
         previousPhase = phase
+        // Compare with the last selection React read, which follows selector changes between renders.
+        const previous = cacheRef.current
         const next = getSelection()
-        if (!isEqualRef.current(selected, next)) {
-          selected = next
-          notify(notification, snapshot)
-        }
+        if (!previous || !isEqualRef.current(previous.value, next)) notify(notification, snapshot)
       })
 
       return () => {
@@ -796,21 +803,23 @@ function useSessionSelection<T, Selected>(
         unsubscribe()
       }
     },
-    [batchPolicy, batchScheduler, getSelection, getSnapshot, handle, notifications]
+    [batchPolicy, batchScheduler, getSelection, getSnapshot, handle, notifications, statePhase]
   )
 
   return useSyncExternalStore(subscribe, getSelection, getSelection)
 }
 
 /**
- * Session phase changes notify at once; inside a live session the state phase decides,
- * so the first value after an empty live session is immediate too.
+ * Session phase changes notify at once; inside a live session a JetStream state phase decides,
+ * and the first value after an empty live session is immediate too.
  */
-function notificationPhase(snapshot: SessionSnapshot<unknown>): string {
+function notificationPhase(snapshot: SessionSnapshot<unknown>, statePhase: boolean): string {
   if (snapshot.phase !== 'live') return snapshot.phase
   const value = snapshot.value
   if (value === undefined) return 'empty'
-  if (typeof value !== 'object' || value === null || !('phase' in value)) return 'live'
+  if (!statePhase || typeof value !== 'object' || value === null || !('phase' in value)) {
+    return 'live'
+  }
   const phase = (value as { phase?: unknown }).phase
   return typeof phase === 'string' ? phase : 'live'
 }

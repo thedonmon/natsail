@@ -16,3 +16,5 @@ Fixes:
 
 - `useNatsJetStreamProcessor()` renders only when the phase, restart count or error changes. Before, it rendered twice for every message, once on delivery and once on acknowledgement.
 - Coalesced hooks keep rendering when `requestAnimationFrame` runs its callback synchronously. Before, rendering stopped after the first frame.
+- Session and Core hooks ignore a `phase` field inside message values. Before, a payload such as `{ id, phase: 'pending' }` was read as a state phase and every message rendered at once. Only the JetStream reducer hooks read the state phase.
+- Selector hooks compare new values with the current selector's result. Before, after a rerender changed only the selector, a later value equal to the old selector's result was skipped and the hook kept showing a stale value.
