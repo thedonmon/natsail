@@ -89,7 +89,7 @@ Configure `ackWaitMs`, ordered `backoffMs`, `maxDeliver` (`-1` means unlimited),
 
 Use `maxBufferedMessages` or `maxBufferedBytes` to bound the nats.js pull loop. These modes are mutually exclusive. The runtime reserves the selected capacity before it opens the consumer.
 
-When the runtime has a telemetry sink, this package reports replay duration and remaining work, initial/live delivery counts, handler duration/outcome, redelivery counts, acknowledgement counts by operation (`ack`, `nak`, `term`), checkpoint load/save duration/outcome, recovery attempts, and consumer discard/limit signals. Measurements use the Core reporter and never contain stream, filter, subject, checkpoint key, or consumer names. The existing runtime diagnostic stream retains detailed operator-facing context.
+When the runtime has a telemetry sink, this package reports replay duration and remaining work, initial/live delivery counts, handler duration/outcome, redelivery counts, acknowledgement counts by operation (`ack`, `nak`, `term`), checkpoint load/save duration/outcome, recovery attempts, and consumer discard/limit signals. Measurements use the Core reporter and never contain stream, filter, subject, checkpoint key, or consumer names. The existing runtime diagnostic stream retains detailed operator-facing context. `natsail.jetstream.replay.remaining` is sampled: it is reported when the lease phase changes and after every 100th replayed delivery, and an unchanged value is not reported again.
 
 The checkpoint scope includes normalized filters. Set `resume.scope` when a codec, decoder, or domain-model change must invalidate an old checkpoint.
 

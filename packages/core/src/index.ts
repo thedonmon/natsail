@@ -208,7 +208,7 @@ export type NatsailTelemetryDurationName =
 interface NatsailTelemetryEventBase {
   /** Monotonic clock value supplied by the runtime host. */
   readonly at: number
-  readonly attributes?: NatsailTelemetryAttributes
+  readonly attributes?: NatsailTelemetryAttributes | undefined
 }
 
 export type NatsailTelemetryEvent =
@@ -242,11 +242,28 @@ export interface NatsailTelemetryClock {
   now(): number
 }
 
-/** Adapter-facing reporter. It is always safe to call, even when the sink throws. */
+/** Adapter-facing reporter. Every method is safe to call, even when the sink or clock throws. */
 export interface NatsailTelemetryReporter {
+  /** False without a sink. Measurement methods then return without reading the clock. */
   readonly enabled: boolean
+  /** Reads the clock. A throwing or non-finite clock reads as 0. */
   now(): number
-  record(event: NatsailTelemetryEvent): void
+  counter(
+    name: NatsailTelemetryCounterName,
+    value: number,
+    attributes?: NatsailTelemetryAttributes
+  ): void
+  gauge(
+    name: NatsailTelemetryGaugeName,
+    value: number,
+    attributes?: NatsailTelemetryAttributes
+  ): void
+  /** Records the time elapsed since `startedAt`, a value returned by `now()`. */
+  duration(
+    name: NatsailTelemetryDurationName,
+    startedAt: number,
+    attributes?: NatsailTelemetryAttributes
+  ): void
 }
 
 export interface NatsailTelemetryReporterOptions {
@@ -264,7 +281,10 @@ const defaultTelemetryClock: NatsailTelemetryClock = {
 export function createNatsailTelemetryReporter(
   options: NatsailTelemetryReporterOptions = {}
 ): NatsailTelemetryReporter {
-  const clock = options.clock ?? defaultTelemetryClock
+  const { sink, clock = defaultTelemetryClock } = options
+  const enabled = sink !== undefined
+  const base = options.attributes && Object.freeze({ ...options.attributes })
+  const merged = new WeakMap<NatsailTelemetryAttributes, NatsailTelemetryAttributes>()
   const now = () => {
     try {
       const value = clock.now()
@@ -273,22 +293,49 @@ export function createNatsailTelemetryReporter(
       return 0
     }
   }
-  return Object.freeze({
-    enabled: options.sink !== undefined,
+  // Sinks only see frozen attributes, so a sink that mutates them cannot change later events.
+  const merge = (attributes = base) => {
+    if (attributes === base || (!base && Object.isFrozen(attributes))) return attributes
+    let result = merged.get(attributes!)
+    if (!result) {
+      result = Object.freeze({ ...base, ...attributes })
+      // Only frozen objects are cached: their contents cannot change after the first merge.
+      if (Object.isFrozen(attributes)) merged.set(attributes!, result)
+    }
+    return result
+  }
+  // Telemetry is observational: a throwing sink or attribute getter never reaches the caller.
+  const reporter: NatsailTelemetryReporter = {
+    enabled,
     now,
-    record: (event: NatsailTelemetryEvent) => {
+    counter: (name, value, attributes) => {
+      if (!enabled) return
       try {
-        options.sink?.record({
-          ...event,
-          ...(options.attributes === undefined && event.attributes === undefined
-            ? {}
-            : { attributes: { ...options.attributes, ...event.attributes } }),
-        })
-      } catch {
-        // Telemetry is observational. A sink can never change runtime behavior.
-      }
+        sink.record({ type: 'counter', name, value, at: now(), attributes: merge(attributes) })
+      } catch {}
     },
-  })
+    gauge: (name, value, attributes) => {
+      if (!enabled) return
+      try {
+        sink.record({ type: 'gauge', name, value, at: now(), attributes: merge(attributes) })
+      } catch {}
+    },
+    duration: (name, startedAt, attributes) => {
+      if (!enabled) return
+      const at = now()
+      const elapsed = at - startedAt
+      try {
+        sink.record({
+          type: 'duration',
+          name,
+          durationMs: elapsed > 0 ? elapsed : 0,
+          at,
+          attributes: merge(attributes),
+        })
+      } catch {}
+    },
+  }
+  return Object.freeze(reporter)
 }
 
 /** A cancellable task scheduled against a host-provided clock. */
@@ -529,12 +576,9 @@ export function createNatsailBatcher<T>(
 
   const recordFlush = (reason: NatsailBatchFlushReason) => {
     if (!options.telemetry?.enabled) return
-    options.telemetry.record({
-      type: 'counter',
-      name: 'natsail.batch.flushes',
-      value: 1,
-      at: options.telemetry.now(),
-      attributes: { reason, source: options.source ?? 'core' },
+    options.telemetry.counter('natsail.batch.flushes', 1, {
+      reason,
+      source: options.source ?? 'core',
     })
   }
   const clearTimer = () => {
@@ -643,15 +687,7 @@ export function createNatsailWorkController(
       if (budget.scheduler.now() - startedAt < budget.yieldAfterMs) return
       await budget.scheduler.yield()
       startedAt = budget.scheduler.now()
-      if (telemetry?.enabled) {
-        telemetry.record({
-          type: 'counter',
-          name: 'natsail.work.yields',
-          value: 1,
-          at: telemetry.now(),
-          attributes: { source },
-        })
-      }
+      telemetry?.counter('natsail.work.yields', 1, { source })
     },
     reset: () => {
       startedAt = budget.scheduler.now()
@@ -1309,12 +1345,12 @@ class DefaultNatsRuntime implements NatsRuntime {
     try {
       const connection = await this.connection()
       connection.publish(subject, data, options)
-      this.recordDuration('natsail.core.publish.duration', startedAt, {
+      this.telemetry.duration('natsail.core.publish.duration', startedAt, {
         outcome: 'success',
         source: 'core',
       })
     } catch (error) {
-      this.recordDuration('natsail.core.publish.duration', startedAt, {
+      this.telemetry.duration('natsail.core.publish.duration', startedAt, {
         outcome: 'failure',
         source: 'core',
       })
@@ -1358,13 +1394,13 @@ class DefaultNatsRuntime implements NatsRuntime {
       const result = await (options.signal
         ? rejectWhenAborted(runtimeBound, options.signal)
         : runtimeBound)
-      this.recordDuration('natsail.core.request.duration', startedAt, {
+      this.telemetry.duration('natsail.core.request.duration', startedAt, {
         outcome: 'success',
         source: 'core',
       })
       return result
     } catch (error) {
-      this.recordDuration('natsail.core.request.duration', startedAt, {
+      this.telemetry.duration('natsail.core.request.duration', startedAt, {
         outcome: 'failure',
         source: 'core',
       })
@@ -1489,7 +1525,7 @@ class DefaultNatsRuntime implements NatsRuntime {
 
       const startedAt = this.telemetry.enabled ? this.telemetry.now() : 0
       this.assertOpen()
-      this.recordCounter('natsail.connection.attempts', 1, { source: 'runtime' })
+      this.telemetry.counter('natsail.connection.attempts', 1, { source: 'runtime' })
       this.assertOpen()
       this.eventStream.setStatus('connecting')
       const cancellation = new AbortController()
@@ -1547,7 +1583,7 @@ class DefaultNatsRuntime implements NatsRuntime {
           message: 'The NATS connection attempt failed or was cancelled',
           details: { attempt, attemptId, disposed: this.closeRequested, failureCategory },
         })
-        this.recordDuration('natsail.connection.attempt.duration', startedAt, {
+        this.telemetry.duration('natsail.connection.attempt.duration', startedAt, {
           outcome: 'failure',
           source: 'runtime',
         })
@@ -1609,7 +1645,7 @@ class DefaultNatsRuntime implements NatsRuntime {
         details: { attempt, attemptId },
       })
       this.assertOpen()
-      this.recordDuration('natsail.connection.attempt.duration', startedAt, {
+      this.telemetry.duration('natsail.connection.attempt.duration', startedAt, {
         outcome: 'success',
         source: 'runtime',
       })
@@ -1641,7 +1677,7 @@ class DefaultNatsRuntime implements NatsRuntime {
       details: { generation: this.connectionGeneration, ...diagnostic.details },
     })
     // The event stream terminates at shutdown. Telemetry can still report a late factory result.
-    this.recordCounter('natsail.connection.transitions', 1, {
+    this.telemetry.counter('natsail.connection.transitions', 1, {
       source: diagnostic.source,
       state: diagnostic.code,
       ...(failureCategory === undefined ? {} : { failureCategory }),
@@ -1741,7 +1777,7 @@ class DefaultNatsRuntime implements NatsRuntime {
           message: 'A Core NATS subscription is consuming too slowly',
           details: { pending: status.pending },
         })
-        this.recordCounter('natsail.buffer.signals', 1, {
+        this.telemetry.counter('natsail.buffer.signals', 1, {
           source: 'core',
           signal: 'slow-consumer',
         })
@@ -1903,7 +1939,7 @@ class DefaultNatsRuntime implements NatsRuntime {
       error,
       details: { resource: code, limit, used, requested },
     })
-    this.recordCounter('natsail.runtime.resource.operations', 1, {
+    this.telemetry.counter('natsail.runtime.resource.operations', 1, {
       action: 'rejected',
       resource: code,
       source: 'runtime',
@@ -1914,7 +1950,7 @@ class DefaultNatsRuntime implements NatsRuntime {
   private markDisconnected(): void {
     if (!this.telemetry.enabled || this.disconnectedAt !== undefined) return
     this.disconnectedAt = this.telemetry.now()
-    this.recordCounter('natsail.connection.transitions', 1, {
+    this.telemetry.counter('natsail.connection.transitions', 1, {
       source: 'runtime',
       state: 'disconnected',
     })
@@ -1924,35 +1960,35 @@ class DefaultNatsRuntime implements NatsRuntime {
     if (this.disconnectedAt === undefined) return
     const startedAt = this.disconnectedAt
     this.disconnectedAt = undefined
-    this.recordCounter('natsail.connection.transitions', 1, {
+    this.telemetry.counter('natsail.connection.transitions', 1, {
       source: 'runtime',
       state: 'recovered',
     })
-    this.recordDuration('natsail.connection.recovery.duration', startedAt, {
+    this.telemetry.duration('natsail.connection.recovery.duration', startedAt, {
       outcome: 'success',
       source: 'runtime',
     })
   }
 
   private recordResourceTelemetry(action: 'allocated' | 'released'): void {
-    this.recordCounter('natsail.runtime.resource.operations', 1, {
+    this.telemetry.counter('natsail.runtime.resource.operations', 1, {
       action,
       resource: 'managed',
       source: 'runtime',
     })
-    this.recordGauge('natsail.runtime.resources.active', this.resources.size, {
+    this.telemetry.gauge('natsail.runtime.resources.active', this.resources.size, {
       resource: 'managed',
       source: 'runtime',
     })
-    this.recordGauge('natsail.runtime.capacity.used', this.usedJetStreamConsumers, {
+    this.telemetry.gauge('natsail.runtime.capacity.used', this.usedJetStreamConsumers, {
       resource: 'jetstream-consumers',
       source: 'runtime',
     })
-    this.recordGauge('natsail.runtime.capacity.used', this.usedBufferedMessages, {
+    this.telemetry.gauge('natsail.runtime.capacity.used', this.usedBufferedMessages, {
       resource: 'buffered-messages',
       source: 'runtime',
     })
-    this.recordGauge('natsail.runtime.capacity.used', this.usedBufferedBytes, {
+    this.telemetry.gauge('natsail.runtime.capacity.used', this.usedBufferedBytes, {
       resource: 'buffered-bytes',
       source: 'runtime',
     })
@@ -1966,57 +2002,11 @@ class DefaultNatsRuntime implements NatsRuntime {
     ] as const
     for (const [resource, value] of limits) {
       if (value === undefined) continue
-      this.recordGauge('natsail.runtime.capacity.limit', value, {
+      this.telemetry.gauge('natsail.runtime.capacity.limit', value, {
         resource,
         source: 'runtime',
       })
     }
-  }
-
-  private recordCounter(
-    name: NatsailTelemetryCounterName,
-    value: number,
-    attributes?: NatsailTelemetryAttributes
-  ): void {
-    if (!this.telemetry.enabled) return
-    this.telemetry.record({
-      type: 'counter',
-      name,
-      value,
-      at: this.telemetry.now(),
-      ...(attributes === undefined ? {} : { attributes }),
-    })
-  }
-
-  private recordGauge(
-    name: NatsailTelemetryGaugeName,
-    value: number,
-    attributes?: NatsailTelemetryAttributes
-  ): void {
-    if (!this.telemetry.enabled) return
-    this.telemetry.record({
-      type: 'gauge',
-      name,
-      value,
-      at: this.telemetry.now(),
-      ...(attributes === undefined ? {} : { attributes }),
-    })
-  }
-
-  private recordDuration(
-    name: NatsailTelemetryDurationName,
-    startedAt: number,
-    attributes?: NatsailTelemetryAttributes
-  ): void {
-    if (!this.telemetry.enabled) return
-    const at = this.telemetry.now()
-    this.telemetry.record({
-      type: 'duration',
-      name,
-      durationMs: Math.max(0, at - startedAt),
-      at,
-      ...(attributes === undefined ? {} : { attributes }),
-    })
   }
 
   private validateAllocation(name: string, value: number): void {

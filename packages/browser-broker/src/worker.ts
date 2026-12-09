@@ -2,7 +2,7 @@ import { createNatsailTelemetryReporter } from '@natsail/core'
 import type {
   NatsailTelemetryAttributes,
   NatsailTelemetryClock,
-  NatsailTelemetryEvent,
+  NatsailTelemetryGaugeName,
   NatsailTelemetryReporter,
   NatsailTelemetrySink,
 } from '@natsail/core'
@@ -143,6 +143,8 @@ export interface BrowserBrokerWorkerHost {
   sweepIdleClients(at?: number): Promise<void>
   close(): Promise<void>
 }
+
+const browserBrokerAttributes = Object.freeze({ source: 'browser-broker' })
 
 class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
   private readonly clients = new Map<MessagePort, HostClient>()
@@ -1064,27 +1066,14 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
 
   private telemetryEvent(action: string): void {
     if (!this.telemetry.enabled) return
-    this.recordTelemetry({
-      type: 'counter',
-      name: 'natsail.browser.broker.events',
-      value: 1,
-      at: this.telemetry.now(),
-      attributes: { action, source: 'browser-broker' },
+    this.telemetry.counter('natsail.browser.broker.events', 1, {
+      action,
+      source: 'browser-broker',
     })
   }
 
-  private telemetryGauge(
-    name: Extract<NatsailTelemetryEvent, { type: 'gauge' }>['name'],
-    value: number
-  ) {
-    if (!this.telemetry.enabled) return
-    this.recordTelemetry({
-      type: 'gauge',
-      name,
-      value,
-      at: this.telemetry.now(),
-      attributes: { source: 'browser-broker' },
-    })
+  private telemetryGauge(name: NatsailTelemetryGaugeName, value: number): void {
+    this.telemetry.gauge(name, value, browserBrokerAttributes)
   }
 
   private recordQueueTelemetry(): void {
@@ -1102,10 +1091,6 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     let count = 0
     for (const client of this.clients.values()) if (client.identity !== undefined) count += 1
     return count
-  }
-
-  private recordTelemetry(event: NatsailTelemetryEvent): void {
-    if (this.telemetry.enabled) this.telemetry.record(event)
   }
 
   private post(

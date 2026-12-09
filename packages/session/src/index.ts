@@ -3,8 +3,6 @@ import type {
   CoreSubscriptionOptions,
   NatsailTelemetryAttributes,
   NatsailTelemetryClock,
-  NatsailTelemetryCounterName,
-  NatsailTelemetryGaugeName,
   NatsailTelemetryReporter,
   NatsailTelemetrySink,
   NatsailWorkBudget,
@@ -265,7 +263,7 @@ class SharedSession<T> {
             revision: this.snapshot.revision + 1,
           })
         }
-        recordCounter(this.telemetry, 'natsail.session.lifecycle', 1, {
+        this.telemetry.counter('natsail.session.lifecycle', 1, {
           action: 'closed',
           phase: 'closed',
           source: 'session',
@@ -282,7 +280,7 @@ class SharedSession<T> {
     }
 
     if (!this.restartPromise) {
-      recordCounter(this.telemetry, 'natsail.session.lifecycle', 1, {
+      this.telemetry.counter('natsail.session.lifecycle', 1, {
         action: 'restarting',
         phase: 'reconnecting',
         source: 'session',
@@ -374,7 +372,7 @@ class SharedSession<T> {
     const previousPhase = this.snapshot.phase
     this.snapshot = snapshot
     if (previousPhase !== snapshot.phase) {
-      recordCounter(this.telemetry, 'natsail.session.lifecycle', 1, {
+      this.telemetry.counter('natsail.session.lifecycle', 1, {
         action: 'phase-change',
         phase: snapshot.phase,
         source: 'session',
@@ -406,46 +404,11 @@ class SharedSession<T> {
   }
 
   private recordReference(action: 'retained' | 'released-reference'): void {
-    recordCounter(this.telemetry, 'natsail.session.references', 1, {
-      action,
-      source: 'session',
-    })
-    recordGauge(this.telemetry, 'natsail.session.references.active', this.references, {
+    this.telemetry.counter('natsail.session.references', 1, { action, source: 'session' })
+    this.telemetry.gauge('natsail.session.references.active', this.references, {
       source: 'session',
     })
   }
-}
-
-function recordCounter(
-  telemetry: NatsailTelemetryReporter,
-  name: NatsailTelemetryCounterName,
-  value: number,
-  attributes?: NatsailTelemetryAttributes
-): void {
-  if (!telemetry.enabled) return
-  telemetry.record({
-    type: 'counter',
-    name,
-    value,
-    at: telemetry.now(),
-    ...(attributes === undefined ? {} : { attributes }),
-  })
-}
-
-function recordGauge(
-  telemetry: NatsailTelemetryReporter,
-  name: NatsailTelemetryGaugeName,
-  value: number,
-  attributes?: NatsailTelemetryAttributes
-): void {
-  if (!telemetry.enabled) return
-  telemetry.record({
-    type: 'gauge',
-    name,
-    value,
-    at: telemetry.now(),
-    ...(attributes === undefined ? {} : { attributes }),
-  })
 }
 
 type SessionEventSubscriber = {
@@ -683,7 +646,7 @@ class DefaultSessionRegistry implements SessionRegistry {
     action: 'opened' | 'restarting' | 'closed',
     phase: NatsailTelemetryAttributes['phase']
   ): void {
-    recordCounter(this.telemetry, 'natsail.session.lifecycle', 1, {
+    this.telemetry.counter('natsail.session.lifecycle', 1, {
       action,
       ...(phase === undefined ? {} : { phase }),
       source: 'session',
@@ -691,9 +654,7 @@ class DefaultSessionRegistry implements SessionRegistry {
   }
 
   private recordActiveSessions(): void {
-    recordGauge(this.telemetry, 'natsail.session.active', this.sessions.size, {
-      source: 'session',
-    })
+    this.telemetry.gauge('natsail.session.active', this.sessions.size, { source: 'session' })
   }
 }
 

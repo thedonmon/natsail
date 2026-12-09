@@ -656,12 +656,9 @@ class DefaultBrowserBrokerClient implements BrowserBrokerClient {
 
   private telemetryEvent(action: string): void {
     if (!this.telemetry.enabled) return
-    this.telemetry.record({
-      type: 'counter',
-      name: 'natsail.browser.broker.events',
-      value: 1,
-      at: this.telemetry.now(),
-      attributes: { action, source: 'browser-broker' },
+    this.telemetry.counter('natsail.browser.broker.events', 1, {
+      action,
+      source: 'browser-broker',
     })
   }
 }

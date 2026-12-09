@@ -210,6 +210,54 @@ describe('JetStream telemetry', () => {
     await nats.close()
   })
 
+  it('never reads the telemetry clock on ordered or processor deliveries without a sink', async () => {
+    const now = vi.fn(() => 0)
+    const nats = fakeConnectionRuntime({ telemetryClock: { now } })
+    const consumer = {
+      consume: vi.fn(async () => messages([message(1), message(2, true)])),
+      delete: vi.fn(async () => true),
+      info: vi.fn(async () => ({
+        num_pending: 1,
+        config: {
+          ack_policy: AckPolicy.Explicit,
+          deliver_policy: DeliverPolicy.All,
+          durable_name: 'private-consumer',
+          filter_subject: filter,
+          replay_policy: ReplayPolicy.Instant,
+        },
+      })),
+    } as unknown as Consumer
+    mocks.getConsumer.mockResolvedValue(consumer)
+    const handled: string[] = []
+
+    const ordered = consumeJetStream(
+      nats,
+      { stream, filter, start: 'all', codec: natsCodecs.text },
+      ({ value }) => {
+        handled.push(value)
+      }
+    )
+    await ordered.closed
+    const processor = processJetStream(
+      nats,
+      {
+        stream,
+        consumer: { mode: 'ensure', name: 'private-consumer' },
+        filter,
+        start: 'all',
+        codec: natsCodecs.text,
+      },
+      ({ value }) => {
+        handled.push(value)
+      }
+    )
+    await processor.closed
+
+    expect(handled).toEqual(['value-1', 'value-2', 'value-1', 'value-2'])
+    expect(now).not.toHaveBeenCalled()
+    await nats.close()
+  })
+
   it('measures processor redelivery, handler completion, and acknowledgement', async () => {
     const clock = { value: 20 }
     const events: NatsailTelemetryEvent[] = []
