@@ -4,6 +4,8 @@ import type { NatsConnection, Status } from '@nats-io/nats-core'
 import { errors } from '@nats-io/nats-core'
 import { createNatsRuntime, type NatsRuntimeEvent } from '@natsail/core'
 
+import { settledWithin } from './fixtures/fakes'
+
 describe('runtime initial connection retry', () => {
   it.each([0, -1, 1.5, Number.POSITIVE_INFINITY])(
     'rejects invalid event capacity %s',
@@ -13,6 +15,47 @@ describe('runtime initial connection retry', () => {
       ).toThrow('maxBufferedEvents')
     }
   )
+  it('resolves concurrent next() calls in call order and ends every pending call', async () => {
+    const runtime = createNatsRuntime({ connect: async () => fakeConnection() })
+    const events = runtime.events[Symbol.asyncIterator]()
+    expect((await events.next()).value).toMatchObject({ type: 'status', state: 'idle' })
+
+    const first = events.next()
+    const second = events.next()
+    await runtime.connection()
+    expect(await settledWithin([first, second])).toEqual([
+      { done: false, value: expect.objectContaining({ type: 'status', state: 'connecting' }) },
+      { done: false, value: expect.objectContaining({ code: 'connection-attempt-started' }) },
+    ])
+
+    await events.next()
+    expect((await events.next()).value).toMatchObject({ type: 'status', state: 'connected' })
+    const pending = [events.next(), events.next()]
+    await events.return?.()
+
+    expect(await settledWithin(pending)).toEqual([
+      { done: true, value: undefined },
+      { done: true, value: undefined },
+    ])
+    await runtime.close()
+  })
+
+  it('ends pending next() calls after the closed status when the runtime closes', async () => {
+    const runtime = createNatsRuntime({ connect: async () => fakeConnection() })
+    await runtime.connection()
+    const events = runtime.events[Symbol.asyncIterator]()
+    await events.next()
+    const pending = Array.from({ length: 10 }, () => events.next())
+
+    await runtime.close()
+
+    const results = await settledWithin(pending)
+    expect(results.at(-1)).toEqual({ done: true, value: undefined })
+    expect(results.filter((result) => !result.done).at(-1)).toMatchObject({
+      value: { state: 'closed' },
+    })
+  })
+
   it('bounds a stalled event subscriber and reports the gap before retained events', async () => {
     const controlled = controllableConnection('nats://test')
     const runtime = createNatsRuntime({

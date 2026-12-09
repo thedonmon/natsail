@@ -458,38 +458,51 @@ describe('recovering JetStream session lifecycle', () => {
     return { definition, paused: paused.opened, resume: resume.open }
   }
 
-  it('applies every message exactly once across connection losses mid-batch and after partial live batches', async () => {
-    const setup = await fixture('reducing-exact')
-    await publishAll(setup, 1_000)
-    const registry = createSessionRegistry()
-    cleanups.unshift(() => registry.close())
-    // Batches hold 100 deliveries, so 450 is in the middle of the fifth.
-    const { definition, paused, resume } = pausingSession(setup, 450)
-    const handle = registry.acquire(definition)
+  it.each(['the connection is lost', 'the consumer is deleted'] as const)(
+    'applies every message exactly once when %s mid-batch and after partial live batches',
+    async (failure) => {
+      const setup = await fixture('reducing-exact')
+      const interrupt = async () => {
+        if (failure === 'the connection is lost') return setup.killActiveConnection()
+        const manager = await jetstreamManager(setup.admin)
+        for (const name of await setup.streamConsumers()) {
+          await manager.consumers.delete(setup.stream, name)
+        }
+      }
+      await publishAll(setup, 1_000)
+      const registry = createSessionRegistry()
+      cleanups.unshift(() => registry.close())
+      // Batches hold 100 deliveries, so 450 is in the middle of the fifth.
+      const { definition, paused, resume } = pausingSession(setup, 450)
+      const handle = registry.acquire(definition)
 
-    await paused
-    await setup.killActiveConnection()
-    resume()
+      await paused
+      await interrupt()
+      resume()
 
-    await expect
-      .poll(() => handle.getSnapshot().value?.phase, { timeout: 5_000 })
-      .toBe('live')
-    expect(handle.getSnapshot().value).toMatchObject({ data: sequences(1_000), restarts: 1 })
+      // The SDK alone would wait about 40 seconds for missed heartbeats.
+      await expect
+        .poll(() => handle.getSnapshot().value?.phase, { timeout: 5_000 })
+        .toBe('live')
+      expect(handle.getSnapshot().value).toMatchObject({ data: sequences(1_000), restarts: 1 })
 
-    // Each live message is its own timed batch, so all ten are applied but not yet saved.
-    for (let sequence = 1_001; sequence <= 1_010; sequence += 1) {
-      await setup.client.publish(setup.subject, String(sequence))
-      await expect.poll(() => handle.getSnapshot().value?.data.at(-1)).toBe(sequence)
+      // Each live message is its own timed batch, so all ten are applied but not yet saved.
+      for (let sequence = 1_001; sequence <= 1_010; sequence += 1) {
+        await setup.client.publish(setup.subject, String(sequence))
+        await expect.poll(() => handle.getSnapshot().value?.data.at(-1)).toBe(sequence)
+      }
+      await interrupt()
+      await expect
+        .poll(() => handle.getSnapshot().value?.restarts, { timeout: 5_000 })
+        .toBe(2)
+      await expect.poll(() => handle.getSnapshot().value?.phase, { timeout: 5_000 }).toBe('live')
+      await setup.client.publish(setup.subject, 'after restart')
+
+      await expect.poll(() => handle.getSnapshot().value?.data.at(-1)).toBe(1_011)
+      expect(handle.getSnapshot().value?.data).toEqual(sequences(1_011))
+      expect(setup.consumerCreates).toHaveLength(3)
     }
-    await setup.killActiveConnection()
-    await expect.poll(() => handle.getSnapshot().value?.restarts, { timeout: 5_000 }).toBe(2)
-    await expect.poll(() => handle.getSnapshot().value?.phase, { timeout: 5_000 }).toBe('live')
-    await setup.client.publish(setup.subject, 'after restart')
-
-    await expect.poll(() => handle.getSnapshot().value?.data.at(-1)).toBe(1_011)
-    expect(handle.getSnapshot().value?.data).toEqual(sequences(1_011))
-    expect(setup.consumerCreates).toHaveLength(3)
-  })
+  )
 
   it.each(['release', 'abort'] as const)(
     'closes cleanly on %s while a replay batch is applying',

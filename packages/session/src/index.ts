@@ -425,13 +425,74 @@ class SharedSession<T> {
   }
 }
 
-type QueuedSessionEvent = { event: SessionLifecycleEvent }
+type QueuedSessionEvent = {
+  event: SessionLifecycleEvent
+  previous: QueuedSessionEvent | undefined
+  next: QueuedSessionEvent | undefined
+}
+
+/** Unread events in order; a merged `updated` moves to the tail in O(1). */
+class SessionEventQueue {
+  size = 0
+  private head: QueuedSessionEvent | undefined
+  private tail: QueuedSessionEvent | undefined
+  private readonly newest = new Map<string, QueuedSessionEvent>()
+
+  /** Merges into the key's pending update when that is still its newest queued event. */
+  mergeUpdate(event: SessionLifecycleEvent): boolean {
+    const newest = this.newest.get(event.key)
+    if (newest?.event.type !== 'updated') return false
+    newest.event = event
+    this.unlink(newest)
+    this.link(newest)
+    return true
+  }
+
+  push(event: SessionLifecycleEvent): void {
+    const queued: QueuedSessionEvent = { event, previous: undefined, next: undefined }
+    this.link(queued)
+    this.newest.set(event.key, queued)
+  }
+
+  shift(): SessionLifecycleEvent | undefined {
+    const queued = this.head
+    if (!queued) return undefined
+    this.unlink(queued)
+    if (this.newest.get(queued.event.key) === queued) this.newest.delete(queued.event.key)
+    return queued.event
+  }
+
+  clear(): void {
+    this.head = undefined
+    this.tail = undefined
+    this.newest.clear()
+    this.size = 0
+  }
+
+  private link(queued: QueuedSessionEvent): void {
+    queued.previous = this.tail
+    queued.next = undefined
+    if (this.tail) this.tail.next = queued
+    else this.head = queued
+    this.tail = queued
+    this.size += 1
+  }
+
+  private unlink(queued: QueuedSessionEvent): void {
+    if (queued.previous) queued.previous.next = queued.next
+    else this.head = queued.next
+    if (queued.next) queued.next.previous = queued.previous
+    else this.tail = queued.previous
+    queued.previous = undefined
+    queued.next = undefined
+    this.size -= 1
+  }
+}
 
 type SessionEventSubscriber = {
-  readonly queue: QueuedSessionEvent[]
-  /** The newest queued event per key, so a pending `updated` coalesces in O(1). */
-  readonly newest: Map<string, QueuedSessionEvent>
-  waiting: Deferred<IteratorResult<SessionRegistryEvent, undefined>> | undefined
+  readonly queue: SessionEventQueue
+  /** Pending `next()` calls, resolved in call order. Non-empty only while the queue is empty. */
+  readonly waiting: Deferred<IteratorResult<SessionRegistryEvent, undefined>>[]
   closed: boolean
   dropped: number
 }
@@ -448,9 +509,8 @@ class SessionEventStream implements AsyncIterable<SessionRegistryEvent> {
 
   [Symbol.asyncIterator](): AsyncIterator<SessionRegistryEvent> {
     const subscriber: SessionEventSubscriber = {
-      queue: [],
-      newest: new Map(),
-      waiting: undefined,
+      queue: new SessionEventQueue(),
+      waiting: [],
       closed: this.closed,
       dropped: 0,
     }
@@ -466,21 +526,15 @@ class SessionEventStream implements AsyncIterable<SessionRegistryEvent> {
             value: { type: 'overflow', at: Date.now(), dropped, capacity: this.capacity },
           })
         }
-        const queued = subscriber.queue.shift()
-        if (queued) {
-          if (subscriber.newest.get(queued.event.key) === queued) {
-            subscriber.newest.delete(queued.event.key)
-          }
-          return Promise.resolve({ done: false, value: queued.event })
-        }
+        const event = subscriber.queue.shift()
+        if (event) return Promise.resolve({ done: false, value: event })
         if (subscriber.closed) return Promise.resolve({ done: true, value: undefined })
         const waiting = deferred<IteratorResult<SessionRegistryEvent, undefined>>()
-        subscriber.waiting = waiting
+        subscriber.waiting.push(waiting)
         return waiting.promise
       },
       return: async () => {
-        subscriber.queue.length = 0
-        subscriber.newest.clear()
+        subscriber.queue.clear()
         subscriber.dropped = 0
         this.remove(subscriber)
         return { done: true, value: undefined }
@@ -491,27 +545,18 @@ class SessionEventStream implements AsyncIterable<SessionRegistryEvent> {
   emit(event: SessionLifecycleEvent): void {
     if (this.closed) return
     for (const subscriber of this.subscribers) {
-      if (subscriber.waiting) {
-        subscriber.waiting.resolve({ done: false, value: event })
-        subscriber.waiting = undefined
+      const waiting = subscriber.waiting.shift()
+      if (waiting) {
+        waiting.resolve({ done: false, value: event })
         continue
       }
-      const newest = subscriber.newest.get(event.key)
-      // Only snapshot updates coalesce, and never across another event for the same key.
-      if (event.type === 'updated' && newest?.event.type === 'updated') {
-        newest.event = event
-        continue
-      }
-      if (subscriber.queue.length === this.capacity) {
-        const oldest = subscriber.queue.shift()!
-        if (subscriber.newest.get(oldest.event.key) === oldest) {
-          subscriber.newest.delete(oldest.event.key)
-        }
+      // Only snapshot updates merge, and never past another event for the same key.
+      if (event.type === 'updated' && subscriber.queue.mergeUpdate(event)) continue
+      if (subscriber.queue.size === this.capacity) {
+        subscriber.queue.shift()
         subscriber.dropped = Math.min(Number.MAX_SAFE_INTEGER, subscriber.dropped + 1)
       }
-      const queued = { event }
-      subscriber.queue.push(queued)
-      subscriber.newest.set(event.key, queued)
+      subscriber.queue.push(event)
     }
   }
 
@@ -524,8 +569,9 @@ class SessionEventStream implements AsyncIterable<SessionRegistryEvent> {
   private remove(subscriber: SessionEventSubscriber): void {
     subscriber.closed = true
     this.subscribers.delete(subscriber)
-    subscriber.waiting?.resolve({ done: true, value: undefined })
-    subscriber.waiting = undefined
+    for (const waiting of subscriber.waiting.splice(0)) {
+      waiting.resolve({ done: true, value: undefined })
+    }
   }
 }
 
