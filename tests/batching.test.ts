@@ -7,6 +7,7 @@ import {
   createNatsailWorkController,
   NatsailBatchItemTooLargeError,
   type NatsailBatchPolicy,
+  type NatsailScheduler,
   type NatsailTelemetryEvent,
 } from '@natsail/core'
 
@@ -74,6 +75,34 @@ describe('shared batching and cooperative work', () => {
     await batcher.complete()
     scheduler.advance(5)
     await second
+    expect(applied).toEqual([[1], [2]])
+  })
+
+  it('keeps time flushes working when a custom scheduler runs its task synchronously', async () => {
+    const applied: number[][] = []
+    const scheduler: NatsailScheduler = {
+      now: () => 0,
+      schedule: (task) => {
+        task()
+        return { cancel: () => undefined }
+      },
+      yield: async () => undefined,
+    }
+    const batcher = createNatsailBatcher<number>(
+      { maxItems: 10, maxWaitMs: 5 },
+      (values) => {
+        applied.push([...values])
+      },
+      { scheduler }
+    )
+    const settledWithin = (promise: Promise<void>) =>
+      Promise.race([
+        promise.then(() => 'applied'),
+        new Promise((resolve) => setTimeout(() => resolve('stuck'), 50)),
+      ])
+
+    expect(await settledWithin(batcher.add(1))).toBe('applied')
+    expect(await settledWithin(batcher.add(2))).toBe('applied')
     expect(applied).toEqual([[1], [2]])
   })
 

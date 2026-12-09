@@ -568,10 +568,14 @@ export function createNatsailBatcher<T>(
   }
   const armTimer = () => {
     if (timer !== undefined || policy.maxWaitMs === undefined) return
-    timer = scheduler.schedule(() => {
+    let ran = false
+    const task = scheduler.schedule(() => {
+      ran = true
       timer = undefined
       void drain('time')
     }, policy.maxWaitMs)
+    // A synchronous scheduler already drained; keeping its task would block later timers.
+    if (!ran) timer = task
   }
 
   return {

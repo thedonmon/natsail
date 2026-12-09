@@ -726,10 +726,7 @@ function useSessionSelection<T, Selected>(
           }
         }
       }
-      const notify = (snapshot: SessionSnapshot<T>) => {
-        const phase = notificationPhase(snapshot)
-        const notification = classifyStateNotification(previousPhase, phase)
-        previousPhase = phase
+      const notify = (notification: 'immediate' | 'coalesce', snapshot: SessionSnapshot<T>) => {
         if (notifications === 'immediate' || notification === 'immediate') {
           flush()
           return
@@ -752,10 +749,14 @@ function useSessionSelection<T, Selected>(
       unsubscribe = handle.subscribe(() => {
         if (failed) return
         const snapshot = getSnapshot()
+        // Follow every phase change, even one the selection ignores.
+        const phase = notificationPhase(snapshot)
+        const notification = classifyStateNotification(previousPhase, phase)
+        previousPhase = phase
         const next = getSelection()
         if (!isEqualRef.current(selected, next)) {
           selected = next
-          notify(snapshot)
+          notify(notification, snapshot)
         }
       })
 
