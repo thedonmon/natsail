@@ -70,6 +70,47 @@ The retry policy accepts fixed or computed delays. It also accepts `shouldRetry`
 
 Call `runtime.inspect()` to read the current connection generation, resource reservations, and configured limits.
 
+## Subject templates
+
+`defineSubject(template, codec)` binds a validated NATS subject pattern to a `NatsPayloadCodec<T>` and infers required parameter keys (`SubjectParams<Template>`) from `{paramName}` tokens:
+
+```ts
+import { defineSubject, natsCodecs, wildcard } from '@natsail/core'
+
+interface RoomMessage {
+  sender: string
+  text: string
+}
+
+const room = defineSubject('chat.{tenantId}.room.{roomId}', natsCodecs.json<RoomMessage>())
+
+const concrete = runtime.subscribe(
+  room.subscribe({ tenantId: 'acme', roomId: 'general' }),
+  async (message) => {
+    console.log(message.sender, message.text)
+  }
+)
+
+// Subscribe across every tenant using an explicit wildcard marker:
+const allTenants = runtime.subscribe(
+  room.subscribe({ tenantId: wildcard('*'), roomId: 'general' }),
+  async (message, raw) => {
+    console.log(raw.subject, message.text)
+  }
+)
+
+await Promise.all([concrete.ready, allTenants.ready])
+await runtime.publish(
+  ...room.publish({ tenantId: 'acme', roomId: 'general' }, { sender: 'ada', text: 'hello' })
+)
+```
+
+`subject(params)` returns a concrete subject string, `publish(params, value, options?)` returns a `[subject, data]` or `[subject, data, options]` tuple for `runtime.publish(...)`, and `subscribe(params, options?)` returns `CoreSubscriptionOptions<T>` for `runtime.subscribe(...)`.
+
+To prevent subject injection, plain string parameters reject `.`, `*`, `>`, empty strings, whitespace, and Unicode control or format characters (`NatsSubjectTemplateError`). Wildcards in `subscribe()` require `wildcard('*')` or `wildcard('>')`, and `wildcard('>')` is restricted to the final template token. `subject()` and `publish()` reject wildcard markers and literal wildcard templates (`'wildcard-publish'`).
+
+Validation throws `NatsSubjectTemplateError` with one of `'invalid-template'`, `'duplicate-parameter'`, `'missing-parameter'`, `'invalid-token'`, `'wildcard-publish'`, or `'invalid-wildcard'` (and `TypeError` for an invalid codec). Subject template helpers have no runtime dependency or side effects, so codec-only and runtime-only imports tree-shake them out.
+
 ## Telemetry
 
 Pass an optional synchronous `NatsailTelemetrySink` to observe counters, gauges, and durations without adding an observability dependency to Core:
