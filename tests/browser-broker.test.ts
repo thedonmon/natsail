@@ -131,6 +131,7 @@ function keyedSource(options: { readonly rejectCredentialUpdates?: boolean } = {
     }
   >()
   const failingStarts = new Map<string, BrowserBrokerDelivery>()
+  let starts = 0
   const factory: BrowserBrokerSourceFactory = (context) => {
     if (options.rejectCredentialUpdates) {
       context.credentials.subscribe(() => {
@@ -138,6 +139,7 @@ function keyedSource(options: { readonly rejectCredentialUpdates?: boolean } = {
       })
     }
     return (accept) => {
+      starts += 1
       const key = context.descriptor.key
       let resolveClosed!: () => void
       let rejectClosed!: (error: Error) => void
@@ -156,6 +158,9 @@ function keyedSource(options: { readonly rejectCredentialUpdates?: boolean } = {
   }
   return {
     factory,
+    get starts() {
+      return starts
+    },
     emit: (key: string, data: Uint8Array, activeCursor: BrowserBrokerCursor) =>
       live.get(key)?.accept({ data, cursor: activeCursor }) ?? Promise.resolve(),
     fail: (key: string) => live.get(key)?.fail(new Error('upstream failed')),
@@ -280,7 +285,8 @@ interface QueueScenarioCoverage {
   reconnects: number
   failedStartsWithQueue: number
   invalidatedWithQueue: number
-  brokenDuringAttach: number
+  brokenOnAttachState: number
+  brokenOnRetainedBatch: number
 }
 
 async function runQueueScenario(seed: number, coverage: QueueScenarioCoverage): Promise<void> {
@@ -380,7 +386,12 @@ async function runQueueScenario(seed: number, coverage: QueueScenarioCoverage): 
     await settle()
     await host.sweepIdleClients()
     tabs = live()
-    expect(host.inspect().tabCount).toBe(tabs.length)
+    const subscribedKeys = tabs.flatMap((model) => [...model.subscriptions.values()])
+    expect(host.inspect()).toMatchObject({
+      tabCount: tabs.length,
+      subscriptionCount: subscribedKeys.length,
+      physicalSourceCount: new Set(subscribedKeys).size,
+    })
     const counted = host.inspect()
     const recount = await drainQueues(tabs.map((model) => model.tab))
     expect({ queuedItems: counted.queuedItems, queuedBytes: counted.queuedBytes }).toEqual(recount)
@@ -498,7 +509,8 @@ async function runQueueScenario(seed: number, coverage: QueueScenarioCoverage): 
           const breaksOn = pick(['state', 'batch'] as const)
           model.tab.failOn = (message) => {
             if (message.type !== breaksOn) return false
-            coverage.brokenDuringAttach += 1
+            if (breaksOn === 'state') coverage.brokenOnAttachState += 1
+            else coverage.brokenOnRetainedBatch += 1
             return true
           }
           const sequence = sequences.get(key) ?? 0
@@ -872,7 +884,8 @@ describe('@natsail/browser-broker', () => {
       reconnects: 0,
       failedStartsWithQueue: 0,
       invalidatedWithQueue: 0,
-      brokenDuringAttach: 0,
+      brokenOnAttachState: 0,
+      brokenOnRetainedBatch: 0,
     }
     for (let seed = 1; seed <= 12; seed += 1) await runQueueScenario(seed, coverage)
     for (const [path, count] of Object.entries(coverage)) {
@@ -1117,6 +1130,165 @@ describe('@natsail/browser-broker', () => {
 
     await client.close()
     worker.close()
+  })
+
+  it('keeps a source alive for its opener when a racing tab closes while attaching', async () => {
+    const source = keyedSource()
+    const sessions = createSessionRegistry()
+    const host = createBrowserBrokerWorker({ sessions, createSource: source.factory, sweepIntervalMs: 0 })
+    const opener = fakeTab(host)
+    const racer = fakeTab(host)
+    expect(await opener.hello()).toMatchObject({ ok: true })
+    expect(await racer.hello()).toMatchObject({ ok: true })
+
+    // Both command queues start idle, so the racer reaches the source right after the opener yields.
+    await settle()
+    racer.failOn = (message) => message.type === 'state'
+    const attaching = opener.attach('subscription-1', 'alpha')
+    racer.post({
+      ...protocolEnvelope,
+      requestId: 99,
+      type: 'attach',
+      subscriptionId: 'subscription-1',
+      source: { key: 'alpha', contract: 'events:v1' },
+      reattach: false,
+    })
+
+    expect(await attaching).toMatchObject({ ok: true })
+    await settle()
+    expect(racer.broken).toBe(true)
+    expect(host.inspect()).toMatchObject({
+      tabCount: 1,
+      physicalSourceCount: 1,
+      subscriptionCount: 1,
+    })
+    await source.emit('alpha', encoder.encode('delivered'), cursor(1))
+    expect(opener.batches.get('subscription-1')).toHaveLength(1)
+    await host.close()
+    await sessions.close()
+  })
+
+  it.each([
+    ['never becomes ready', 'both'],
+    ['throws from its factory', 'opener'],
+  ] as const)('settles two tabs racing to open a source that %s', async (_name, failing) => {
+    const source = keyedSource()
+    const sessions = createSessionRegistry()
+    let factoryFailures = failing === 'opener' ? 1 : 0
+    const host = createBrowserBrokerWorker({
+      sessions,
+      sweepIntervalMs: 0,
+      createSource: (context) => {
+        if (factoryFailures > 0) {
+          factoryFailures -= 1
+          throw new Error('source factory failed')
+        }
+        return source.factory(context)
+      },
+    })
+    if (failing === 'both') source.failNextStart('alpha', { data: encoder.encode('lost') })
+    const opener = fakeTab(host)
+    const racer = fakeTab(host)
+    expect(await opener.hello()).toMatchObject({ ok: true })
+    expect(await racer.hello()).toMatchObject({ ok: true })
+
+    const results = await Promise.all([
+      opener.attach('subscription-1', 'alpha'),
+      racer.attach('subscription-1', 'alpha'),
+    ])
+
+    // The opener fails; the racer either shares that failure or restarts the errored source.
+    expect(results[0]).toMatchObject({ ok: false, error: { code: 'source-failed' } })
+    if (failing === 'opener') expect(results[1]).toMatchObject({ ok: true })
+    for (const result of results) {
+      if (!result.ok) expect(result).toMatchObject({ error: { code: 'source-failed' } })
+    }
+    await settle()
+    const attached = results.filter((result) => result.ok).length
+    expect(host.inspect()).toMatchObject({
+      physicalSourceCount: attached > 0 ? 1 : 0,
+      subscriptionCount: attached,
+    })
+    for (const [index, tab] of [opener, racer].entries()) {
+      if (results[index]!.ok) continue
+      expect(await tab.attach('subscription-1', 'alpha')).toMatchObject({ ok: true })
+    }
+    expect(host.inspect()).toMatchObject({ physicalSourceCount: 1, subscriptionCount: 2 })
+    await source.emit('alpha', encoder.encode('delivered'), cursor(1))
+    for (const tab of [opener, racer]) expect(tab.batches.get('subscription-1')).toHaveLength(1)
+    await host.close()
+    await sessions.close()
+  })
+
+  it('attaches a tab that races the final detach of a source', async () => {
+    const source = keyedSource()
+    const sessions = createSessionRegistry()
+    const host = createBrowserBrokerWorker({ sessions, createSource: source.factory, sweepIntervalMs: 0 })
+    const leaving = fakeTab(host)
+    const joining = fakeTab(host)
+    expect(await leaving.hello()).toMatchObject({ ok: true })
+    expect(await joining.hello()).toMatchObject({ ok: true })
+    expect(await leaving.attach('subscription-1', 'alpha')).toMatchObject({ ok: true })
+
+    const [detached, attached] = await Promise.all([
+      leaving.send({ type: 'detach', subscriptionId: 'subscription-1' }),
+      joining.attach('subscription-1', 'alpha'),
+    ])
+
+    expect(detached).toMatchObject({ ok: true })
+    expect(attached).toMatchObject({ ok: true })
+    await settle()
+    expect(host.inspect()).toMatchObject({ physicalSourceCount: 1, subscriptionCount: 1 })
+    await source.emit('alpha', encoder.encode('delivered'), cursor(1))
+    expect(joining.batches.get('subscription-1')).toHaveLength(1)
+    await host.close()
+    await sessions.close()
+  })
+
+  it('stops a reattach whose port breaks on retained history before restarting the source', async () => {
+    const source = keyedSource()
+    const sessions = createSessionRegistry()
+    const telemetry: NatsailTelemetryEvent[] = []
+    const host = createBrowserBrokerWorker({
+      sessions,
+      createSource: source.factory,
+      sweepIntervalMs: 0,
+      telemetry: { record: (event) => telemetry.push(event) },
+    })
+    const holder = fakeTab(host)
+    expect(await holder.hello()).toMatchObject({ ok: true })
+    expect(await holder.attach('subscription-1', 'alpha')).toMatchObject({ ok: true })
+    await source.emit('alpha', encoder.encode('retained'), cursor(1))
+    source.fail('alpha')
+    await settle()
+    const startsBefore = source.starts
+    const tab = fakeTab(host)
+    expect(await tab.hello()).toMatchObject({ ok: true })
+
+    tab.failOn = (message) => message.type === 'batch'
+    tab.post({
+      ...protocolEnvelope,
+      requestId: 99,
+      type: 'attach',
+      subscriptionId: 'subscription-1',
+      source: { key: 'alpha', contract: 'events:v1' },
+      reattach: true,
+    })
+    await settle()
+
+    expect(tab.broken).toBe(true)
+    expect(source.starts).toBe(startsBefore)
+    const attachedEvents = telemetry.filter(
+      (event) => event.attributes?.action === 'subscription-attached'
+    )
+    expect(attachedEvents).toHaveLength(1)
+    expect(host.inspect()).toMatchObject({
+      tabCount: 1,
+      physicalSourceCount: 1,
+      subscriptionCount: 1,
+    })
+    await host.close()
+    await sessions.close()
   })
 
   it('shares one physical SessionSource for two tabs and reference-counts final teardown', async () => {

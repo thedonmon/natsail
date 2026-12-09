@@ -468,17 +468,19 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
       )
     }
     if (!source) {
-      try {
-        source = await this.openSource(identity, command.source, command.resumeAfter)
-        created = true
-      } catch (error) {
+      const opened = this.openSource(identity, command.source, command.resumeAfter)
+      if ('error' in opened) {
+        await opened.released
         await this.closeIdleResources().catch(() => {
           this.telemetryEvent('idle-resource-close-failed')
         })
-        throw error
+        throw opened.error
       }
+      source = opened.source
+      created = true
+      // The source factory can close this tab synchronously, before it holds a subscription.
       if (client.closed) {
-        if (source.subscriptions.size === 0) await this.scheduleTeardown(source)
+        await this.scheduleTeardown(source)
         this.assertOpenClient(client)
       }
     }
@@ -501,14 +503,21 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     client.subscriptions.set(subscription.id, subscription)
     source.subscriptions.add(subscription)
     this.postState(subscription, 'connecting')
-    if (!this.attached(subscription)) this.assertOpenClient(client)
-    if (!created && command.reattach) this.enqueueRetained(subscription, command.resumeAfter)
+    this.assertAttached(subscription)
+    if (!created && command.reattach) {
+      this.enqueueRetained(subscription, command.resumeAfter)
+      this.assertAttached(subscription)
+    }
     this.telemetryEvent('subscription-attached')
 
     try {
       const snapshot = source.handle.getSnapshot()
-      if (!created && snapshot.phase === 'error') await this.restartSource(source)
+      if (!created && snapshot.phase === 'error') {
+        await this.restartSource(source)
+        this.assertAttached(subscription)
+      }
       await source.handle.ready
+      this.assertAttached(subscription)
       if (!subscription.resumeRequired) {
         this.postState(subscription, 'live', undefined, subscription.lastCursor)
         this.flush(subscription)
@@ -525,55 +534,63 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     }
   }
 
-  private async openSource(
+  // Synchronous so the source is registered and gains its first subscription in one turn; no other
+  // tab can find it half-open or tear it down before the opener attaches.
+  private openSource(
     identity: BrowserBrokerIdentity,
     descriptor: BrowserBrokerSourceDescriptor,
     resumeAfter?: BrowserBrokerCursor
-  ): Promise<PhysicalSource> {
+  ):
+    | { readonly source: PhysicalSource }
+    | { readonly error: unknown; readonly released: Promise<void> } {
     this.resourcesActive = true
     const key = sourceKey(identity, descriptor)
-    const credentials = this.credentialStores.get(identityKey(identity))
-    if (!credentials) throw new BrowserBrokerError('not-connected', 'Credentials are unavailable')
-    const source = this.options.createSource({
-      identity: cloneIdentity(identity),
-      descriptor: Object.freeze({ ...descriptor }),
-      credentials,
-      ...(resumeAfter === undefined ? {} : { resumeAfter: copyCursor(resumeAfter) }),
-    })
-    const handle = this.options.sessions.acquire(
-      defineSession({ key, contract: descriptor.contract, source })
-    )
+    let handle: SessionHandle<BrowserBrokerDelivery> | undefined
+    let physical: PhysicalSource | undefined
     let unsubscribe: () => void = () => undefined
-    const physical: PhysicalSource = {
-      key,
-      identityKey: identityKey(identity),
-      identity: cloneIdentity(identity),
-      descriptor: Object.freeze({ ...descriptor }),
-      handle,
-      subscriptions: new Set(),
-      unsubscribe: () => unsubscribe(),
-      log: [],
-      logBytes: 0,
-      logTruncated: false,
-      lastValueRevision: 0,
-      idleTimer: undefined,
-      closed: false,
-    }
     try {
-      unsubscribe = handle.subscribe(() => this.syncSource(physical))
+      const credentials = this.credentialStores.get(identityKey(identity))
+      if (!credentials) throw new BrowserBrokerError('not-connected', 'Credentials are unavailable')
+      const source = this.options.createSource({
+        identity: cloneIdentity(identity),
+        descriptor: Object.freeze({ ...descriptor }),
+        credentials,
+        ...(resumeAfter === undefined ? {} : { resumeAfter: copyCursor(resumeAfter) }),
+      })
+      handle = this.options.sessions.acquire(
+        defineSession({ key, contract: descriptor.contract, source })
+      )
+      physical = {
+        key,
+        identityKey: identityKey(identity),
+        identity: cloneIdentity(identity),
+        descriptor: Object.freeze({ ...descriptor }),
+        handle,
+        subscriptions: new Set(),
+        unsubscribe: () => unsubscribe(),
+        log: [],
+        logBytes: 0,
+        logTruncated: false,
+        lastValueRevision: 0,
+        idleTimer: undefined,
+        closed: false,
+      }
+      unsubscribe = handle.subscribe(() => this.syncSource(physical!))
       this.sources.set(key, physical)
       this.syncSource(physical)
       this.telemetryEvent('physical-source-opened')
       this.telemetryGauge('natsail.browser.broker.sources.active', this.sources.size)
-      return physical
+      return { source: physical }
     } catch (error) {
-      physical.closed = true
+      if (physical) {
+        physical.closed = true
+        if (this.sources.get(key) === physical) this.sources.delete(key)
+      }
       unsubscribe()
-      if (this.sources.get(key) === physical) this.sources.delete(key)
-      await handle.release().catch(() => {
+      const released = (handle?.release() ?? Promise.resolve()).catch(() => {
         this.telemetryEvent('physical-source-release-failed')
       })
-      throw error
+      return { error, released }
     }
   }
 
@@ -684,6 +701,12 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
 
   private assertOpenClient(client: HostClient): void {
     if (client.closed) throw new BrowserBrokerError('unavailable', 'The broker port closed')
+  }
+
+  private assertAttached(subscription: HostSubscription): void {
+    if (!this.attached(subscription)) {
+      throw new BrowserBrokerError('unavailable', 'The broker port closed')
+    }
   }
 
   private requireResume(subscription: HostSubscription): void {
