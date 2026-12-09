@@ -158,6 +158,20 @@ describe('batch window', () => {
     expect(window.full()).toBeUndefined()
   })
 
+  it('clears a value waiting on flush-then-append', () => {
+    const window = createNatsailBatchWindow({ maxBytes: 4, sizeOf })
+    window.admit('aa')
+    expect(window.admit('bbb')).toBe('flush-then-append')
+
+    window.clear()
+    expect(window.pending()).toBe(0)
+    expect(window.admit('cccc')).toBe('append')
+    expect(window.full()).toBe('bytes')
+    window.clear()
+    window.reset()
+    expect(window.pending()).toBe(0)
+  })
+
   it('rejects an oversized value or an invalid size without counting it', () => {
     const window = createNatsailBatchWindow({ maxBytes: 4, sizeOf })
     window.admit('aa')

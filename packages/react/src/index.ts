@@ -655,25 +655,31 @@ function useSessionSelection<T, Selected>(
   }, [getSnapshot])
   const subscribe = useCallback(
     (listener: () => void) => {
-      if (!handle) return () => undefined
+      // A failed hook keeps its error snapshot until the handle changes or it remounts.
+      if (!handle || failureRef.current?.handle === handle) return () => undefined
 
       let selected = getSelection()
       let cancelled = false
+      let failed = false
+      let unsubscribe: () => void = () => undefined
       let cancelScheduled: (() => void) | undefined
       const window = batchPolicy ? createNatsailBatchWindow(batchPolicy) : undefined
-      let previousPhase = cumulativeStatePhase(getSnapshot().value)
+      let previousPhase = notificationPhase(getSnapshot())
       const cancelPending = () => {
         cancelScheduled?.()
         cancelScheduled = undefined
       }
+      // A render reads the latest snapshot, so every flush shows all counted values.
       const flush = () => {
         cancelPending()
-        window?.reset()
+        window?.clear()
         if (!cancelled) listener()
       }
       // This hook's own policy failure is rendered as its error; the shared session is untouched.
       const fail = (error: unknown) => {
+        failed = true
         cancelPending()
+        unsubscribe()
         failureRef.current = {
           handle,
           snapshot: { ...handle.getSnapshot(), phase: 'error', error },
@@ -683,8 +689,10 @@ function useSessionSelection<T, Selected>(
       const schedule = () => {
         if (cancelScheduled) return
         let active = true
+        let ran = false
         const run = () => {
           if (!active) return
+          ran = true
           cancelScheduled = undefined
           flush()
         }
@@ -693,6 +701,8 @@ function useSessionSelection<T, Selected>(
             run,
             batchPolicy.maxWaitMs
           )
+          // A synchronous scheduler already flushed; leave nothing pending.
+          if (ran) return
           cancelScheduled = () => {
             active = false
             task.cancel()
@@ -717,9 +727,8 @@ function useSessionSelection<T, Selected>(
         }
       }
       const notify = (snapshot: SessionSnapshot<T>) => {
-        const phase = cumulativeStatePhase(snapshot.value)
-        const notification =
-          phase === undefined ? 'coalesce' : classifyStateNotification(previousPhase, phase)
+        const phase = notificationPhase(snapshot)
+        const notification = classifyStateNotification(previousPhase, phase)
         previousPhase = phase
         if (notifications === 'immediate' || notification === 'immediate') {
           flush()
@@ -733,20 +742,15 @@ function useSessionSelection<T, Selected>(
             fail(error)
             return
           }
-          if (admission === 'flush-then-append') {
-            flush()
-            // The render reads the latest snapshot, so it already shows this value.
-            window.reset()
-            return
-          }
-          if (window.full()) {
+          if (admission === 'flush-then-append' || window.full()) {
             flush()
             return
           }
         }
         schedule()
       }
-      const unsubscribe = handle.subscribe(() => {
+      unsubscribe = handle.subscribe(() => {
+        if (failed) return
         const snapshot = getSnapshot()
         const next = getSelection()
         if (!isEqualRef.current(selected, next)) {
@@ -767,10 +771,17 @@ function useSessionSelection<T, Selected>(
   return useSyncExternalStore(subscribe, getSelection, getSelection)
 }
 
-function cumulativeStatePhase(value: unknown): string | undefined {
-  if (typeof value !== 'object' || value === null || !('phase' in value)) return undefined
+/**
+ * Session phase changes notify at once; inside a live session the state phase decides,
+ * so the first value after an empty live session is immediate too.
+ */
+function notificationPhase(snapshot: SessionSnapshot<unknown>): string {
+  if (snapshot.phase !== 'live') return snapshot.phase
+  const value = snapshot.value
+  if (value === undefined) return 'empty'
+  if (typeof value !== 'object' || value === null || !('phase' in value)) return 'live'
   const phase = (value as { phase?: unknown }).phase
-  return typeof phase === 'string' ? phase : undefined
+  return typeof phase === 'string' ? phase : 'live'
 }
 
 function useSessionHandle<T>(

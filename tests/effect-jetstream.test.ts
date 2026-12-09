@@ -429,6 +429,44 @@ describe('Effect JetStream adapter', () => {
     })
   )
 
+  it.each([
+    ['maxItems: 1', { batchPolicy: { maxItems: 1 } }],
+    ['a batch that fills by count', { batchPolicy: { maxItems: 2, maxWaitMs: 60_000 } }],
+    ['a batch that fills maxBytes exactly', { batchPolicy: { maxBytes: 4, sizeOf: () => 2 } }],
+  ] as const)('emits live state when %s ends a chunk', async (_case, options) => {
+    const controlled = controlledJetStreamSource<number>()
+    const service = makeNatsail({ runtime: runtimeStub(), sessions: createSessionRegistry() })
+    const states: Array<{ phase: string; data: number }> = []
+    const fiber = Effect.runFork(
+      service
+        .materializeJetStream(
+          sourceOptions,
+          {
+            initial: () => 0,
+            reduceBatch: (state, deliveries) =>
+              Effect.succeed(state + deliveries.reduce((sum, event) => sum + event.value, 0)),
+          },
+          options
+        )
+        .pipe(Stream.runForEach(({ phase, data }) => Effect.sync(() => states.push({ phase, data }))))
+    )
+
+    await vi.waitFor(() => expect(controlled.source).toHaveBeenCalledOnce())
+    await controlled.deliver(delivery(1, 1, 'initial'))
+    await controlled.deliver(delivery(2, 2, 'initial'))
+    controlled.catchUp({ cursor: { stream: 'ORDERS', sequence: 2 }, delivered: 2 })
+    await vi.waitFor(() => expect(states.at(-1)).toEqual({ phase: 'live', data: 3 }))
+    await controlled.deliver(delivery(4, 3, 'live'))
+    await controlled.deliver(delivery(5, 4, 'live'))
+
+    await vi.waitFor(() => expect(states.at(-1)).toEqual({ phase: 'live', data: 12 }))
+    expect(states.filter((state) => state.phase === 'live').map((state) => state.data)).toEqual(
+      expect.arrayContaining([3, 12])
+    )
+    await Effect.runPromise(Fiber.interrupt(fiber))
+    expect(controlled.close).toHaveBeenCalledOnce()
+  })
+
   it('partitions materializer work at the shared byte bound', async () => {
     const controlled = controlledJetStreamSource<number>()
     const service = makeNatsail({

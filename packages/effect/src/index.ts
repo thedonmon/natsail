@@ -698,6 +698,7 @@ function materializeJetStreamEventStream<Value, State, E, R, SourceError, Source
             let pending: Array<JetStreamDelivery<Value>> = []
             const window = createNatsailBatchWindow(batchPolicy)
             const snapshots: Array<NatsailJetStreamMaterializedState<State>> = []
+            let deliveredSinceSnapshot = false
 
             const snapshot = (): NatsailJetStreamMaterializedState<State> => ({
               phase: 'live',
@@ -734,6 +735,7 @@ function materializeJetStreamEventStream<Value, State, E, R, SourceError, Source
                 const admission = yield* Effect.sync(() => window.admit(event.delivery))
                 if (admission === 'flush-then-append') yield* reducePending()
                 pending.push(event.delivery)
+                deliveredSinceSnapshot = true
                 if (window.full()) yield* reducePending()
                 continue
               }
@@ -743,10 +745,10 @@ function materializeJetStreamEventStream<Value, State, E, R, SourceError, Source
               replayDelivered = event.catchUp.delivered
               cursor = event.catchUp.cursor ?? cursor
               snapshots.push(snapshot())
+              deliveredSinceSnapshot = false
             }
-            const hasDeliveriesAfterLastSnapshot = pending.length > 0
             yield* reducePending()
-            if (phase === 'live' && hasDeliveriesAfterLastSnapshot) snapshots.push(snapshot())
+            if (phase === 'live' && deliveredSinceSnapshot) snapshots.push(snapshot())
 
             const next: JetStreamMaterializerAccumulator<State> = {
               phase,
