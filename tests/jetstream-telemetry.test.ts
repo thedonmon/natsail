@@ -258,6 +258,47 @@ describe('JetStream telemetry', () => {
     await nats.close()
   })
 
+  it.each([
+    ['fewer than 100', 40, undefined, [40, 0]],
+    ['exactly 100', 100, undefined, [100, 0]],
+    ['a failure at delivery 150 of 250', 250, 150, [250, 150, 101]],
+  ])(
+    'samples replay.remaining for %s replayed deliveries and reports the last value',
+    async (_label, pending, failAt, expected) => {
+      const events: NatsailTelemetryEvent[] = []
+      const consumer = {
+        consume: vi.fn(async () =>
+          messages(Array.from({ length: pending }, (_, index) => message(index + 1)))
+        ),
+        delete: vi.fn(async () => true),
+        info: vi.fn(async () => ({ num_pending: pending })),
+      } as unknown as Consumer
+      mocks.getConsumer.mockResolvedValue(consumer)
+      const nats = runtime(events, { value: 0 })
+      let handled = 0
+
+      const lease = consumeJetStream(
+        nats,
+        { stream, filter, start: 'all', codec: natsCodecs.text },
+        () => {
+          handled += 1
+          if (handled === failAt) throw new Error('handler failed')
+        }
+      )
+
+      if (failAt === undefined) await expect(lease.closed).resolves.toBeUndefined()
+      else await expect(lease.closed).rejects.toThrow('handler failed')
+      expect(
+        events.flatMap((event) =>
+          event.type === 'gauge' && event.name === 'natsail.jetstream.replay.remaining'
+            ? [event.value]
+            : []
+        )
+      ).toEqual(expected)
+      await nats.close()
+    }
+  )
+
   it('measures processor redelivery, handler completion, and acknowledgement', async () => {
     const clock = { value: 20 }
     const events: NatsailTelemetryEvent[] = []
@@ -306,7 +347,11 @@ describe('JetStream telemetry', () => {
         type: 'duration',
         name: 'natsail.jetstream.handler.duration',
         durationMs: 6,
-        attributes: expect.objectContaining({ operation: 'processor-handler', outcome: 'success' }),
+        attributes: expect.objectContaining({
+          operation: 'processor-handler',
+          outcome: 'success',
+          redelivered: true,
+        }),
       })
     )
     expect(events).toContainEqual(

@@ -346,6 +346,7 @@ describe('NATSail telemetry reporter', () => {
     reporter.gauge('natsail.jetstream.replay.remaining', 7, { source: 'jetstream' })
     reporter.duration('natsail.jetstream.handler.duration', startedAt)
     reporter.duration('natsail.jetstream.handler.duration', 20)
+    reporter.duration('natsail.jetstream.handler.duration', Number.NEGATIVE_INFINITY)
 
     expect(events).toEqual([
       { type: 'counter', name: 'natsail.jetstream.deliveries', value: 2, at: 14 },
@@ -357,6 +358,7 @@ describe('NATSail telemetry reporter', () => {
         attributes: { source: 'jetstream' },
       },
       { type: 'duration', name: 'natsail.jetstream.handler.duration', durationMs: 4, at: 14 },
+      { type: 'duration', name: 'natsail.jetstream.handler.duration', durationMs: 0, at: 14 },
       { type: 'duration', name: 'natsail.jetstream.handler.duration', durationMs: 0, at: 14 },
     ])
   })
@@ -425,6 +427,10 @@ describe('NATSail telemetry reporter', () => {
       { service: 'orders', outcome: 'caller-value' },
       { outcome: 'success', source: 'jetstream' },
     ])
+    // Repeated merges of one frozen object reuse a single result per reporter.
+    expect(events[2]!.attributes).toBe(events[0]!.attributes)
+    expect(events[1]!.attributes).not.toBe(events[0]!.attributes)
+    expect(events[4]!.attributes).toBe(shared)
   })
 
   it('keeps a sink that mutates attributes from changing later events or caller objects', () => {

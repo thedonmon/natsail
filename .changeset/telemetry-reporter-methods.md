@@ -1,9 +1,9 @@
 ---
 '@natsail/core': minor
-'@natsail/jetstream': patch
-'@natsail/session': patch
-'@natsail/effect': patch
-'@natsail/browser-broker': patch
+'@natsail/jetstream': minor
+'@natsail/session': minor
+'@natsail/effect': minor
+'@natsail/browser-broker': minor
 ---
 
 Give the telemetry reporter counter, gauge and duration methods and make JetStream deliveries cheaper to measure.
@@ -17,5 +17,5 @@ Breaking:
 
 Changes:
 
-- The reporter caches merged attributes per frozen attributes object and skips merging when it has no attributes of its own. Ordered JetStream deliveries, the path sessions use, now pass frozen constant attributes, so a measured replay or live delivery no longer builds attribute objects.
-- A duration whose start is later than the clock, or not a number, is reported as 0.
+- The reporter caches merged attributes per frozen attributes object and skips merging when it has no attributes of its own. JetStream ordered and processor deliveries and Core publish and request now pass frozen constant attributes, so they no longer build attribute objects per message.
+- A duration that is negative, infinite or not a number is reported as 0.
