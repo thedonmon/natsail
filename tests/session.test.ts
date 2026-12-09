@@ -460,7 +460,129 @@ describe('session registry', () => {
       if (next.value.type === 'listener-failed') laggingFailures.push(next.value)
     }
     expect(laggingFailures).toEqual([
+      expect.objectContaining({ key: handle.key, phase: 'live', valueRevision: 1, error: failure }),
+      expect.objectContaining({ key: handle.key, phase: 'live', valueRevision: 2, error: failure }),
       expect.objectContaining({ key: handle.key, phase: 'closed', error: failure }),
     ])
   })
 })
+
+describe('session registry events', () => {
+  async function drain(iterator: AsyncIterator<SessionRegistryEvent>) {
+    const events: SessionRegistryEvent[] = []
+    for (let next = await iterator.next(); !next.done; next = await iterator.next()) {
+      events.push(next.value)
+    }
+    return events
+  }
+
+  it.each([0, -1, 1.5, Number.POSITIVE_INFINITY])(
+    'rejects event capacity %s',
+    (maxBufferedEvents) => {
+      expect(() => createSessionRegistry({ maxBufferedEvents })).toThrow('maxBufferedEvents')
+    }
+  )
+
+  it.each([
+    { options: { maxBufferedEvents: 4 }, capacity: 4 },
+    { options: {}, capacity: 256 },
+  ])(
+    'keeps the newest $capacity events for an unread iterator and reports the dropped count first',
+    async ({ options, capacity }) => {
+      const registry = createSessionRegistry(options)
+      const unread = registry.events[Symbol.asyncIterator]()
+      const sessions = capacity / 2 + 25
+      const connecting = new Promise<void>(() => undefined)
+      for (let index = 0; index < sessions; index += 1) {
+        registry.acquire(`conversation:${index}`, () => ({
+          ready: connecting,
+          closed: connecting,
+          close: async () => undefined,
+        }))
+      }
+
+      const read: SessionRegistryEvent[] = []
+      for (let index = 0; index <= capacity; index += 1) read.push((await unread.next()).value!)
+
+      const retainedKeys = Array.from(
+        { length: capacity / 2 },
+        (_, index) => `conversation:${sessions - capacity / 2 + index}`
+      )
+      expect(read).toEqual([
+        expect.objectContaining({ type: 'overflow', dropped: sessions * 2 - capacity, capacity }),
+        ...retainedKeys.flatMap((key) => [
+          expect.objectContaining({ type: 'opened', key }),
+          expect.objectContaining({ type: 'retained', key }),
+        ]),
+      ])
+      await unread.return?.()
+      await registry.close()
+    }
+  )
+
+  it('merges consecutive snapshot updates per key without moving them past lifecycle events', async () => {
+    const registry = createSessionRegistry()
+    const lagging = registry.events[Symbol.asyncIterator]()
+    const controlled = controllableSource<number>()
+    const handle = registry.acquire('conversation:lagging', controlled.source)
+    await handle.ready
+    for (let value = 1; value <= 1_000; value += 1) await controlled.deliver(value)
+    await handle.release()
+    await registry.close()
+
+    const events = await drain(lagging)
+
+    expect(events.map((event) => event.type)).toEqual([
+      'opened',
+      'retained',
+      'updated',
+      'released',
+      'updated',
+      'closed',
+    ])
+    expect(events[2]).toMatchObject({ phase: 'live', valueRevision: 1_000 })
+    expect(events[4]).toMatchObject({ phase: 'closed', references: 0 })
+  })
+
+  it('gives a slow reader every lifecycle event and the latest update of each session', async () => {
+    const registry = createSessionRegistry({ maxBufferedEvents: 16 })
+    const slow: SessionRegistryEvent[] = []
+    const reading = (async () => {
+      for await (const event of registry.events) {
+        slow.push(event)
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      }
+    })()
+    const early = registry.events[Symbol.asyncIterator]()
+    const sources = [0, 1, 2].map(() => controllableSource<number>())
+    const handles = sources.map((source, index) =>
+      registry.acquire(`conversation:slow-${index}`, source.source)
+    )
+    await Promise.all(handles.map((handle) => handle.ready))
+    expect((await early.next()).value).toMatchObject({ type: 'opened', key: 'conversation:slow-0' })
+    await early.return?.()
+
+    for (let value = 1; value <= 200; value += 1) {
+      for (const source of sources) await source.deliver(value)
+      if (value % 50 === 0) await new Promise((resolve) => setTimeout(resolve, 0))
+    }
+    await Promise.all(handles.map((handle) => handle.release()))
+    await registry.close()
+    await reading
+
+    expect(slow.filter((event) => event.type === 'overflow')).toEqual([])
+    for (const [index] of handles.entries()) {
+      const key = `conversation:slow-${index}`
+      const forKey = slow.filter((event) => event.type !== 'overflow' && event.key === key)
+      expect(forKey.filter((event) => event.type !== 'updated').map((event) => event.type)).toEqual(
+        ['opened', 'retained', 'released', 'closed']
+      )
+      expect(forKey.filter((event) => event.type === 'updated').at(-2)).toMatchObject({
+        phase: 'live',
+        valueRevision: 200,
+      })
+    }
+    expect(await early.next()).toEqual({ done: true, value: undefined })
+  })
+})
+

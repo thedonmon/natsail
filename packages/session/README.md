@@ -30,7 +30,9 @@ Graceful session close accepts the draining source's final values until its leas
 
 `registry.inspect()` reports active keys, contracts, phases, reference counts, revisions, and idle state. `registry.events` emits lifecycle and reference-count changes so applications can detect leaks and unexpected restarts without reaching into an adapter.
 
-A snapshot listener that throws does not affect the session. The registry reports a `listener-failed` event with the thrown `error`, keeps notifying the other listeners, and still accepts the source delivery. Like `updated`, a reader that falls behind sees only the latest `listener-failed` event per key.
+A snapshot listener that throws does not affect the session. The registry reports a `listener-failed` event with the thrown `error`, keeps notifying the other listeners, and still accepts the source delivery.
+
+Each `registry.events` iterator buffers what its reader has not taken yet. Consecutive `updated` events for one key merge into the latest one; every other event is kept in order. The buffer holds at most `maxBufferedEvents` events (default 256). When it is full, the oldest event is dropped and the reader next receives an `overflow` event with the `dropped` count, before the retained events. Use `registry.inspect()` to recover current state. Close an abandoned iterator with `return()` or by leaving its `for await` loop. With no iterator open, the registry builds no events.
 
 Pass `telemetry` to `createSessionRegistry()` to report active session and reference gauges plus open, retain, release, restart, and close counters. Session keys and contracts remain available through explicit inspection/events but are never included in default telemetry attributes:
 

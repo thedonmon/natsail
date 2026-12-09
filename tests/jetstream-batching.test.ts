@@ -525,6 +525,33 @@ describe('defineReducingJetStreamSession', () => {
     await active.close()
   })
 
+  it('notifies lease listeners per phase, not per replayed message, and publishes the hydrated state once', async () => {
+    const controlled = controlledMessages()
+    for (let sequence = 1; sequence <= 500; sequence += 1) controlled.push(sequence)
+    arrangeConsumer(controlled, 500)
+    const active = fakeConnectionRuntime()
+    const published: Array<{ phase: string; data: number[] }> = []
+    const lease = createReducingJetStreamSessionSource(active, streamOptions, reducer)(
+      async (snapshot) => {
+        published.push({ phase: snapshot.phase, data: snapshot.data })
+      }
+    )
+    const notified: string[] = []
+    lease.subscribe(() => notified.push(lease.inspect().phase))
+
+    const catchUp = await lease.caughtUp
+    await vi.waitFor(() => expect(published.at(-1)?.phase).toBe('live'))
+
+    expect(catchUp).toMatchObject({ delivered: 500, cursor: { sequence: 500 } })
+    expect(published.map((snapshot) => snapshot.phase)).toEqual(['replaying', 'live'])
+    expect(published[1]!.data).toEqual(Array.from({ length: 500 }, (_, index) => index + 1))
+    // One notification per phase change; a per-message notify would add 500.
+    expect(new Set(notified)).toEqual(new Set(['replaying', 'live']))
+    expect(notified.length).toBeLessThanOrEqual(4)
+    await lease.close()
+    await active.close()
+  })
+
   it('rejects caughtUp when the lease closes before replay catches up', async () => {
     const controlled = controlledMessages()
     arrangeConsumer(controlled, 5)

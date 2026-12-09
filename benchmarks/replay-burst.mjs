@@ -70,6 +70,7 @@ const replaySizes = positiveIntegers('replay', '1000,5000')
 const burstSizes = positiveIntegers('bursts', '40,250,1000')
 const batchSize = positiveIntegers('batch-size', '256')[0]
 const iterations = positiveIntegers('iterations', '5')[0]
+const idleEventsReader = process.argv.includes('--idle-events-reader')
 const yieldAfterMs = Number(argument('yield-after-ms', '4'))
 if (!Number.isFinite(yieldAfterMs) || yieldAfterMs <= 0) {
   throw new TypeError('--yield-after-ms must be a positive finite number')
@@ -112,6 +113,8 @@ async function runRxjsScenario(kind, messages) {
     })
     const work = createNatsailWorkController({ yieldAfterMs, scheduler })
     const registry = createSessionRegistry()
+    // Opened and never read, like an abandoned diagnostics consumer.
+    const idleEvents = idleEventsReader ? registry.events[Symbol.asyncIterator]() : undefined
     const controlled = controlledSource()
     const definition = defineSession({
       key: `benchmark:rxjs:${kind}:${messages}:${iteration}`,
@@ -197,6 +200,7 @@ async function runRxjsScenario(kind, messages) {
     samples.push(performance.now() - startedAt)
     subscription.unsubscribe()
     await registry.close()
+    await idleEvents?.return?.()
 
     if (observedChecksum !== state || observedCommit !== messages) {
       throw new Error('RxJS benchmark did not observe the final reduced state and cursor')
@@ -310,6 +314,7 @@ const report = {
   },
   batchPolicy: { maxItems: batchSize, maxWaitMs: 16 },
   workBudget: { yieldAfterMs },
+  idleEventsReader,
   results,
 }
 

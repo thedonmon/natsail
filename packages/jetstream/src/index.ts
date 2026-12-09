@@ -137,6 +137,7 @@ export interface JetStreamLeaseInspection {
 export interface JetStreamLease<_T = unknown> extends SubscriptionLease {
   readonly caughtUp: Promise<JetStreamCatchUp>
   inspect(): JetStreamLeaseInspection
+  /** Notifies on phase and restart changes. Replay progress is read with `inspect()`. */
   subscribe(listener: () => void): () => void
 }
 
@@ -1156,7 +1157,6 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
     if (this.remaining === 0 || this.initialDelivered % replayGaugeInterval === 0) {
       this.reportRemaining()
     }
-    this.notify()
     if (this.remaining === 0) {
       this.setPhase('live')
       this.resolveCaughtUp(cursor)
@@ -2212,6 +2212,7 @@ export function createReducingJetStreamSessionSource<Value, State>(
   return (accept) => {
     // Create the memory checkpoint with each logical source lease. It survives
     // package-owned retries, but a registry restart rebuilds state from replay.
+    // Saves coalesce per batch; every attempt flushes its applied cursor before it ends.
     const {
       batchPolicy: _batchPolicy,
       liveBatchMs: _liveBatchMs,
@@ -2225,6 +2226,7 @@ export function createReducingJetStreamSessionSource<Value, State>(
       resume: {
         key: 'logical-session',
         store: createMemoryCheckpointStore(),
+        coalesce: { maxItems: batchPolicy.maxItems! },
       },
     }
     let state = reducer.initial()
