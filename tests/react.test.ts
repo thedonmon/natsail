@@ -33,6 +33,7 @@ import {
   controllableEvents,
   controllableSource,
   renderInProvider,
+  restartableSource,
   runtimeStub,
   subscribeStub,
 } from './fixtures/fakes'
@@ -52,29 +53,11 @@ function jetStreamDefinition(key: string) {
   return { controlled, definition }
 }
 
-/** Each lease can finish or fail; leases after the first never become ready, so a restart stays connecting. */
 function restartableDefinition(key: string) {
-  let accept!: (value: JetStreamStateSnapshot<number>) => Promise<void>
-  const leases: Array<{ finish(): void; fail(error: unknown): void }> = []
-  const source: SessionSource<JetStreamStateSnapshot<number>> = (next) => {
-    accept = next
-    let finish!: () => void
-    let fail!: (error: unknown) => void
-    const closed = new Promise<void>((resolve, reject) => {
-      finish = resolve
-      fail = reject
-    })
-    leases.push({ finish, fail })
-    return {
-      ready: leases.length === 1 ? Promise.resolve() : new Promise<void>(() => undefined),
-      closed,
-      close: async () => finish(),
-    }
-  }
+  const restartable = restartableSource<JetStreamStateSnapshot<number>>()
   return {
-    definition: defineSession({ key, contract: 'conversation:v1', source }),
-    deliver: (value: JetStreamStateSnapshot<number>) => accept(value),
-    lease: () => leases.at(-1)!,
+    ...restartable,
+    definition: defineSession({ key, contract: 'conversation:v1', source: restartable.source }),
   }
 }
 
@@ -221,6 +204,7 @@ describe('React session adapter', () => {
   })
 
   it('reduces every Core NATS delivery before React renders the collection', async () => {
+    vi.useFakeTimers()
     const core = subscribeStub<string>()
 
     function ReducedProbe() {
@@ -240,6 +224,7 @@ describe('React session adapter', () => {
     await act(async () => {
       await Promise.all([core.deliver('one'), core.deliver('two'), core.deliver('three')])
     })
+    await act(async () => vi.advanceTimersByTimeAsync(16))
     expect(view.container.textContent).toBe('one,two,three')
     expect(core.subscribe).toHaveBeenCalledOnce()
 

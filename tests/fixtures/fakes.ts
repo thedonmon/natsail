@@ -144,6 +144,28 @@ export function controllableSource<T>() {
   return { source: starts, starts, close, deliver: (value: T) => accept(value), finish, fail }
 }
 
+/** Each start opens a lease that can finish or fail; leases after the first never become ready, so a restart stays connecting. */
+export function restartableSource<T>() {
+  let accept!: (value: T) => Promise<void>
+  const leases: Array<{ finish(): void; fail(error: unknown): void }> = []
+  const source: SessionSource<T> = (next) => {
+    accept = next
+    let finish!: () => void
+    let fail!: (error: unknown) => void
+    const closed = new Promise<void>((resolve, reject) => {
+      finish = resolve
+      fail = reject
+    })
+    leases.push({ finish, fail })
+    return {
+      ready: leases.length === 1 ? Promise.resolve() : new Promise<void>(() => undefined),
+      closed,
+      close: async () => finish(),
+    }
+  }
+  return { source, deliver: (value: T) => accept(value), lease: () => leases.at(-1)! }
+}
+
 /** A `runtime.subscribe` double backed by a controllable source lease. */
 export function subscribeStub<T>() {
   const controlled = controllableSource<T>()
