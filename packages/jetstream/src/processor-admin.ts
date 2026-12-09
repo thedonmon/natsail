@@ -926,6 +926,24 @@ class ProcessorController implements JetStreamProcessorController {
     return configured === undefined ? capped : Math.max(capped, configured)
   }
 
+  /**
+   * Boundary for restoring the original consumer. The cap only rewinds acknowledgement progress:
+   * it never moves before the original consumer's own start, and the new configured start never
+   * applies because the new config is what failed.
+   */
+  private rollbackBoundary(info: ConsumerInfo, consumerBoundary: number): number {
+    const resumeAfter = this.context.resumeAfter
+    const capped =
+      resumeAfter === undefined ? consumerBoundary : Math.min(consumerBoundary, resumeAfter)
+    const start = startBoundary(info)
+    return start === undefined ? capped : Math.max(capped, start)
+  }
+
+  /** @internal Boundary of a consumer deleted for replacement that could not be recreated. */
+  pendingReplacementBoundary(): number | undefined {
+    return this.replacementBoundary
+  }
+
   /** The start a consumer recreated after `boundary` uses: the configured start when they coincide. */
   private startAfter(boundary: number): JetStreamProcessorStart {
     return boundary === configuredBoundary(this.options.start)
@@ -1066,12 +1084,9 @@ class ProcessorController implements JetStreamProcessorController {
         try {
           rollbackInfo = await consumers.add(
             this.options.stream,
-            // The rollback restores the original consumer, so the new configured start never applies.
             rollbackConfigAtBoundary(
               beforeInfo,
-              this.context.resumeAfter === undefined
-                ? consumerBoundary
-                : Math.min(consumerBoundary, this.context.resumeAfter)
+              this.rollbackBoundary(beforeInfo, consumerBoundary)
             )
           )
         } catch (rollbackError) {
@@ -1138,12 +1153,17 @@ export function createJetStreamProcessorController(
   return new ProcessorController(runtime, snapshot, {})
 }
 
+/** @internal Lets a recovering processor carry a failed replacement boundary to its next attempt. */
+export interface JetStreamProcessorRecoveryController extends JetStreamProcessorController {
+  pendingReplacementBoundary(): number | undefined
+}
+
 /** @internal Recovery-only factory. The public controller cannot claim a missing boundary. */
 export function createJetStreamProcessorControllerForRecovery(
   runtime: NatsRuntime,
   options: JetStreamProcessorAdminOptions,
   resumeAfter: number | undefined
-): JetStreamProcessorController {
+): JetStreamProcessorRecoveryController {
   const snapshot = snapshotAdminOptions(options)
   validateJetStreamProcessorAdminOptions(snapshot)
   return new ProcessorController(

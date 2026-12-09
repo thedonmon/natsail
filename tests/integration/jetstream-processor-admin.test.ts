@@ -1085,6 +1085,89 @@ describe('durable JetStream processor administration', () => {
     expect(received).toEqual([4, 5, 6, 7, 8, 9, 10])
   })
 
+  it('keeps a failed replacement boundary for the next recovery attempt', async () => {
+    const { client, consumer, controller, runtime, runtimeConnection, stream, subject } =
+      await fixture('admin-retry-boundary')
+    await expect(controller('owned', { start: 'new' }).reconcile()).resolves.toMatchObject({
+      status: 'created',
+    })
+    const original = await client.consumers.get(stream, consumer)
+    for (let value = 1; value <= 3; value += 1) {
+      await client.publish(subject, String(value))
+      await (await original.next({ expires: 1_000 }))!.ackAck()
+    }
+    let failures = 0
+    const fired = beforeRequest(
+      runtimeConnection,
+      `$JS.API.CONSUMER.CREATE.${stream}.${consumer}`,
+      async () => {
+        failures += 1
+        if (failures === 2) {
+          for (const value of ['4', '5']) await client.publish(subject, value)
+        }
+        throw new Error('injected consumer create failure')
+      },
+      2
+    )
+    const received: string[] = []
+    const lease = processJetStream(
+      runtime,
+      {
+        stream,
+        consumer: { mode: 'owned', name: consumer },
+        filter: subject,
+        start: 'new',
+        memoryStorage: true,
+        recovery: { maxAttempts: 5, delayMs: 10 },
+        codec: natsCodecs.text,
+      },
+      ({ value }) => {
+        received.push(value)
+      }
+    )
+    closeAfterTest.push(() => lease.close().catch(() => undefined))
+
+    await lease.ready
+    expect(fired()).toBe(2)
+    expect(lease.inspect().restarts).toBeGreaterThanOrEqual(1)
+    await client.publish(subject, '6')
+    await expect.poll(() => received, { timeout: 5_000 }).toEqual(['4', '5', '6'])
+  }, 20_000)
+
+  it.each([
+    ['a start sequence above a zero recovery boundary', { after: 4 }, 'all', 0],
+    ['an after-10 start above a recovery boundary of 5', { after: 10 }, { after: 10 }, 5],
+  ] as const)(
+    'rolls back without rewinding before the original consumer start: %s',
+    async (_name, originalStart, start, resumeAfter) => {
+      const fx = await fixture('admin-rollback-start')
+      const { consumer, controller, manager, runtimeConnection, stream } = fx
+      for (let value = 1; value <= 12; value += 1) await fx.client.publish(fx.subject, String(value))
+      await expect(controller('owned', { start: originalStart }).reconcile()).resolves.toMatchObject({
+        status: 'created',
+      })
+      const before = await manager.consumers.info(stream, consumer)
+      const fired = beforeRequest(
+        runtimeConnection,
+        `$JS.API.CONSUMER.CREATE.${stream}.${consumer}`,
+        async () => {
+          throw new Error('injected replacement failure')
+        }
+      )
+
+      await expect(
+        recovering(fx, resumeAfter, { start, memoryStorage: true }).reconcile()
+      ).rejects.toThrow('injected replacement failure')
+      expect(fired()).toBe(1)
+      const restored = await manager.consumers.info(stream, consumer)
+      expect(restored.config.opt_start_seq).toBe(before.config.opt_start_seq)
+      expect(restored.config.metadata).toEqual(before.config.metadata)
+      await expect(
+        controller('owned', { start: originalStart, driftPolicy: 'error' }).reconcile()
+      ).resolves.toMatchObject({ status: 'unchanged' })
+    }
+  )
+
   it('serializes concurrent reconciliations of one controller', async () => {
     const { consumer, controller, manager, stream } = await fixture('admin-concurrent')
     const ensure = controller('ensure', { maxAckPending: 12 })
