@@ -898,7 +898,10 @@ class ProcessorController implements JetStreamProcessorController {
     }
     this.active = normalizeJetStreamProcessorActive(info)
     this.state = inspectJetStreamProcessorConsumerState(info)
-    this.replacementBoundary = undefined
+    // A foreign consumer under the name is not our replacement; keep the boundary until ours exists.
+    if (this.options.consumer.mode !== 'owned' || this.isOwned(info)) {
+      this.replacementBoundary = undefined
+    }
     return info
   }
 
