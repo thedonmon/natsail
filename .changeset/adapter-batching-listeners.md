@@ -3,7 +3,7 @@
 '@natsail/session': minor
 '@natsail/react': minor
 '@natsail/effect': minor
-'@natsail/rxjs': patch
+'@natsail/rxjs': minor
 ---
 
 Keep a shared session alive when one observer throws, and give every adapter the same batching and live-state rules.
