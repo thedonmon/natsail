@@ -1184,6 +1184,47 @@ describe('durable JetStream processor administration', () => {
     await expect.poll(() => received, { timeout: 5_000 }).toEqual(['4', '5', '6'])
   }, 20_000)
 
+  it('keeps the replacement boundary while a foreign consumer holds the name', async () => {
+    const { client, consumer, controller, manager, runtimeConnection, stream, subject } =
+      await fixture('admin-foreign-boundary')
+    await expect(controller('owned', { start: 'new' }).reconcile()).resolves.toMatchObject({
+      status: 'created',
+    })
+    const original = await client.consumers.get(stream, consumer)
+    for (let value = 1; value <= 3; value += 1) {
+      await client.publish(subject, String(value))
+      await (await original.next({ expires: 1_000 }))!.ackAck()
+    }
+    const request = runtimeConnection.request
+    runtimeConnection.request = async function (requested, ...rest) {
+      const reply = await request.call(runtimeConnection, requested, ...rest)
+      if (requested.startsWith(`$JS.API.CONSUMER.DELETE.${stream}.${consumer}`)) {
+        runtimeConnection.request = request
+        throw new Error('injected delete reply loss')
+      }
+      return reply
+    }
+    closeAfterTest.push(async () => {
+      runtimeConnection.request = request
+    })
+    const owned = controller('owned', { start: 'new', memoryStorage: true })
+    await expect(owned.reconcile()).rejects.toThrow('injected delete reply loss')
+
+    await manager.consumers.add(stream, {
+      durable_name: consumer,
+      ack_policy: AckPolicy.Explicit,
+      filter_subject: subject,
+    })
+    await expect(owned.reconcile()).resolves.toMatchObject({ status: 'rejected', reason: 'ownership' })
+    await manager.consumers.delete(stream, consumer)
+    for (const value of ['4', '5']) await client.publish(subject, value)
+
+    await expect(owned.reconcile()).resolves.toMatchObject({ status: 'created' })
+    const recreated = await manager.consumers.info(stream, consumer)
+    expect(recreated.config.deliver_policy).toBe(DeliverPolicy.StartSequence)
+    expect(recreated.config.opt_start_seq).toBe(4)
+  })
+
   it.each([
     ['a start sequence above a zero recovery boundary', { after: 4 }, 'all', 0],
     ['an after-10 start above a recovery boundary of 5', { after: 10 }, { after: 10 }, 5],
