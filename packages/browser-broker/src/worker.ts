@@ -621,8 +621,9 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
         client.subscriptions.delete(subscription.id)
       }
       source.subscriptions.delete(subscription)
-      this.dropQueue(subscription)
+      this.dropQueue(subscription, false)
     }
+    this.recordQueueTelemetry()
     this.telemetryEvent('physical-source-failed')
     for (const subscription of subscriptions) {
       this.postState(subscription, 'error', 'source-error', subscription.lastCursor)
@@ -719,7 +720,7 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     this.queuedBytes += bytes
   }
 
-  private dropQueue(subscription: HostSubscription): void {
+  private dropQueue(subscription: HostSubscription, record = true): void {
     this.trackQueue(
       subscription.client,
       -(subscription.pending.length + (subscription.inflight?.items ?? 0)),
@@ -728,7 +729,7 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     subscription.pending = []
     subscription.pendingBytes = 0
     subscription.inflight = undefined
-    this.recordQueueTelemetry()
+    if (record) this.recordQueueTelemetry()
   }
 
   // A post to a broken port closes its client synchronously, detaching subscriptions mid-operation.
