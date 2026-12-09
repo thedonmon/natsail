@@ -15,6 +15,7 @@ import {
   useNatsCoreSubscriptionReducer,
   useNatsCoreSubscriptionSelector,
   useNatsJetStreamReducer,
+  useNatsJetStreamReducerSelector,
   useNatsRuntime,
   useNatsRuntimeStatus,
   useNatsSession,
@@ -610,5 +611,53 @@ describe('React session adapter', () => {
       'This hook requires a NatsProvider'
     )
     await act(async () => root.unmount())
+  })
+
+  it('coalesces live updates after catch-up even when the selection ignores the session phase', async () => {
+    vi.useFakeTimers()
+    let accept!: (value: JetStreamStateSnapshot<number>) => Promise<void>
+    let markReady!: () => void
+    const ready = new Promise<void>((resolve) => {
+      markReady = resolve
+    })
+    const definition = defineSession<JetStreamStateSnapshot<number>>({
+      key: 'conversation:react-selector-catch-up',
+      contract: 'conversation:v1',
+      source: (next) => {
+        accept = next
+        return { ready, closed: new Promise<void>(() => undefined), close: async () => undefined }
+      },
+    })
+    let renders = 0
+
+    function DataProbe() {
+      renders += 1
+      const data = useNatsJetStreamReducerSelector(definition, (snapshot) => snapshot.value?.data)
+      return createElement('output', null, String(data))
+    }
+
+    const view = await renderInProvider(createElement(DataProbe))
+    await act(async () => accept(live(1)))
+    expect(view.container.textContent).toBe('1')
+    await act(async () => {
+      markReady()
+      await ready
+    })
+    expect(view.sessions.inspect().sessions[0]?.phase).toBe('live')
+    const rendersAfterCatchUp = renders
+
+    await act(async () => {
+      await accept(live(2))
+      await accept(live(3))
+    })
+    expect(renders).toBe(rendersAfterCatchUp)
+    expect(view.container.textContent).toBe('1')
+
+    await act(async () => vi.advanceTimersByTimeAsync(16))
+    expect(renders).toBe(rendersAfterCatchUp + 1)
+    expect(view.container.textContent).toBe('3')
+
+    await view.unmount()
+    await view.sessions.close()
   })
 })
