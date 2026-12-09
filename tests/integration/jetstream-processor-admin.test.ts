@@ -1050,6 +1050,41 @@ describe('durable JetStream processor administration', () => {
     }
   )
 
+  it('rolls back to the original consumer without applying the new configured start', async () => {
+    const { client, consumer, controller, manager, runtimeConnection, stream, subject } =
+      await fixture('admin-rollback-original-start')
+    for (let value = 1; value <= 20; value += 1) await client.publish(subject, String(value))
+    await expect(controller('owned').reconcile()).resolves.toMatchObject({ status: 'created' })
+    const original = await client.consumers.get(stream, consumer)
+    for (let index = 0; index < 3; index += 1) {
+      await (await original.next({ expires: 1_000 }))!.ackAck()
+    }
+    const fired = beforeRequest(
+      runtimeConnection,
+      `$JS.API.CONSUMER.CREATE.${stream}.${consumer}`,
+      async () => {
+        throw new Error('injected replacement failure')
+      }
+    )
+
+    await expect(
+      controller('owned', { start: { after: 10 }, memoryStorage: true }).reconcile()
+    ).rejects.toThrow('injected replacement failure')
+    expect(fired()).toBe(1)
+    expect((await manager.consumers.info(stream, consumer)).config.opt_start_seq).toBe(4)
+    await expect(controller('owned', { driftPolicy: 'error' }).reconcile()).resolves.toMatchObject({
+      status: 'unchanged',
+    })
+    const restored = await client.consumers.get(stream, consumer)
+    const received: number[] = []
+    for (let index = 0; index < 7; index += 1) {
+      const message = await restored.next({ expires: 1_000 })
+      received.push(message!.seq)
+      await message!.ackAck()
+    }
+    expect(received).toEqual([4, 5, 6, 7, 8, 9, 10])
+  })
+
   it('serializes concurrent reconciliations of one controller', async () => {
     const { consumer, controller, manager, stream } = await fixture('admin-concurrent')
     const ensure = controller('ensure', { maxAckPending: 12 })
