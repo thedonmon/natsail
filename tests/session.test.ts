@@ -1,13 +1,15 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import type { NatsRuntime, NatsailScheduler, SubscriptionLease } from '@natsail/core'
+import type { NatsailScheduler, SubscriptionLease } from '@natsail/core'
 import {
-  createCoreSessionSource,
   createReducingSessionSource,
   createSessionRegistry,
   defineSession,
   SessionContractMismatchError,
+  type SessionRegistryEvent,
 } from '@natsail/session'
+
+import { controllableSource } from './fixtures/fakes'
 
 function controllableLease(): {
   lease: SubscriptionLease
@@ -32,22 +34,6 @@ function controllableLease(): {
 }
 
 describe('session registry', () => {
-  it('adapts a Core NATS subscription into a session source', () => {
-    const sourceLease = controllableLease()
-    const subscribe = vi.fn(() => sourceLease.lease)
-    const runtime = { subscribe } as unknown as NatsRuntime
-    const options = {
-      subject: 'events.orders',
-      decode: () => 'decoded',
-    }
-    const accept = vi.fn(async (_value: string) => undefined)
-
-    const source = createCoreSessionSource(runtime, options)
-
-    expect(source(accept)).toBe(sourceLease.lease)
-    expect(subscribe).toHaveBeenCalledWith(options, accept)
-  })
-
   it('preserves a value delivered before the source becomes ready', async () => {
     let resolveReady!: () => void
     const ready = new Promise<void>((resolve) => {
@@ -432,5 +418,49 @@ describe('session registry', () => {
 
     await iterator.return?.()
     await registry.close()
+  })
+
+  it('isolates a throwing snapshot listener from the source and other listeners', async () => {
+    const registry = createSessionRegistry()
+    const failures: SessionRegistryEvent[] = []
+    void (async () => {
+      for await (const event of registry.events) {
+        if (event.type === 'listener-failed') failures.push(event)
+      }
+    })()
+    const lagging = registry.events[Symbol.asyncIterator]()
+    const controlled = controllableSource<string>()
+    const handle = registry.acquire('conversation:listener-failure', controlled.source)
+    await handle.ready
+    const failure = new Error('observer render failed')
+    const seen: Array<string | undefined> = []
+    handle.subscribe(() => {
+      throw failure
+    })
+    handle.subscribe(() => seen.push(handle.getSnapshot().value))
+
+    await expect(controlled.deliver('one')).resolves.toBeUndefined()
+    await vi.waitFor(() => expect(failures).toHaveLength(1))
+    await expect(controlled.deliver('two')).resolves.toBeUndefined()
+    await vi.waitFor(() => expect(failures).toHaveLength(2))
+
+    expect(seen).toEqual(['one', 'two'])
+    expect(handle.getSnapshot()).toMatchObject({ phase: 'live', value: 'two', valueRevision: 2 })
+    expect(handle.getSnapshot().error).toBeUndefined()
+    expect(controlled.close).not.toHaveBeenCalled()
+    expect(failures).toEqual([
+      expect.objectContaining({ key: handle.key, phase: 'live', valueRevision: 1, error: failure }),
+      expect.objectContaining({ key: handle.key, phase: 'live', valueRevision: 2, error: failure }),
+    ])
+
+    await registry.close()
+    expect(handle.getSnapshot().phase).toBe('closed')
+    const laggingFailures: SessionRegistryEvent[] = []
+    for (let next = await lagging.next(); !next.done; next = await lagging.next()) {
+      if (next.value.type === 'listener-failed') laggingFailures.push(next.value)
+    }
+    expect(laggingFailures).toEqual([
+      expect.objectContaining({ key: handle.key, phase: 'closed', error: failure }),
+    ])
   })
 })
