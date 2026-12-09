@@ -386,17 +386,21 @@ export function parseBrowserBrokerCommand(value: unknown): BrowserBrokerCommand 
   }
 }
 
-/** Strictly validates one worker-to-tab protocol-v1 message. */
-export function parseBrowserBrokerMessage(value: unknown): BrowserBrokerMessage {
+// The shared field validators report invalid-command, which names a bad tab command.
+function fromWorker<T>(parse: () => T): T {
   try {
-    return parseWorkerMessage(value)
+    return parse()
   } catch (error) {
-    // The shared field validators report invalid-command, which names a bad tab command.
     if (error instanceof BrowserBrokerError && error.code === 'invalid-command') {
       throw new BrowserBrokerError('invalid-state', error.message)
     }
     throw error
   }
+}
+
+/** Strictly validates one worker-to-tab protocol-v1 message. */
+export function parseBrowserBrokerMessage(value: unknown): BrowserBrokerMessage {
+  return fromWorker(() => parseWorkerMessage(value))
 }
 
 function parseWorkerMessage(value: unknown): BrowserBrokerMessage {
@@ -535,6 +539,10 @@ export function parseCredentialSnapshot(value: unknown): BrowserBrokerCredential
 }
 
 export function parseStats(value: unknown): BrowserBrokerStats {
+  return fromWorker(() => parseWorkerStats(value))
+}
+
+function parseWorkerStats(value: unknown): BrowserBrokerStats {
   const candidate = record(value)
   return {
     tabCount: integerField(candidate.tabCount, 'stats.tabCount'),

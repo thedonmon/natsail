@@ -78,6 +78,7 @@ interface HostClient {
   readonly activeCommands: Set<Promise<void>>
   closing: boolean
   closed: boolean
+  closeDone: Promise<void> | undefined
   publishPending: Promise<void>
   pending: Promise<void>
 }
@@ -212,6 +213,7 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
       activeCommands: new Set(),
       closing: false,
       closed: false,
+      closeDone: undefined,
       publishPending: Promise.resolve(),
       pending: Promise.resolve(),
     }
@@ -448,6 +450,7 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     command: Extract<BrowserBrokerCommand, { type: 'attach' }>
   ): Promise<void> {
     await this.awaitIdleResources()
+    this.assertOpenClient(client)
     if (client.subscriptions.has(command.subscriptionId)) {
       throw new BrowserBrokerError(
         'subscription-exists',
@@ -474,6 +477,10 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
         })
         throw error
       }
+      if (client.closed) {
+        if (source.subscriptions.size === 0) await this.scheduleTeardown(source)
+        this.assertOpenClient(client)
+      }
     }
     if (source.idleTimer) {
       clearTimeout(source.idleTimer)
@@ -494,6 +501,7 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     client.subscriptions.set(subscription.id, subscription)
     source.subscriptions.add(subscription)
     this.postState(subscription, 'connecting')
+    if (!this.attached(subscription)) this.assertOpenClient(client)
     if (!created && command.reattach) this.enqueueRetained(subscription, command.resumeAfter)
     this.telemetryEvent('subscription-attached')
 
@@ -631,7 +639,7 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
   }
 
   private enqueue(subscription: HostSubscription, entry: LogEntry): void {
-    if (subscription.resumeRequired) return
+    if (subscription.resumeRequired || !this.attached(subscription)) return
     const client = subscription.client
     const bytes = entry.data.byteLength
     if (
@@ -665,6 +673,17 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     subscription.pending = []
     subscription.pendingBytes = 0
     subscription.inflight = undefined
+    this.recordQueueTelemetry()
+  }
+
+  // A post to a broken port closes its client synchronously, detaching subscriptions mid-operation.
+  private attached(subscription: HostSubscription): boolean {
+    const client = subscription.client
+    return !client.closed && client.subscriptions.get(subscription.id) === subscription
+  }
+
+  private assertOpenClient(client: HostClient): void {
+    if (client.closed) throw new BrowserBrokerError('unavailable', 'The broker port closed')
   }
 
   private requireResume(subscription: HostSubscription): void {
@@ -672,7 +691,6 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     this.dropQueue(subscription)
     this.postState(subscription, 'resume-required', 'lagged', subscription.lastCursor)
     this.telemetryEvent('tab-lagged')
-    this.recordQueueTelemetry()
   }
 
   private flush(subscription: HostSubscription): void {
@@ -768,7 +786,6 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     subscription.source.subscriptions.delete(subscription)
     this.dropQueue(subscription)
     this.telemetryEvent('subscription-detached')
-    this.recordQueueTelemetry()
     if (subscription.source.subscriptions.size === 0) {
       await this.scheduleTeardown(subscription.source)
     }
@@ -858,7 +875,12 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     return closing
   }
 
-  private async closeClient(client: HostClient): Promise<void> {
+  private closeClient(client: HostClient): Promise<void> {
+    client.closeDone ??= this.finishClientClose(client)
+    return client.closeDone
+  }
+
+  private async finishClientClose(client: HostClient): Promise<void> {
     if (client.closed) return
     client.closing = true
     client.closed = true
@@ -901,7 +923,7 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
   }
 
   private enqueueClientClose(client: HostClient): Promise<void> {
-    if (client.closed) return Promise.resolve()
+    if (client.closeDone) return client.closeDone
     client.closing = true
     const close = client.pending
       .then(() => Promise.all([...client.activeCommands]))

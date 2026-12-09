@@ -11,4 +11,6 @@ Breaking:
 Fixes:
 
 - The worker no longer recounts every queued item across all tabs on each delivery, batch, and acknowledgement. It keeps running per-tab and total counters instead, and does no queue telemetry work when no telemetry sink is set. With 500 tabs on one source, a delivery went from about 4.7 ms to about 0.36 ms.
-- The client now fails its leases with `invalid-state` instead of `invalid-command` when the worker sends a message with a malformed field, such as a bad cursor or batch item. `invalid-command` stays reserved for commands the tab sent.
+- The client now fails its leases with `invalid-state` instead of `invalid-command` when the worker sends a message with a malformed field, such as a bad cursor or batch item, and `stats()` rejects a malformed result the same way. `invalid-command` stays reserved for commands the tab sent.
+- A tab whose port closes while it is attaching no longer leaves a subscription, its physical source, or queued items behind in the worker.
+- `close()` on the worker host now waits for tabs that were already closing.

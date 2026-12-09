@@ -122,7 +122,7 @@ function credentialBuffer(revision = 1): ArrayBuffer {
 
 const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
 
-function keyedSource() {
+function keyedSource(options: { readonly rejectCredentialUpdates?: boolean } = {}) {
   const live = new Map<
     string,
     {
@@ -130,21 +130,39 @@ function keyedSource() {
       readonly fail: (error: Error) => void
     }
   >()
-  const factory: BrowserBrokerSourceFactory = (context) => (accept) => {
-    let resolveClosed!: () => void
-    let rejectClosed!: (error: Error) => void
-    const closed = new Promise<void>((resolve, reject) => {
-      resolveClosed = resolve
-      rejectClosed = reject
-    })
-    live.set(context.descriptor.key, { accept, fail: rejectClosed })
-    return { ready: Promise.resolve(), closed, close: async () => resolveClosed() }
+  const failingStarts = new Map<string, BrowserBrokerDelivery>()
+  const factory: BrowserBrokerSourceFactory = (context) => {
+    if (options.rejectCredentialUpdates) {
+      context.credentials.subscribe(() => {
+        throw new Error('credentials rejected')
+      })
+    }
+    return (accept) => {
+      const key = context.descriptor.key
+      let resolveClosed!: () => void
+      let rejectClosed!: (error: Error) => void
+      const closed = new Promise<void>((resolve, reject) => {
+        resolveClosed = resolve
+        rejectClosed = reject
+      })
+      live.set(key, { accept, fail: rejectClosed })
+      const close = async () => resolveClosed()
+      const delivery = failingStarts.get(key)
+      if (delivery === undefined) return { ready: Promise.resolve(), closed, close }
+      failingStarts.delete(key)
+      void accept(delivery)
+      return { ready: Promise.reject(new Error('source did not open')), closed, close }
+    }
   }
   return {
     factory,
     emit: (key: string, data: Uint8Array, activeCursor: BrowserBrokerCursor) =>
       live.get(key)?.accept({ data, cursor: activeCursor }) ?? Promise.resolve(),
     fail: (key: string) => live.get(key)?.fail(new Error('upstream failed')),
+    /** The next start of this source delivers one item and then fails to become ready. */
+    failNextStart: (key: string, delivery: BrowserBrokerDelivery) => {
+      failingStarts.set(key, delivery)
+    },
   }
 }
 
@@ -156,9 +174,11 @@ interface FakeTab {
   readonly batches: Map<string, BrowserBrokerBatchMessage[]>
   /** When set, the worker's next post to this tab throws, as a closed port does. */
   broken: boolean
+  /** Breaks the port at the first post this predicate matches. */
+  failOn?: (message: BrowserBrokerMessage) => boolean
   post(data: unknown): void
   send(command: Record<string, unknown>): Promise<BrowserBrokerResult>
-  hello(): Promise<BrowserBrokerResult>
+  hello(revision?: number): Promise<BrowserBrokerResult>
   attach(subscriptionId: string, key: string): Promise<BrowserBrokerResult>
 }
 
@@ -177,6 +197,7 @@ function fakeTab(host: BrowserBrokerWorkerHost): FakeTab {
       start: () => undefined,
       close: () => undefined,
       postMessage: (message: BrowserBrokerMessage) => {
+        if (tab.failOn?.(message)) tab.broken = true
         if (tab.broken) throw new Error('The tab port is closed')
         if (message.type === 'result') {
           tab.results.push(message)
@@ -199,12 +220,12 @@ function fakeTab(host: BrowserBrokerWorkerHost): FakeTab {
         tab.post({ ...protocolEnvelope, requestId, ...command })
       })
     },
-    hello: () =>
+    hello: (revision = 1) =>
       tab.send({
         type: 'hello',
         identity,
-        credentialRevision: 1,
-        credentials: credentialBuffer(),
+        credentialRevision: revision,
+        credentials: credentialBuffer(revision),
       }),
     attach: (subscriptionId, key) =>
       tab.send({
@@ -257,6 +278,9 @@ interface QueueScenarioCoverage {
   closedMidFlush: number
   detachedWithQueue: number
   reconnects: number
+  failedStartsWithQueue: number
+  invalidatedWithQueue: number
+  brokenDuringAttach: number
 }
 
 async function runQueueScenario(seed: number, coverage: QueueScenarioCoverage): Promise<void> {
@@ -264,8 +288,10 @@ async function runQueueScenario(seed: number, coverage: QueueScenarioCoverage): 
   const pick = <T>(values: readonly T[]): T => values[Math.floor(random() * values.length)]!
   const maxTabQueueItems = 6
   let now = 0
-  const source = keyedSource()
+  const source = keyedSource({ rejectCredentialUpdates: true })
   const sessions = createSessionRegistry()
+  const telemetryEnabled = seed % 2 === 0
+  const gauges = new Map<string, number>()
   const host = createBrowserBrokerWorker({
     sessions,
     createSource: source.factory,
@@ -277,8 +303,26 @@ async function runQueueScenario(seed: number, coverage: QueueScenarioCoverage): 
     maxBatchBytes: 64,
     maxRetainedItems: 4,
     telemetryClock: { now: () => now },
-    ...(seed % 2 === 0 ? { telemetry: { record: () => undefined } } : {}),
+    ...(telemetryEnabled
+      ? {
+          telemetry: {
+            record: (event: NatsailTelemetryEvent) => {
+              if (event.type === 'gauge') gauges.set(event.name, event.value)
+            },
+          },
+        }
+      : {}),
   })
+  const expectQueueGauges = () => {
+    if (!telemetryEnabled) return
+    const stats = host.inspect()
+    expect({
+      queuedItems: gauges.get('natsail.browser.broker.queue.depth') ?? 0,
+      queuedBytes: gauges.get('natsail.browser.broker.queue.bytes') ?? 0,
+    }).toEqual({ queuedItems: stats.queuedItems, queuedBytes: stats.queuedBytes })
+  }
+  const keys = ['alpha', 'beta']
+  let revision = 1
   interface ModelTab {
     readonly tab: FakeTab
     readonly subscriptions: Map<string, string>
@@ -295,7 +339,7 @@ async function runQueueScenario(seed: number, coverage: QueueScenarioCoverage): 
 
   const openTab = async (): Promise<ModelTab> => {
     const model: ModelTab = { tab: fakeTab(host), subscriptions: new Map(), acked: new Map() }
-    expect(await model.tab.hello()).toMatchObject({ ok: true })
+    expect(await model.tab.hello(revision)).toMatchObject({ ok: true })
     tabs.push(model)
     return model
   }
@@ -316,15 +360,18 @@ async function runQueueScenario(seed: number, coverage: QueueScenarioCoverage): 
     expect(result).toMatchObject({ ok: true })
     model.subscriptions.set(subscriptionId, key)
   }
-  const emit = async (key: string, size: number) => {
+  const nextCursor = (key: string): BrowserBrokerCursor => {
     const sequence = (sequences.get(key) ?? 0) + 1
     sequences.set(key, sequence)
-    await source.emit(key, new Uint8Array(size).fill(sequence % 256), {
-      stream: key,
-      sequence,
-    })
+    return { stream: key, sequence }
+  }
+  const emit = async (key: string, size: number) => {
+    const next = nextCursor(key)
+    await source.emit(key, new Uint8Array(size).fill(next.sequence % 256), next)
     await settle()
   }
+  const holdsQueue = (model: ModelTab) =>
+    [...model.tab.batches.values()].some((batches) => batches.length > 0)
   const checkpoint = async () => {
     now += 5_000
     for (const model of live()) {
@@ -338,18 +385,19 @@ async function runQueueScenario(seed: number, coverage: QueueScenarioCoverage): 
     const recount = await drainQueues(tabs.map((model) => model.tab))
     expect({ queuedItems: counted.queuedItems, queuedBytes: counted.queuedBytes }).toEqual(recount)
     expect(host.inspect()).toMatchObject({ queuedItems: 0, queuedBytes: 0 })
+    expectQueueGauges()
   }
 
   for (let step = 0; step < 60; step += 1) {
     const roll = random()
     if (live().length === 0 || roll < 0.1) {
-      await attach(await openTab(), pick(['alpha', 'beta']))
+      await attach(await openTab(), pick(keys))
     } else {
       const model = pick(live())
       const subscriptionIds = [...model.subscriptions.keys()]
-      if (roll < 0.42) {
-        await emit(pick(['alpha', 'beta']), random() < 0.08 ? 80 : 1 + Math.floor(random() * 40))
-      } else if (roll < 0.6) {
+      if (roll < 0.36) {
+        await emit(pick(keys), random() < 0.08 ? 80 : 1 + Math.floor(random() * 40))
+      } else if (roll < 0.52) {
         const subscriptionId = [...model.tab.batches.keys()].find(
           (id) => (model.tab.batches.get(id)?.length ?? 0) > 0
         )
@@ -365,12 +413,12 @@ async function runQueueScenario(seed: number, coverage: QueueScenarioCoverage): 
           expect(result).toMatchObject({ ok: true })
           model.acked.set(subscriptionId, ackCursor)
         }
-      } else if (roll < 0.68) {
-        const missing = ['alpha', 'beta'].filter(
+      } else if (roll < 0.58) {
+        const missing = keys.filter(
           (key) => ![...model.subscriptions.values()].includes(key)
         )
         if (missing.length > 0) await attach(model, pick(missing))
-      } else if (roll < 0.76) {
+      } else if (roll < 0.64) {
         if (subscriptionIds.length > 0) {
           const subscriptionId = pick(subscriptionIds)
           if ((model.tab.batches.get(subscriptionId)?.length ?? 0) > 0) {
@@ -381,26 +429,90 @@ async function runQueueScenario(seed: number, coverage: QueueScenarioCoverage): 
           model.subscriptions.delete(subscriptionId)
           model.tab.batches.delete(subscriptionId)
         }
-      } else if (roll < 0.8) {
+      } else if (roll < 0.67) {
         expect(await model.tab.send({ type: 'close' })).toMatchObject({ ok: true })
         tabs = tabs.filter((candidate) => candidate !== model)
-      } else if (roll < 0.86) {
+      } else if (roll < 0.71) {
         const before = host.inspect().tabCount
         model.tab.broken = true
         if (subscriptionIds.length > 0) {
           await emit(model.subscriptions.get(pick(subscriptionIds))!, 8)
         }
         if (host.inspect().tabCount < before) coverage.closedMidFlush += 1
-      } else if (roll < 0.9) {
-        source.fail(pick(['alpha', 'beta']))
+      } else if (roll < 0.74) {
+        source.fail(pick(keys))
         await settle()
-      } else if (roll < 0.94) {
+      } else if (roll < 0.77) {
         if (subscriptionIds.length > 0) {
           const result = await model.tab.send({
             type: 'restart',
             subscriptionId: pick(subscriptionIds),
           })
           expect(result).toMatchObject({ ok: true })
+        }
+      } else if (roll < 0.82) {
+        // The source restarts, delivers to every subscriber, then never becomes ready.
+        const key = pick(keys)
+        if (![...model.subscriptions.values()].includes(key)) {
+          source.failNextStart(key, { data: new Uint8Array(4).fill(7), cursor: nextCursor(key) })
+          source.fail(key)
+          await settle()
+          const subscriptionId = `subscription-${nextSubscription++}`
+          const result = await model.tab.send({
+            type: 'attach',
+            subscriptionId,
+            source: { key, contract: 'events:v1' },
+            reattach: true,
+          })
+          expect(result).toMatchObject({ ok: false, error: { code: 'source-failed' } })
+          if ((model.tab.batches.get(subscriptionId)?.length ?? 0) > 0) {
+            coverage.failedStartsWithQueue += 1
+          }
+          model.tab.batches.delete(subscriptionId)
+        }
+      } else if (roll < 0.86) {
+        // Every open source rejects new credentials, which closes the identity on every port.
+        const queued = live().some(holdsQueue)
+        revision += 1
+        const result = await model.tab.send({
+          type: 'refresh-credentials',
+          credentialRevision: revision,
+          credentials: credentialBuffer(revision),
+        })
+        if (!result.ok) {
+          expect(result).toMatchObject({ error: { code: 'source-failed' } })
+          if (queued) coverage.invalidatedWithQueue += 1
+          await settle()
+          for (const other of live()) {
+            other.subscriptions.clear()
+            other.acked.clear()
+            other.tab.batches.clear()
+            expect(await other.tab.hello(revision)).toMatchObject({ ok: true })
+          }
+        }
+      } else if (roll < 0.91) {
+        // The port breaks while attach posts its state or replays retained history.
+        const missing = keys.filter((key) => ![...model.subscriptions.values()].includes(key))
+        if (missing.length > 0) {
+          const key = pick(missing)
+          const breaksOn = pick(['state', 'batch'] as const)
+          model.tab.failOn = (message) => {
+            if (message.type !== breaksOn) return false
+            coverage.brokenDuringAttach += 1
+            return true
+          }
+          const sequence = sequences.get(key) ?? 0
+          model.tab.post({
+            ...protocolEnvelope,
+            requestId: 1_000_000 + step,
+            type: 'attach',
+            subscriptionId: `subscription-${nextSubscription++}`,
+            source: { key, contract: 'events:v1' },
+            reattach: true,
+            ...(sequence > 2 ? { resumeAfter: { stream: key, sequence: sequence - 2 } } : {}),
+          })
+          await settle()
+          model.tab.broken = true
         }
       } else {
         // Reconnect: the old port goes silent and a new port reattaches from acknowledged cursors.
@@ -415,6 +527,8 @@ async function runQueueScenario(seed: number, coverage: QueueScenarioCoverage): 
         coverage.reconnects += 1
       }
     }
+    await settle()
+    expectQueueGauges()
     if (step % 10 === 9) await checkpoint()
   }
   await checkpoint()
@@ -433,12 +547,43 @@ async function runQueueScenario(seed: number, coverage: QueueScenarioCoverage): 
   await emit('gamma', 1)
   expect(tabs.filter((model) => lagged(model, `gamma-${tabs.indexOf(model)}`))).toEqual(tabs)
 
+  // The encoded-byte bound is per tab too: four 40-byte items fill 160 bytes, a fifth lags.
+  for (const model of tabs) await attach(model, 'delta', `delta-${tabs.indexOf(model)}`)
+  for (let index = 0; index < 4; index += 1) await emit('delta', 40)
+  expect(tabs.filter((model) => lagged(model, `delta-${tabs.indexOf(model)}`))).toEqual([])
+  await emit('delta', 40)
+  expect(tabs.filter((model) => lagged(model, `delta-${tabs.indexOf(model)}`))).toEqual(tabs)
+
+  // Closing the host with items still queued releases every counter.
+  for (const model of tabs) await attach(model, 'epsilon', `epsilon-${tabs.indexOf(model)}`)
+  await emit('epsilon', 3)
+  await emit('epsilon', 3)
+  expect(host.inspect()).toMatchObject({
+    queuedItems: 2 * tabs.length,
+    queuedBytes: 6 * tabs.length,
+  })
+  expectQueueGauges()
   await host.close()
+  expect(host.inspect()).toMatchObject({
+    tabCount: 0,
+    physicalSourceCount: 0,
+    subscriptionCount: 0,
+    queuedItems: 0,
+    queuedBytes: 0,
+  })
+  expectQueueGauges()
   await sessions.close()
 }
 
 // A worker that accepts every command and lets the test post arbitrary messages back.
-function fakeWorkerPort() {
+function fakeWorkerPort(stats: unknown = {
+  tabCount: 1,
+  activeConnectionCount: 0,
+  physicalSourceCount: 0,
+  subscriptionCount: 0,
+  queuedItems: 0,
+  queuedBytes: 0,
+}) {
   const commands: BrowserBrokerCommand[] = []
   let port: MessagePort | undefined
   return {
@@ -449,17 +594,7 @@ function fakeWorkerPort() {
       port.onmessage = (event: MessageEvent<BrowserBrokerCommand>) => {
         const command = event.data
         commands.push(command)
-        const result =
-          command.type === 'stats'
-            ? {
-                tabCount: 1,
-                activeConnectionCount: 0,
-                physicalSourceCount: 0,
-                subscriptionCount: 0,
-                queuedItems: 0,
-                queuedBytes: 0,
-              }
-            : undefined
+        const result = command.type === 'stats' ? stats : undefined
         port!.postMessage({
           ...protocolEnvelope,
           type: 'result',
@@ -728,18 +863,260 @@ describe('@natsail/browser-broker', () => {
     worker.close()
   })
 
-  it('keeps queue counters exact through lag, detach, tab loss, source errors, and reconnects', async () => {
+  it('keeps queue counters and gauges exact through lag, detach, tab loss, failures, and reconnects', async () => {
     const coverage: QueueScenarioCoverage = {
       resumeRequired: 0,
       sourceErrors: 0,
       closedMidFlush: 0,
       detachedWithQueue: 0,
       reconnects: 0,
+      failedStartsWithQueue: 0,
+      invalidatedWithQueue: 0,
+      brokenDuringAttach: 0,
     }
     for (let seed = 1; seed <= 12; seed += 1) await runQueueScenario(seed, coverage)
     for (const [path, count] of Object.entries(coverage)) {
       expect(count, path).toBeGreaterThan(0)
     }
+  })
+
+  it.each([
+    ['its connecting state', (message: BrowserBrokerMessage) => message.type === 'state'],
+    ['its first retained batch', (message: BrowserBrokerMessage) => message.type === 'batch'],
+  ])('drops a reattaching tab whose port breaks on %s without leaking queue counts', async (
+    _name,
+    failOn
+  ) => {
+    const source = keyedSource()
+    const sessions = createSessionRegistry()
+    const host = createBrowserBrokerWorker({
+      sessions,
+      createSource: source.factory,
+      sweepIntervalMs: 0,
+      maxBatchItems: 1,
+    })
+    const holder = fakeTab(host)
+    expect(await holder.hello()).toMatchObject({ ok: true })
+    expect(await holder.attach('subscription-1', 'alpha')).toMatchObject({ ok: true })
+    await source.emit('alpha', encoder.encode('one'), cursor(1))
+    await source.emit('alpha', encoder.encode('two'), cursor(2))
+    const tab = fakeTab(host)
+    expect(await tab.hello()).toMatchObject({ ok: true })
+
+    tab.failOn = failOn
+    tab.post({
+      ...protocolEnvelope,
+      requestId: 99,
+      type: 'attach',
+      subscriptionId: 'subscription-1',
+      source: { key: 'alpha', contract: 'events:v1' },
+      reattach: true,
+    })
+    await settle()
+
+    expect(tab.broken).toBe(true)
+    expect(host.inspect()).toMatchObject({
+      tabCount: 1,
+      subscriptionCount: 1,
+      queuedItems: 2,
+      queuedBytes: 6,
+    })
+    expect(await drainQueues([holder])).toEqual({ queuedItems: 2, queuedBytes: 6 })
+    expect(host.inspect()).toMatchObject({ queuedItems: 0, queuedBytes: 0 })
+    await host.close()
+    expect(host.inspect()).toMatchObject({ tabCount: 0, physicalSourceCount: 0, queuedItems: 0 })
+    await sessions.close()
+  })
+
+  it('does not attach for a tab that closed while attach waited for idle resources', async () => {
+    const source = keyedSource()
+    const sessions = createSessionRegistry()
+    let releaseIdle!: () => void
+    const host = createBrowserBrokerWorker({
+      sessions,
+      createSource: source.factory,
+      sweepIntervalMs: 0,
+      closeIdleResources: () =>
+        new Promise<void>((resolve) => {
+          releaseIdle = resolve
+        }),
+    })
+    const previous = fakeTab(host)
+    const tab = fakeTab(host)
+    expect(await previous.hello()).toMatchObject({ ok: true })
+    expect(await tab.hello()).toMatchObject({ ok: true })
+    expect(await previous.attach('subscription-1', 'alpha')).toMatchObject({ ok: true })
+    const detaching = previous.send({ type: 'detach', subscriptionId: 'subscription-1' })
+    await settle()
+
+    tab.post({
+      ...protocolEnvelope,
+      requestId: 99,
+      type: 'attach',
+      subscriptionId: 'subscription-1',
+      source: { key: 'alpha', contract: 'events:v1' },
+      reattach: false,
+    })
+    tab.broken = true
+    tab.post({ ...protocolEnvelope, requestId: 100, type: 'heartbeat' })
+    await settle()
+    releaseIdle()
+    expect(await detaching).toMatchObject({ ok: true })
+    await settle()
+
+    expect(host.inspect()).toMatchObject({
+      tabCount: 1,
+      physicalSourceCount: 0,
+      subscriptionCount: 0,
+    })
+    await source.emit('alpha', encoder.encode('unclaimed'), cursor(1))
+    expect(host.inspect()).toMatchObject({ queuedItems: 0, queuedBytes: 0 })
+    await host.close()
+    await sessions.close()
+  })
+
+  it('releases a source opened for a tab that closed while the source opened', async () => {
+    const source = keyedSource()
+    const sessions = createSessionRegistry()
+    let tab!: FakeTab
+    const host = createBrowserBrokerWorker({
+      sessions,
+      sweepIntervalMs: 0,
+      createSource: (context) => {
+        // Another of the tab's sources delivers to its broken port while this one opens.
+        if (context.descriptor.key === 'alpha') {
+          tab.broken = true
+          void source.emit('beta', encoder.encode('closes-the-tab'), cursor(1))
+        }
+        return source.factory(context)
+      },
+    })
+    tab = fakeTab(host)
+    expect(await tab.hello()).toMatchObject({ ok: true })
+    expect(await tab.attach('subscription-1', 'beta')).toMatchObject({ ok: true })
+
+    tab.post({
+      ...protocolEnvelope,
+      requestId: 99,
+      type: 'attach',
+      subscriptionId: 'subscription-2',
+      source: { key: 'alpha', contract: 'events:v1' },
+      reattach: false,
+    })
+    await settle()
+
+    expect(host.inspect()).toMatchObject({
+      tabCount: 0,
+      physicalSourceCount: 0,
+      subscriptionCount: 0,
+    })
+    await source.emit('alpha', encoder.encode('unclaimed'), cursor(1))
+    expect(host.inspect()).toMatchObject({ queuedItems: 0, queuedBytes: 0 })
+    await host.close()
+    await sessions.close()
+  })
+
+  it('reports empty queue gauges after a source fails to open with deliveries queued', async () => {
+    const sessions = createSessionRegistry()
+    const telemetry: NatsailTelemetryEvent[] = []
+    let accept!: (delivery: BrowserBrokerDelivery) => Promise<void>
+    let failReady!: (error: Error) => void
+    const host = createBrowserBrokerWorker({
+      sessions,
+      sweepIntervalMs: 0,
+      telemetry: { record: (event) => telemetry.push(event) },
+      createSource: () => (next) => {
+        accept = next
+        return {
+          ready: new Promise<void>((_resolve, reject) => {
+            failReady = reject
+          }),
+          closed: new Promise<void>(() => undefined),
+          close: async () => undefined,
+        }
+      },
+    })
+    const tab = fakeTab(host)
+    expect(await tab.hello()).toMatchObject({ ok: true })
+    const attaching = tab.attach('subscription-1', 'alpha')
+    await settle()
+    await accept({ data: encoder.encode('queued'), cursor: cursor(1) })
+    expect(host.inspect()).toMatchObject({ queuedItems: 1, queuedBytes: 6 })
+
+    failReady(new Error('source did not open'))
+
+    expect(await attaching).toMatchObject({ ok: false, error: { code: 'source-failed' } })
+    const gauge = (name: string) =>
+      telemetry.filter((event) => event.type === 'gauge' && event.name === name).at(-1)
+    expect(host.inspect()).toMatchObject({ queuedItems: 0, queuedBytes: 0 })
+    expect(gauge('natsail.browser.broker.queue.depth')).toMatchObject({ value: 0 })
+    expect(gauge('natsail.browser.broker.queue.bytes')).toMatchObject({ value: 0 })
+    await host.close()
+    await sessions.close()
+  })
+
+  it('waits for a tab that is already closing before the host close resolves', async () => {
+    const sessions = createSessionRegistry()
+    let accept!: (delivery: BrowserBrokerDelivery) => Promise<void>
+    let releaseSource!: () => void
+    let sourceClosed = false
+    const host = createBrowserBrokerWorker({
+      sessions,
+      sweepIntervalMs: 0,
+      createSource: () => (next) => {
+        accept = next
+        return {
+          ready: Promise.resolve(),
+          closed: new Promise<void>(() => undefined),
+          close: () =>
+            new Promise<void>((resolve) => {
+              releaseSource = () => {
+                sourceClosed = true
+                resolve()
+              }
+            }),
+        }
+      },
+    })
+    const tab = fakeTab(host)
+    expect(await tab.hello()).toMatchObject({ ok: true })
+    expect(await tab.attach('subscription-1', 'alpha')).toMatchObject({ ok: true })
+    tab.broken = true
+    await accept({ data: encoder.encode('closes-the-tab'), cursor: cursor(1) })
+
+    let hostClosed = false
+    const closing = host.close().then(() => {
+      hostClosed = true
+    })
+    await settle()
+    expect(hostClosed).toBe(false)
+
+    releaseSource()
+    await closing
+    expect(sourceClosed).toBe(true)
+    expect(host.inspect()).toMatchObject({
+      tabCount: 0,
+      physicalSourceCount: 0,
+      subscriptionCount: 0,
+      queuedItems: 0,
+    })
+    await sessions.close()
+  })
+
+  it('rejects a malformed stats result from the worker as invalid-state', async () => {
+    const worker = fakeWorkerPort({ tabCount: -1 })
+    const client = await createBrowserBrokerClient({
+      identity,
+      credentials,
+      connect: worker.connect,
+      heartbeatIntervalMs: 0,
+    })
+
+    await expect(client.stats()).rejects.toMatchObject({ code: 'invalid-state' })
+    await expect(client.publish('still-usable')).resolves.toBeUndefined()
+
+    await client.close()
+    worker.close()
   })
 
   it('shares one physical SessionSource for two tabs and reference-counts final teardown', async () => {
