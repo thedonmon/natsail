@@ -947,6 +947,11 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
           ? { max_messages: this.options.maxBufferedMessages ?? 32 }
           : { max_bytes: this.options.maxBufferedBytes }
       this.messages = await this.consumer.consume(consumeOptions)
+      if (this.closeRequested || this.options.signal?.aborted) {
+        if (!this.caughtUpSettled) this.rejectCaughtUp(new JetStreamCatchUpCancelledError())
+        this.resolveReady()
+        return
+      }
       void observeConsumerStatus(runtime, this.messages, this.options)
       abort = () => {
         void this.close().catch(() => undefined)
@@ -1329,6 +1334,11 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease {
       // A leader can disappear without disconnecting this client's server. Detect
       // that stalled pull via the SDK's heartbeat recovery, not only reconnects.
       this.messages = await this.consumer.consume({ ...consumeOptions, idle_heartbeat: 5_000 })
+      // close() and abort can land while consume() is pending.
+      if (this.closeRequested || this.options.signal?.aborted) {
+        this.resolveReady()
+        return
+      }
       const messages = this.messages
       void observeConsumerStatus(runtime, messages, this.options, async () => {
         if (this.closeRequested) return
@@ -1649,7 +1659,20 @@ abstract class RecoveringLease<A extends RecoveryAttempt> {
   }
 
   protected notify(): void {
-    for (const listener of this.listeners) listener()
+    for (const listener of this.listeners) {
+      try {
+        listener()
+      } catch (error) {
+        this.runtime[NATS_RUNTIME_ADAPTER].reportDiagnostic({
+          source: 'jetstream',
+          code: 'listener-failed',
+          level: 'error',
+          message: 'A JetStream lease listener threw',
+          ...(error instanceof Error ? { error } : {}),
+          details: this.description.details,
+        })
+      }
+    }
   }
 
   private stopping(): boolean {
@@ -1689,6 +1712,8 @@ abstract class RecoveringLease<A extends RecoveryAttempt> {
           const context: JetStreamRecoveryContext = { attempt, maxAttempts, error }
           if (attempt >= maxAttempts || !this.shouldRetry(context)) throw error
           const delayMs = this.retryDelay(context)
+          // shouldRetry and delayMs callbacks may abort the signal.
+          if (this.stopping()) break
 
           this.restarts += 1
           recordCounter(
@@ -1786,23 +1811,25 @@ class RecoveringJetStreamProcessor<T>
   }
 
   inspect(): JetStreamProcessorInspection {
-    const inner = (this.active ?? this.retained)?.inspect()
-    const error = this.error ?? inner?.error
+    // A failing attempt's error belongs to the supervisor once it decides the outcome.
+    const { error: _attemptError, ...attempt } = (this.active ?? this.retained)?.inspect() ?? {
+      phase: 'connecting',
+      restarts: 0,
+      stream: this.options.stream,
+      consumer: this.initialInspection.consumer,
+      pendingAcknowledgements: 0,
+      pendingMessages: 0,
+      delivered: { consumer: 0, stream: 0 },
+      acknowledged: { consumer: 0, stream: 0 },
+      redeliveries: 0,
+      paused: false,
+      desired: this.initialInspection.desired,
+    }
     return {
-      ...(inner ?? {
-        stream: this.options.stream,
-        consumer: this.initialInspection.consumer,
-        pendingAcknowledgements: 0,
-        pendingMessages: 0,
-        delivered: { consumer: 0, stream: 0 },
-        acknowledged: { consumer: 0, stream: 0 },
-        redeliveries: 0,
-        paused: false,
-        desired: this.initialInspection.desired,
-      }),
+      ...attempt,
       phase: this.state === 'open' ? 'live' : this.state,
       restarts: this.restarts,
-      ...(error === undefined ? {} : { error }),
+      ...(this.error === undefined ? {} : { error: this.error }),
     }
   }
 
@@ -1990,19 +2017,23 @@ class RecoveringJetStreamSession<T>
 
   inspect(): JetStreamLeaseInspection {
     const inner = (this.active ?? this.retained)?.inspect()
-    const error = this.error ?? inner?.error
     return {
       initialPending: inner?.initialPending ?? 0,
       initialDelivered: inner?.initialDelivered ?? 0,
       remaining: inner?.remaining ?? 0,
       ...(inner?.cursor === undefined ? {} : { cursor: inner.cursor }),
-      phase:
-        this.state === 'open' || this.state === 'connecting'
-          ? (inner?.phase ?? 'connecting')
-          : this.state,
+      phase: this.phase(inner),
       restarts: this.restarts,
-      ...(error === undefined ? {} : { error }),
+      ...(this.error === undefined ? {} : { error: this.error }),
     }
+  }
+
+  /** Mirrors only an attempt's non-terminal phases; the supervisor owns the outcome. */
+  private phase(inner: JetStreamLeaseInspection | undefined): JetStreamLeasePhase {
+    if (this.state !== 'open' && this.state !== 'connecting') return this.state
+    if (inner?.phase === 'replaying' || inner?.phase === 'live') return inner.phase
+    if (this.state === 'connecting' || inner === undefined) return 'connecting'
+    return inner.remaining > 0 ? 'replaying' : 'live'
   }
 
   protected openAttempt(): JetStreamSubscription<T> {
@@ -2171,6 +2202,7 @@ export function createReducingJetStreamSessionSource<Value, State>(
       'A reducing JetStream session cannot resume an event cursor without restoring matching materialized state'
     )
   }
+  if (options.recovery) validateRecovery(options.recovery)
   const batchPolicy = reducingBatchPolicy(options)
 
   return (accept) => {
@@ -2225,7 +2257,6 @@ export function createReducingJetStreamSessionSource<Value, State>(
       return update
     }
 
-    void publish('replaying')
     let activeBatcher: NatsailBatcher<JetStreamDelivery<Value>> | undefined
     const open = () => {
       const batcher: NatsailBatcher<JetStreamDelivery<Value>> = createNatsailBatcher(
@@ -2274,6 +2305,8 @@ export function createReducingJetStreamSessionSource<Value, State>(
       return new JetStreamSubscription(runtime, effectiveOptions, handle, control)
     }
     const lease = recoverJetStream(runtime, effectiveOptions, recovery, open)
+    // Publish only once validation and the runtime reservation succeeded.
+    void publish('replaying')
 
     const unsubscribe = lease.subscribe(() => {
       const inspection = lease.inspect()

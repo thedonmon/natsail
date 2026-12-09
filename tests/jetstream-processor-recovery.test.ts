@@ -5,6 +5,7 @@ import {
   type ConsumerConfig,
   type Consumer,
   type ConsumerInfo,
+  type ConsumerMessages,
   type JsMsg,
 } from '@nats-io/jetstream'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -561,4 +562,53 @@ describe('recovering explicit-ack JetStream processor', () => {
     expect(jetStreamMocks.deleteConsumer).not.toHaveBeenCalled()
     await nats.close()
   })
+
+  it.each(['close', 'abort', 'runtime close'] as const)(
+    'settles and deletes an owned consumer on %s while consume() is still pending',
+    async (trigger) => {
+      const messages = messageSource([], undefined, true)
+      let startConsuming!: (messages: ConsumerMessages) => void
+      const pending = consumer([], undefined, true)
+      pending.consume = vi.fn(
+        () =>
+          new Promise<ConsumerMessages>((resolve) => {
+            startConsuming = resolve
+          })
+      )
+      jetStreamMocks.getConsumer.mockResolvedValue(pending)
+      const nats = runtime()
+      const controller = new AbortController()
+      const lease = processJetStream(
+        nats,
+        {
+          stream,
+          consumer: { mode: 'owned', name: 'processor' },
+          filter: subject,
+          start: 'all',
+          signal: controller.signal,
+          codec: natsCodecs.text,
+        },
+        () => undefined
+      )
+      await vi.waitFor(() => expect(pending.consume).toHaveBeenCalledOnce())
+
+      if (trigger === 'close') void lease.close()
+      else if (trigger === 'abort') controller.abort()
+      else void nats.close()
+      // Let runtime.close() reach the lease before consume() resolves.
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      startConsuming(messages)
+
+      const outcome = await Promise.race([
+        lease.closed.then(() => 'closed'),
+        new Promise((resolve) => setTimeout(() => resolve('still open'), 500)),
+      ])
+      expect(outcome).toBe('closed')
+      expect(lease.inspect().phase).toBe('closed')
+      expect(messages.close).toHaveBeenCalled()
+      expect(jetStreamMocks.deleteConsumer).toHaveBeenCalledOnce()
+      await nats.close()
+    }
+  )
+
 })

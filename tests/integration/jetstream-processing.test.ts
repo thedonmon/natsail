@@ -8,7 +8,11 @@ import {
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { createNatsRuntime, natsCodecs, type NatsailTelemetryEvent } from '@natsail/core'
-import { JetStreamProcessorConfigurationError, processJetStream } from '@natsail/jetstream'
+import {
+  JetStreamProcessorConfigurationError,
+  processJetStream,
+  type JetStreamProcessorInspection,
+} from '@natsail/jetstream'
 
 import { connectToTestNats, uniqueSubject } from './helpers.js'
 
@@ -314,6 +318,8 @@ describe('managed explicit-ack JetStream processing', () => {
         received.push(value)
       }
     )
+    const seen: JetStreamProcessorInspection[] = []
+    lease.subscribe(() => seen.push(lease.inspect()))
 
     await lease.ready
     const first = await client.publish(subject, 'one')
@@ -328,6 +334,16 @@ describe('managed explicit-ack JetStream processing', () => {
     await expect.poll(() => lease.inspect().phase, { timeout: 10_000 }).toBe('live')
     await expect(manager.consumers.info(stream, consumerName)).resolves.toBeDefined()
     await expect.poll(() => received, { timeout: 10_000 }).toEqual(['one', 'two'])
+    // Listeners see each attempt's acknowledgements, never a failing attempt's state.
+    expect(seen.map((inspection) => inspection.acknowledged.stream)).toContain(first.seq)
+    expect(seen.map((inspection) => inspection.phase)).toContain('reconnecting')
+    expect(
+      seen.filter(
+        (inspection) =>
+          ['closed', 'error'].includes(inspection.phase) ||
+          (inspection.error !== undefined && inspection.phase !== 'reconnecting')
+      )
+    ).toEqual([])
     expect(
       telemetry.filter(
         (event) => event.type === 'counter' && event.name === 'natsail.jetstream.recoveries'
