@@ -594,13 +594,8 @@ function updateConfig(
   const desired = normalizeJetStreamProcessorDesired(options)
   const config: Partial<ConsumerUpdateConfig> = {}
   if (drift.includes('filters')) {
-    if (desired.filters.length === 1) {
-      config.filter_subject = desired.filters[0]!
-      config.filter_subjects = []
-    } else {
-      config.filter_subject = ''
-      config.filter_subjects = [...desired.filters]
-    }
+    if (desired.filters.length === 1) config.filter_subject = desired.filters[0]!
+    else config.filter_subjects = [...desired.filters]
   }
   if (drift.includes('ackWaitMs')) config.ack_wait = millisecondsToNanos(desired.ackWaitMs!)
   if (drift.includes('backoffMs')) config.backoff = desired.backoffMs!.map(millisecondsToNanos)

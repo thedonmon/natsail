@@ -22,6 +22,9 @@ const tlsRoot = join(fixtureRoot, 'tls')
 const jwtRoot = join(fixtureRoot, 'jwt')
 const force = process.argv.includes('--force')
 const tlsCertificate = join(tlsRoot, 'server-cert.pem')
+// A running TLS server keeps its certificate, so it must outlive any dev or CI session.
+const tlsValidDays = 365
+const tlsRefreshSeconds = 30 * 24 * 60 * 60
 
 const expectedFiles = [
   join(nkeyRoot, 'client.seed'),
@@ -35,7 +38,14 @@ const expectedFiles = [
 const tlsCertificateIsFresh = () => {
   if (!existsSync(tlsCertificate)) return false
   try {
-    execFileSync('openssl', ['x509', '-checkend', '86400', '-noout', '-in', tlsCertificate])
+    execFileSync('openssl', [
+      'x509',
+      '-checkend',
+      String(tlsRefreshSeconds),
+      '-noout',
+      '-in',
+      tlsCertificate,
+    ])
     return true
   } catch {
     return false
@@ -79,7 +89,7 @@ execFileSync(
     '-out',
     join(tlsRoot, 'server-cert.pem'),
     '-days',
-    '2',
+    String(tlsValidDays),
     '-subj',
     '/CN=localhost',
     '-addext',

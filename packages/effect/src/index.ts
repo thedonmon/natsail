@@ -14,7 +14,7 @@ import {
   Stream,
 } from 'effect'
 import { Headers, HttpTraceContext } from 'effect/http'
-import type { Pull, Scope, Tracer } from 'effect'
+import type { Pull, Tracer } from 'effect'
 
 import type {
   CoreRequestOptions,
@@ -451,25 +451,6 @@ function reportBufferOverflow(runtime: NatsRuntime, source: 'effect' | 'session'
   })
 }
 
-/** Stream.callback never surfaces a failed registration, so route failures and defects into the queue. */
-function callbackStream<A, E>(
-  register: (queue: Queue.Queue<A, E | Cause.Done>) => Effect.Effect<unknown, E, Scope.Scope>,
-  options?: {
-    readonly bufferSize?: number | undefined
-    readonly strategy?: 'sliding' | 'dropping' | 'suspend' | undefined
-  }
-): Stream.Stream<A, E> {
-  return Stream.callback<A, E>(
-    (queue) =>
-      register(queue).pipe(
-        Effect.catchCause((cause) =>
-          Cause.hasInterruptsOnly(cause) ? Effect.void : Queue.failCause(queue, cause)
-        )
-      ),
-    options
-  )
-}
-
 /** Fast path first; the queue strategy decides whether to park, and abort or shutdown wakes it. */
 async function offerToQueue<A, E>(
   queue: Queue.Queue<A, E | Cause.Done>,
@@ -500,7 +481,7 @@ function createSubjectStream<T>(
     const resolved = resolveSubjectStreamOptions(streamOptions)
     const streamName = `subject:${options.subject}`
 
-    return callbackStream<T, NatsailSubjectStreamError>(
+    return Stream.callback<T, NatsailSubjectStreamError>(
       (queue) =>
         Effect.gen(function* () {
           const stop = new AbortController()
@@ -566,7 +547,7 @@ function createJetStreamEventStream<T>(
     const resolved = resolveJetStreamStreamOptions(streamOptions)
     const streamName = `jetstream:${options.stream}`
 
-    return callbackStream<NatsailJetStreamEvent<T>, NatsailJetStreamStreamError>(
+    return Stream.callback<NatsailJetStreamEvent<T>, NatsailJetStreamStreamError>(
       (queue) =>
         Effect.gen(function* () {
           const stop = new AbortController()
@@ -925,7 +906,7 @@ function createSessionSnapshotStream<T>(
   return Stream.suspend(() => {
     const resolved = resolveStreamOptions(options)
 
-    return callbackStream<SessionSnapshot<T>, NatsailSessionStreamError>(
+    return Stream.callback<SessionSnapshot<T>, NatsailSessionStreamError>(
       (queue) =>
         Effect.gen(function* () {
           const handle = yield* Effect.acquireRelease(

@@ -12,6 +12,9 @@
   "license": "Apache-2.0",
   "type": "module",
   "sideEffects": false,
+  "engines": {
+    "node": ">=22"
+  },
   "main": "./dist/index.js",
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -42,6 +45,6 @@
     "prepack": "pnpm build"
   },
   "dependencies": {
-    "@nats-io/nats-core": "^3.4.0"
+    "@nats-io/nats-core": "^3.5.0"
   }
 }

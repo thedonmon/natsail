@@ -991,6 +991,51 @@ describe('@natsail/browser-broker', () => {
     await closeAll([client], [firstHost, secondHost], [firstSessions, secondSessions])
   })
 
+  it('says hello again when a relaunched worker realm receives the existing port', async () => {
+    const firstSource = controlledSource()
+    const firstSessions = createSessionRegistry()
+    const firstHost = createHost(firstSource, {
+      sessions: firstSessions,
+      createSource: firstSource.factory,
+    })
+    const secondSource = controlledSource()
+    const secondSessions = createSessionRegistry()
+    const secondHost = createHost(secondSource, {
+      sessions: secondSessions,
+      createSource: secondSource.factory,
+    })
+    let activeHost = firstHost
+    let firstPort: MessagePort | undefined
+    const client = await createBrowserBrokerClient({
+      identity,
+      credentials,
+      connect: () => {
+        const channel = new MessageChannel()
+        activeHost.connect(channel.port1)
+        firstPort ??= channel.port1
+        return channel.port2
+      },
+      heartbeatIntervalMs: 10,
+    })
+    const values: string[] = []
+    const lease = client.createSource(descriptor)(async (delivery) => {
+      values.push(decoder.decode(delivery.data))
+    })
+    await lease.ready
+    await firstSource.emit(0, 'before-relaunch', cursor(1))
+    await vi.waitFor(() => expect(values).toEqual(['before-relaunch']))
+
+    // WebKit relaunches the worker and hands it the tab's existing port; only heartbeats flow.
+    activeHost = secondHost
+    secondHost.connect(firstPort!)
+    await vi.waitFor(() => expect(secondSource.opens).toBe(1))
+    await secondSource.emit(0, 'after-relaunch', cursor(2))
+    await vi.waitFor(() => expect(values).toEqual(['before-relaunch', 'after-relaunch']))
+
+    await lease.close()
+    await closeAll([client], [firstHost, secondHost], [firstSessions, secondSessions])
+  })
+
   it('fails and removes active leases when worker replacement cannot connect', async () => {
     const source = controlledSource()
     const sessions = createSessionRegistry()

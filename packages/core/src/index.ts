@@ -1713,6 +1713,15 @@ class DefaultNatsRuntime implements NatsRuntime {
           details: { pendingPings: status.pendingPings },
         })
         break
+      case 'authenticatorPending':
+        this.eventStream.diagnostic({
+          source: 'connection',
+          code: 'authenticator-pending',
+          level: 'warning',
+          message: 'The NATS server rejected the connection before the authenticator resolved',
+          details: { server: status.server, pendingMs: status.pending },
+        })
+        break
     }
   }
 

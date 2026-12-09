@@ -10,7 +10,12 @@ test('releases a crashed tab while the surviving tab keeps receiving', async ({ 
   }
   await first.close()
   await expect
-    .poll(() => second.evaluate(() => window.natsailBrowserBroker.stats()), { timeout: 10_000 })
+    .poll(
+      () =>
+        // WebKit relaunches the worker when the hosting tab closes, failing requests in flight.
+        second.evaluate(() => window.natsailBrowserBroker.stats().catch(() => undefined)),
+      { timeout: 10_000 }
+    )
     .toMatchObject({ tabCount: 1, subscriptionCount: 1, physicalSourceCount: 1 })
   await second.evaluate(() =>
     window.natsailBrowserBroker.publish('publish-acceptance-event', 'still-live')

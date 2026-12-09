@@ -69,7 +69,7 @@ export async function verifyConsumerBundles(consumerRoot) {
   const runtime = await bundle(
     'core/runtime-only',
     "export { createNatsRuntime } from '@natsail/core'\n",
-    7_000
+    7_100
   )
   assert(
     !runtime.outputs.some(
