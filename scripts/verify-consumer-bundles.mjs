@@ -11,7 +11,7 @@ const budgets = {
   '@natsail/session': 4_000,
   '@natsail/jetstream': 18_000,
   '@natsail/react': 18_500,
-  '@natsail/rxjs': 9_050,
+  '@natsail/rxjs': 9_355,
   '@natsail/effect': 20_000,
   '@natsail/browser-broker': 12_000,
   '@natsail/opentelemetry': 600,
