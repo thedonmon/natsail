@@ -328,7 +328,7 @@ export function createNatsailTelemetryReporter(
         sink.record({
           type: 'duration',
           name,
-          durationMs: elapsed > 0 ? elapsed : 0,
+          durationMs: Number.isFinite(elapsed) && elapsed > 0 ? elapsed : 0,
           at,
           attributes: merge(attributes),
         })
@@ -1140,6 +1140,9 @@ class CoreSubscription<T> implements SubscriptionLease {
   }
 }
 
+const coreSuccess = Object.freeze({ outcome: 'success', source: 'core' })
+const coreFailure = Object.freeze({ outcome: 'failure', source: 'core' })
+
 class DefaultNatsRuntime implements NatsRuntime {
   readonly [NATS_RUNTIME_ADAPTER]: NatsRuntimeAdapter
   readonly events: AsyncIterable<NatsRuntimeEvent>
@@ -1345,15 +1348,9 @@ class DefaultNatsRuntime implements NatsRuntime {
     try {
       const connection = await this.connection()
       connection.publish(subject, data, options)
-      this.telemetry.duration('natsail.core.publish.duration', startedAt, {
-        outcome: 'success',
-        source: 'core',
-      })
+      this.telemetry.duration('natsail.core.publish.duration', startedAt, coreSuccess)
     } catch (error) {
-      this.telemetry.duration('natsail.core.publish.duration', startedAt, {
-        outcome: 'failure',
-        source: 'core',
-      })
+      this.telemetry.duration('natsail.core.publish.duration', startedAt, coreFailure)
       throw error
     }
   }
@@ -1394,16 +1391,10 @@ class DefaultNatsRuntime implements NatsRuntime {
       const result = await (options.signal
         ? rejectWhenAborted(runtimeBound, options.signal)
         : runtimeBound)
-      this.telemetry.duration('natsail.core.request.duration', startedAt, {
-        outcome: 'success',
-        source: 'core',
-      })
+      this.telemetry.duration('natsail.core.request.duration', startedAt, coreSuccess)
       return result
     } catch (error) {
-      this.telemetry.duration('natsail.core.request.duration', startedAt, {
-        outcome: 'failure',
-        source: 'core',
-      })
+      this.telemetry.duration('natsail.core.request.duration', startedAt, coreFailure)
       throw error
     }
   }

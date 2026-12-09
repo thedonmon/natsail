@@ -600,6 +600,8 @@ const byRedelivery = (attributes: NatsailTelemetryAttributes) =>
   ] as const
 const withOutcome = (attributes: NatsailTelemetryAttributes) =>
   outcomes((outcome) => Object.freeze({ ...attributes, outcome }))
+const withOutcomeAndRedelivery = (attributes: NatsailTelemetryAttributes) =>
+  outcomes((outcome) => byRedelivery({ ...attributes, outcome }))
 
 const jetStreamAttributes = Object.freeze({ source: 'jetstream' })
 const orderedDeliveryAttributes = {
@@ -613,6 +615,16 @@ const orderedHandlerAttributes = {
 const checkpointAttributes = {
   load: withOutcome({ operation: 'load', source: 'jetstream' }),
   save: withOutcome({ operation: 'save', source: 'jetstream' }),
+}
+const processorDeliveryAttributes = byRedelivery(jetStreamAttributes)
+const processorHandlerAttributes = withOutcomeAndRedelivery({
+  operation: 'processor-handler',
+  source: 'jetstream',
+})
+const acknowledgementAttributes = {
+  ack: withOutcomeAndRedelivery({ operation: 'ack', source: 'jetstream' }),
+  nak: withOutcomeAndRedelivery({ operation: 'nak', source: 'jetstream' }),
+  term: withOutcomeAndRedelivery({ operation: 'term', source: 'jetstream' }),
 }
 // The replay.remaining gauge is sampled on phase changes and every 100th replayed delivery.
 const replayGaugeInterval = 100
@@ -1362,10 +1374,12 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease {
           redeliveries: this.consumerState.redeliveries + (message.redelivered ? 1 : 0),
         }
         this.notify()
-        this.telemetry.counter('natsail.jetstream.deliveries', 1, {
-          redelivered: message.redelivered,
-          source: 'jetstream',
-        })
+        const redelivered = message.redelivered ? 1 : 0
+        this.telemetry.counter(
+          'natsail.jetstream.deliveries',
+          1,
+          processorDeliveryAttributes[redelivered]
+        )
         const handlerStartedAt = this.telemetry.enabled ? this.telemetry.now() : 0
         const stopHeartbeat = startProcessorHeartbeat(
           message,
@@ -1380,23 +1394,21 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease {
         } catch (error) {
           this.handlerFailure = error
           this.notify()
-          this.telemetry.duration('natsail.jetstream.handler.duration', handlerStartedAt, {
-            operation: 'processor-handler',
-            outcome: 'failure',
-            redelivered: message.redelivered,
-            source: 'jetstream',
-          })
+          this.telemetry.duration(
+            'natsail.jetstream.handler.duration',
+            handlerStartedAt,
+            processorHandlerAttributes.failure[redelivered]
+          )
           if (this.cancellation.signal.aborted) throw this.cancellation.signal.reason
           markApplicationDeliveryFailure(error)
         } finally {
           stopHeartbeat()
         }
-        this.telemetry.duration('natsail.jetstream.handler.duration', handlerStartedAt, {
-          operation: 'processor-handler',
-          outcome: 'success',
-          redelivered: message.redelivered,
-          source: 'jetstream',
-        })
+        this.telemetry.duration(
+          'natsail.jetstream.handler.duration',
+          handlerStartedAt,
+          processorHandlerAttributes.success[redelivered]
+        )
         const operation =
           disposition?.action === 'retry' ? 'nak' : disposition?.action === 'term' ? 'term' : 'ack'
         try {
@@ -1420,19 +1432,17 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease {
           }
           if (!this.retryGap) this.setRecoveryBoundary(message.info.streamSequence)
           this.notify()
-          this.telemetry.counter('natsail.jetstream.acknowledgements', 1, {
-            operation,
-            outcome: 'success',
-            redelivered: message.redelivered,
-            source: 'jetstream',
-          })
+          this.telemetry.counter(
+            'natsail.jetstream.acknowledgements',
+            1,
+            acknowledgementAttributes[operation].success[redelivered]
+          )
         } catch (error) {
-          this.telemetry.counter('natsail.jetstream.acknowledgements', 1, {
-            operation,
-            outcome: 'failure',
-            redelivered: message.redelivered,
-            source: 'jetstream',
-          })
+          this.telemetry.counter(
+            'natsail.jetstream.acknowledgements',
+            1,
+            acknowledgementAttributes[operation].failure[redelivered]
+          )
           throw error
         }
       }
