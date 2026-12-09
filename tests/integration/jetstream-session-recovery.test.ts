@@ -265,18 +265,26 @@ describe('recovering JetStream session lifecycle', () => {
     await expect(lease.close()).resolves.toBeUndefined()
   })
 
-  it('closes without counting a restart when shouldRetry aborts the signal', async () => {
+  it.each([
+    { name: 'shouldRetry aborts and allows a retry', retry: true, delayFails: false },
+    { name: 'shouldRetry aborts and refuses a retry', retry: false, delayFails: false },
+    { name: 'shouldRetry aborts and delayMs throws', retry: true, delayFails: true },
+  ])('closes cleanly without a restart when $name', async ({ retry, delayFails }) => {
     const setup = await fixture('retry-callback-abort', { createStream: false })
     const controller = new AbortController()
     let decisions = 0
     const { lease } = recoveringSession(
       setup,
       {
-        delayMs: 10,
+        delayMs: delayFails
+          ? () => {
+              throw new Error('delay unavailable')
+            }
+          : 10,
         shouldRetry: () => {
           decisions += 1
           controller.abort()
-          return true
+          return retry
         },
       },
       { signal: controller.signal }
@@ -285,6 +293,7 @@ describe('recovering JetStream session lifecycle', () => {
     await expect(lease.closed).resolves.toBeUndefined()
     expect(decisions).toBe(1)
     expect(lease.inspect()).toMatchObject({ phase: 'closed', restarts: 0 })
+    expect(lease.inspect().error).toBeUndefined()
     expect(setup.diagnostics('session-retrying')).toEqual([])
   })
 

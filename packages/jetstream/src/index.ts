@@ -672,6 +672,28 @@ function reportConsumerBufferSignal(
   })
 }
 
+/** A throwing listener is reported and never stops a lease from settling. */
+function notifyListeners(
+  runtime: NatsRuntime,
+  listeners: Iterable<() => void>,
+  details: Readonly<Record<string, unknown>>
+): void {
+  for (const listener of listeners) {
+    try {
+      listener()
+    } catch (error) {
+      runtime[NATS_RUNTIME_ADAPTER].reportDiagnostic({
+        source: 'jetstream',
+        code: 'listener-failed',
+        level: 'error',
+        message: 'A JetStream lease listener threw',
+        ...(error instanceof Error ? { error } : {}),
+        details,
+      })
+    }
+  }
+}
+
 async function observeConsumerStatus(
   runtime: NatsRuntime,
   messages: ConsumerMessages,
@@ -802,7 +824,7 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
   private batchSettlement = Promise.resolve()
 
   constructor(
-    runtime: NatsRuntime,
+    private readonly runtime: NatsRuntime,
     private readonly options: JetStreamSubscriptionOptions<T>,
     private readonly handler: JetStreamHandler<T>,
     private readonly batchControl?: JetStreamBatchHandlerControl
@@ -1182,7 +1204,7 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
   }
 
   private notify(): void {
-    for (const listener of this.listeners) listener()
+    notifyListeners(this.runtime, this.listeners, { stream: this.options.stream })
   }
 }
 
@@ -1218,7 +1240,7 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease {
   private readonly controller: ReturnType<typeof createJetStreamProcessorController>
 
   constructor(
-    runtime: NatsRuntime,
+    private readonly runtime: NatsRuntime,
     private readonly options: JetStreamProcessorOptions<T>,
     private readonly handler: JetStreamProcessorHandler<T>,
     private readonly deleteOwnedOnClose = true,
@@ -1537,7 +1559,10 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease {
   }
 
   private notify(): void {
-    for (const listener of this.listeners) listener()
+    notifyListeners(this.runtime, this.listeners, {
+      stream: this.options.stream,
+      consumer: this.options.consumer.name,
+    })
   }
 
   async deleteOwnedConsumer(): Promise<void> {
@@ -1659,20 +1684,7 @@ abstract class RecoveringLease<A extends RecoveryAttempt> {
   }
 
   protected notify(): void {
-    for (const listener of this.listeners) {
-      try {
-        listener()
-      } catch (error) {
-        this.runtime[NATS_RUNTIME_ADAPTER].reportDiagnostic({
-          source: 'jetstream',
-          code: 'listener-failed',
-          level: 'error',
-          message: 'A JetStream lease listener threw',
-          ...(error instanceof Error ? { error } : {}),
-          details: this.description.details,
-        })
-      }
-    }
+    notifyListeners(this.runtime, this.listeners, this.description.details)
   }
 
   private stopping(): boolean {
@@ -1710,10 +1722,18 @@ abstract class RecoveringLease<A extends RecoveryAttempt> {
           if (this.stopping()) break
 
           const context: JetStreamRecoveryContext = { attempt, maxAttempts, error }
-          if (attempt >= maxAttempts || !this.shouldRetry(context)) throw error
-          const delayMs = this.retryDelay(context)
-          // shouldRetry and delayMs callbacks may abort the signal.
+          let delayMs: number | undefined
+          try {
+            if (attempt < maxAttempts && this.shouldRetry(context)) {
+              delayMs = this.retryDelay(context)
+            }
+          } catch (callbackError) {
+            if (this.stopping()) break
+            throw callbackError
+          }
+          // A retry callback that aborts or closes ends the lease cleanly.
           if (this.stopping()) break
+          if (delayMs === undefined) throw error
 
           this.restarts += 1
           recordCounter(
