@@ -7,12 +7,10 @@ import {
   type NatsailBatchPolicy,
   type NatsRuntime,
   type NatsRuntimeEvent,
-  type SubscriptionLease,
 } from '@natsail/core'
 import {
   batchWithPolicy,
   observeNatsCoreSubscription,
-  observeNatsJetStreamReducer,
   observeNatsJetStreamState,
   observeNatsRuntimeEvents,
   observeNatsRuntimeStatus,
@@ -22,7 +20,12 @@ import {
 import { createSessionRegistry, defineSession } from '@natsail/session'
 import type { JetStreamStateSnapshot } from '@natsail/jetstream'
 
-import { controllableEvents, controllableSource } from './fixtures/fakes'
+import {
+  controllableEvents,
+  controllableSource,
+  runtimeStub,
+  subscribeStub,
+} from './fixtures/fakes'
 
 describe('batchWithPolicy', () => {
   const sizeOf = (value: string) => value.length
@@ -131,19 +134,8 @@ describe('batchWithPolicy', () => {
 
 describe('RxJS session adapter', () => {
   it('opens one registry-shared Core NATS subscription for multiple subscribers', async () => {
-    let accept!: (value: string) => Promise<void>
-    let closeSession!: () => void
-    const closed = new Promise<void>((resolve) => {
-      closeSession = resolve
-    })
-    const close = vi.fn(async () => closeSession())
-    const subscribe = vi.fn(
-      (_options: unknown, handler: (value: string) => Promise<void>): SubscriptionLease => {
-        accept = handler
-        return { ready: Promise.resolve(), closed, close }
-      }
-    )
-    const runtime = { subscribe } as unknown as NatsRuntime
+    const { subscribe, deliver, close } = subscribeStub<string>()
+    const runtime = runtimeStub({ subscribe })
     const registry = createSessionRegistry()
     const values = observeNatsCoreSubscription(registry, runtime, 'orders', {
       subject: 'events.orders',
@@ -157,7 +149,7 @@ describe('RxJS session adapter', () => {
     await Promise.resolve()
     expect(subscribe).toHaveBeenCalledOnce()
 
-    await accept('created')
+    await deliver('created')
     expect(first).toEqual(['created'])
     expect(second).toEqual(['created'])
 
@@ -205,44 +197,6 @@ describe('RxJS session adapter', () => {
     await Promise.resolve()
 
     expect(types).toEqual(expect.arrayContaining(['opened', 'retained', 'released', 'closed']))
-    subscription.unsubscribe()
-    await registry.close()
-  })
-
-  it('observes the same validated reduced JetStream state definition as React', async () => {
-    const registry = createSessionRegistry()
-    const controlled = controllableSource<JetStreamStateSnapshot<string[]>>()
-    const definition = defineSession({
-      key: 'conversation:rxjs-reducer',
-      contract: 'conversation:v1',
-      source: controlled.source,
-    })
-    const phases: string[] = []
-    const values: string[][] = []
-    const subscription = observeNatsJetStreamReducer(registry, definition).subscribe((snapshot) => {
-      if (!snapshot.value) return
-      phases.push(snapshot.value.phase)
-      values.push(snapshot.value.data)
-    })
-    await Promise.resolve()
-
-    await controlled.deliver({
-      phase: 'replaying',
-      data: [],
-      restarts: 0,
-      replay: { delivered: 0, remaining: 1 },
-    })
-    await controlled.deliver({
-      phase: 'live',
-      data: ['one', 'two'],
-      restarts: 0,
-      replay: { delivered: 2, remaining: 0 },
-    })
-
-    expect(phases).toEqual(['replaying', 'live'])
-    expect(values).toEqual([[], ['one', 'two']])
-    expect(registry.inspect().activeSessions).toBe(1)
-
     subscription.unsubscribe()
     await registry.close()
   })

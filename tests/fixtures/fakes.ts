@@ -1,5 +1,7 @@
 import type { ConsumerMessages } from '@nats-io/jetstream'
 import type { NatsConnection } from '@nats-io/nats-core'
+import { act, createElement, type ReactElement } from 'react'
+import { createRoot } from 'react-dom/client'
 import {
   createNatsailTelemetryReporter,
   createNatsRuntime,
@@ -12,7 +14,8 @@ import {
   type RuntimeResource,
   type SubscriptionLease,
 } from '@natsail/core'
-import type { SessionSource } from '@natsail/session'
+import { NatsProvider } from '@natsail/react'
+import { createSessionRegistry, type SessionRegistry, type SessionSource } from '@natsail/session'
 import { vi } from 'vitest'
 
 export function emptyEvents<T = never>(): AsyncIterable<T> {
@@ -139,6 +142,35 @@ export function controllableSource<T>() {
     return lease
   })
   return { source: starts, starts, close, deliver: (value: T) => accept(value), finish, fail }
+}
+
+/** A `runtime.subscribe` double backed by a controllable source lease. */
+export function subscribeStub<T>() {
+  const controlled = controllableSource<T>()
+  const subscribe = vi.fn((_options: unknown, handler: (value: T) => Promise<void>) =>
+    controlled.source(handler)
+  )
+  return { ...controlled, subscribe: subscribe as unknown as NatsRuntime['subscribe'] }
+}
+
+/** Mounts an element under a NatsProvider inside act(); `render` replaces it under the same provider. */
+export async function renderInProvider(
+  element: ReactElement,
+  {
+    runtime = runtimeStub(),
+    sessions = createSessionRegistry(),
+  }: { runtime?: NatsRuntime; sessions?: SessionRegistry } = {}
+) {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  const container = document.createElement('div')
+  const root = createRoot(container)
+  const render = (next: ReactElement) =>
+    act(async () => {
+      root.render(createElement(NatsProvider, { runtime, sessions }, next))
+      await Promise.resolve()
+    })
+  await render(element)
+  return { container, runtime, sessions, render, unmount: () => act(async () => root.unmount()) }
 }
 
 /** Multicast runtime events; every iterator sees every pushed event. */

@@ -4,7 +4,7 @@ import { TestClock } from 'effect/testing'
 import { headers as natsHeaders, type MsgHdrs } from '@nats-io/nats-core'
 import { beforeEach, describe, expect, vi } from 'vitest'
 
-import type { NatsRuntime, SubscriptionLease } from '@natsail/core'
+import { NatsailBatchItemTooLargeError, type NatsRuntime, type SubscriptionLease } from '@natsail/core'
 import {
   makeNatsail,
   materializeNatsJetStreamEvents,
@@ -468,6 +468,41 @@ describe('Effect JetStream adapter', () => {
       },
     ])
     expect(reduced).toEqual([[1], [2]])
+    expect(controlled.close).toHaveBeenCalledOnce()
+  })
+
+  it('dies with the shared oversize error and closes the consumer', async () => {
+    const controlled = controlledJetStreamSource<number>()
+    const service = makeNatsail({ runtime: runtimeStub(), sessions: createSessionRegistry() })
+    const reduced: number[][] = []
+    const fiber = Effect.runFork(
+      service
+        .materializeJetStream(
+          sourceOptions,
+          {
+            initial: () => 0,
+            reduceBatch: (state, deliveries) =>
+              Effect.sync(() => {
+                reduced.push(deliveries.map((event) => event.value))
+                return state
+              }),
+          },
+          { batchPolicy: { maxBytes: 3, sizeOf: (event) => event.value } }
+        )
+        .pipe(Stream.runDrain, Effect.exit)
+    )
+
+    await vi.waitFor(() => expect(controlled.source).toHaveBeenCalledOnce())
+    await controlled.deliver(delivery(2, 1, 'initial'))
+    void controlled.deliver(delivery(4, 2, 'initial')).catch(() => undefined)
+    const exit = await Effect.runPromise(Fiber.join(fiber))
+
+    if (!Exit.isFailure(exit)) throw new Error('Expected the oversized delivery to fail')
+    expect(Cause.hasDies(exit.cause)).toBe(true)
+    const defect = exit.cause.reasons.find(Cause.isDieReason)?.defect
+    expect(defect).toBeInstanceOf(NatsailBatchItemTooLargeError)
+    expect(defect).toMatchObject({ size: 4, limit: 3 })
+    expect(reduced).toEqual([])
     expect(controlled.close).toHaveBeenCalledOnce()
   })
 

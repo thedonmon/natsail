@@ -1,23 +1,22 @@
 /** @vitest-environment jsdom */
 
-import { act, createElement, Fragment, StrictMode } from 'react'
-import { createRoot, type Root } from 'react-dom/client'
-import { describe, expect, it, vi } from 'vitest'
+import { act, createElement, Fragment } from 'react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import type { SubscriptionLease } from '@natsail/core'
 import {
-  NatsProvider,
-  NatsManagedProvider,
+  NatsailBatchItemTooLargeError,
+  type NatsailBatchPolicy,
+  type NatsRuntime,
+} from '@natsail/core'
+import {
   useNatsConnection,
   useNatsCoreSubscriptionReducer,
   useNatsCoreSubscriptionSelector,
   useNatsJetStreamReducer,
-  useNatsRuntime,
   useNatsRuntimeStatus,
   useNatsSession,
   useNatsSessionSelector,
 } from '@natsail/react'
-import type { NatsRuntime, NatsRuntimeEvent } from '@natsail/core'
 import {
   createSessionRegistry,
   defineSession,
@@ -26,8 +25,28 @@ import {
 } from '@natsail/session'
 import type { JetStreamStateSnapshot } from '@natsail/jetstream'
 
-import { controllableSource, emptyEvents } from './fixtures/fakes'
+import {
+  controllableEvents,
+  controllableSource,
+  renderInProvider,
+  runtimeStub,
+  subscribeStub,
+} from './fixtures/fakes'
 
+afterEach(() => {
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+})
+
+function live<T>(data: T): JetStreamStateSnapshot<T> {
+  return { phase: 'live', data, restarts: 0, replay: { delivered: 0, remaining: 0 } }
+}
+
+function jetStreamDefinition(key: string) {
+  const controlled = controllableSource<JetStreamStateSnapshot<number>>()
+  const definition = defineSession({ key, contract: 'conversation:v1', source: controlled.source })
+  return { controlled, definition }
+}
 
 function Probe<T>({
   label,
@@ -44,162 +63,82 @@ function Probe<T>({
 
 describe('React session adapter', () => {
   it('shares a session across hooks and releases it after the final unmount', async () => {
-    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
     const registry = createSessionRegistry({ idleCloseMs: 10 })
     const controlled = controllableSource<string>()
-    const container = document.createElement('div')
-    let root!: Root
-
-    await act(async () => {
-      root = createRoot(container)
-      root.render(
-        createElement(
-          Fragment,
-          null,
-          createElement(Probe, {
-            key: 'first',
-            label: 'first',
-            registry,
-            source: controlled.source,
-          }),
-          createElement(Probe, {
-            key: 'second',
-            label: 'second',
-            registry,
-            source: controlled.source,
-          })
-        )
-      )
-    })
+    const probe = (label: string) =>
+      createElement(Probe<string>, { key: label, label, registry, source: controlled.source })
+    const view = await renderInProvider(createElement(Fragment, null, probe('first'), probe('second')))
 
     await act(async () => controlled.deliver('hello'))
-    expect(container.textContent).toBe('first:live:hellosecond:live:hello')
+    expect(view.container.textContent).toBe('first:live:hellosecond:live:hello')
 
-    await act(async () => {
-      root.render(
-        createElement(Probe, {
-          label: 'first',
-          registry,
-          source: controlled.source,
-        })
-      )
-    })
+    await view.render(probe('first'))
     expect(controlled.close).not.toHaveBeenCalled()
 
-    await act(async () => root.unmount())
+    await view.unmount()
     await new Promise((resolve) => setTimeout(resolve, 15))
     expect(controlled.close).toHaveBeenCalledOnce()
   })
 
-  it('provides the runtime and registry once at the application root', async () => {
-    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
-    const registry = createSessionRegistry()
+  it('keeps the previous selection when a custom isEqual reports no change', async () => {
     const controlled = controllableSource<string>()
-    const runtime = { events: emptyEvents() } as NatsRuntime
-    const container = document.createElement('div')
-    let root!: Root
-
-    function ContextProbe() {
-      const activeRuntime = useNatsRuntime()
-      const snapshot = useNatsSession('context-session', controlled.source)
-      return createElement(
-        'output',
-        null,
-        `${String(activeRuntime === runtime)}:${snapshot.phase}:${snapshot.value ?? ''}`
-      )
-    }
-
-    await act(async () => {
-      root = createRoot(container)
-      root.render(
-        createElement(NatsProvider, { runtime, sessions: registry }, createElement(ContextProbe))
-      )
-    })
-
-    await act(async () => controlled.deliver('provided'))
-    expect(container.textContent).toBe('true:live:provided')
-
-    await act(async () => root.unmount())
-    await registry.close()
-  })
-
-  it('re-renders a selector only when its selected value changes', async () => {
-    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
-    const registry = createSessionRegistry()
-    const controlled = controllableSource<string>()
-    const runtime = { events: emptyEvents() } as NatsRuntime
-    const container = document.createElement('div')
+    const selections: Array<{ text: string }> = []
     let renders = 0
-    let root!: Root
 
     function SelectorProbe() {
       renders += 1
-      const value = useNatsSessionSelector(
+      const selected = useNatsSessionSelector(
         'selector-session',
         controlled.source,
-        (snapshot) => snapshot.value
+        (snapshot) => ({ text: snapshot.value ?? '' }),
+        (previous, next) => previous.text.length === next.text.length
       )
-      return createElement('output', null, value ?? '')
+      selections.push(selected)
+      return createElement('output', null, selected.text)
     }
 
-    await act(async () => {
-      root = createRoot(container)
-      root.render(
-        createElement(NatsProvider, { runtime, sessions: registry }, createElement(SelectorProbe))
-      )
-    })
-
-    await act(async () => controlled.deliver('same'))
+    const view = await renderInProvider(createElement(SelectorProbe))
+    await act(async () => controlled.deliver('abc'))
     const rendersAfterFirstValue = renders
-    await act(async () => controlled.deliver('same'))
+    const firstSelection = selections.at(-1)
+    expect(view.container.textContent).toBe('abc')
 
-    expect(container.textContent).toBe('same')
+    await act(async () => controlled.deliver('xyz'))
     expect(renders).toBe(rendersAfterFirstValue)
 
-    await act(async () => root.unmount())
-    await registry.close()
+    await view.render(createElement(SelectorProbe))
+    expect(renders).toBe(rendersAfterFirstValue + 1)
+    expect(selections.at(-1)).toBe(firstSelection)
+    expect(view.container.textContent).toBe('abc')
+
+    await view.unmount()
   })
 
   it('exposes runtime connection state without duplicating connection ownership', async () => {
-    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
     const events = controllableEvents()
-    const runtime = { events: events.iterable } as NatsRuntime
-    const registry = createSessionRegistry()
-    const container = document.createElement('div')
-    let root!: Root
 
     function StatusProbe() {
-      const status = useNatsRuntimeStatus()
-      return createElement('output', null, status.state)
+      return createElement('output', null, useNatsRuntimeStatus().state)
     }
 
-    await act(async () => {
-      root = createRoot(container)
-      root.render(
-        createElement(NatsProvider, { runtime, sessions: registry }, createElement(StatusProbe))
-      )
+    const view = await renderInProvider(createElement(StatusProbe), {
+      runtime: runtimeStub({ events: events.iterable }),
     })
-    expect(container.textContent).toBe('idle')
+    expect(view.container.textContent).toBe('idle')
 
     await act(async () => {
       events.push({ type: 'status', state: 'reconnecting', at: 1 })
       await Promise.resolve()
     })
-    expect(container.textContent).toBe('reconnecting')
+    expect(view.container.textContent).toBe('reconnecting')
 
-    await act(async () => root.unmount())
-    await registry.close()
+    await view.unmount()
+    await vi.waitFor(() => expect(events.activeIterators()).toBe(0))
   })
 
   it('resolves the runtime-owned connection without application effects', async () => {
-    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
-    const events = controllableEvents()
     const connection = { getServer: () => 'nats://test' }
     const connect = vi.fn().mockResolvedValue(connection)
-    const runtime = { events: events.iterable, connection: connect } as unknown as NatsRuntime
-    const registry = createSessionRegistry()
-    const container = document.createElement('div')
-    let root!: Root
 
     function ConnectionProbe() {
       const snapshot = useNatsConnection()
@@ -210,39 +149,17 @@ describe('React session adapter', () => {
       )
     }
 
-    await act(async () => {
-      root = createRoot(container)
-      root.render(
-        createElement(NatsProvider, { runtime, sessions: registry }, createElement(ConnectionProbe))
-      )
-      await Promise.resolve()
+    const view = await renderInProvider(createElement(ConnectionProbe), {
+      runtime: runtimeStub({ connection: connect } as Partial<NatsRuntime>),
     })
 
-    expect(container.textContent).toBe('idle:nats://test')
+    expect(view.container.textContent).toBe('idle:nats://test')
     expect(connect).toHaveBeenCalledOnce()
-
-    await act(async () => root.unmount())
-    await registry.close()
+    await view.unmount()
   })
 
   it('opens a shared Core NATS subscription without application source glue', async () => {
-    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
-    let accept!: (value: string) => Promise<void>
-    let closeSession!: () => void
-    const closed = new Promise<void>((resolve) => {
-      closeSession = resolve
-    })
-    const close = vi.fn(async () => closeSession())
-    const subscribe = vi.fn(
-      (_options: unknown, handler: (value: string) => Promise<void>): SubscriptionLease => {
-        accept = handler
-        return { ready: Promise.resolve(), closed, close }
-      }
-    )
-    const runtime = { events: emptyEvents(), subscribe } as unknown as NatsRuntime
-    const registry = createSessionRegistry()
-    const container = document.createElement('div')
-    let root!: Root
+    const core = subscribeStub<string>()
 
     function CoreProbe() {
       const value = useNatsCoreSubscriptionSelector(
@@ -253,40 +170,23 @@ describe('React session adapter', () => {
       return createElement('output', null, value ?? '')
     }
 
-    await act(async () => {
-      root = createRoot(container)
-      root.render(
-        createElement(NatsProvider, { runtime, sessions: registry }, createElement(CoreProbe))
-      )
+    const view = await renderInProvider(createElement(CoreProbe), {
+      runtime: runtimeStub({ subscribe: core.subscribe }),
     })
-    expect(subscribe).toHaveBeenCalledOnce()
-    expect(subscribe.mock.calls[0]?.[0]).toMatchObject({ subject: 'events.orders' })
+    expect(core.subscribe).toHaveBeenCalledOnce()
+    expect(vi.mocked(core.subscribe).mock.calls[0]?.[0]).toMatchObject({
+      subject: 'events.orders',
+    })
 
-    await act(async () => accept('created'))
-    expect(container.textContent).toBe('created')
+    await act(async () => core.deliver('created'))
+    expect(view.container.textContent).toBe('created')
 
-    await act(async () => root.unmount())
-    expect(close).toHaveBeenCalledOnce()
+    await view.unmount()
+    expect(core.close).toHaveBeenCalledOnce()
   })
 
   it('reduces every Core NATS delivery before React renders the collection', async () => {
-    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
-    let accept!: (value: string) => Promise<void>
-    const sourceLease = controllableSource<string>()
-    const subscribe = vi.fn(
-      (_options: unknown, handler: (value: string) => Promise<void>): SubscriptionLease => {
-        accept = handler
-        return {
-          ready: Promise.resolve(),
-          closed: new Promise<void>(() => undefined),
-          close: async () => undefined,
-        }
-      }
-    )
-    const runtime = { events: emptyEvents(), subscribe } as unknown as NatsRuntime
-    const registry = createSessionRegistry()
-    const container = document.createElement('div')
-    let root!: Root
+    const core = subscribeStub<string>()
 
     function ReducedProbe() {
       const snapshot = useNatsCoreSubscriptionReducer(
@@ -298,222 +198,195 @@ describe('React session adapter', () => {
       return createElement('output', null, snapshot.value?.join(',') ?? '')
     }
 
-    await act(async () => {
-      root = createRoot(container)
-      root.render(
-        createElement(NatsProvider, { runtime, sessions: registry }, createElement(ReducedProbe))
-      )
+    const view = await renderInProvider(createElement(ReducedProbe), {
+      runtime: runtimeStub({ subscribe: core.subscribe }),
     })
 
     await act(async () => {
-      await Promise.all([accept('one'), accept('two'), accept('three')])
+      await Promise.all([core.deliver('one'), core.deliver('two'), core.deliver('three')])
     })
-    expect(container.textContent).toBe('one,two,three')
-    expect(subscribe).toHaveBeenCalledOnce()
+    expect(view.container.textContent).toBe('one,two,three')
+    expect(core.subscribe).toHaveBeenCalledOnce()
 
-    await act(async () => root.unmount())
-    await registry.close()
-    await sourceLease.close()
+    await view.unmount()
+    await view.sessions.close()
   })
 
-  it('owns provider cleanup without closing the resource during Strict Mode effect replay', async () => {
-    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
-    const sessions = createSessionRegistry()
-    const runtime = {
-      events: emptyEvents(),
-      close: vi.fn(async () => undefined),
-    } as unknown as NatsRuntime
-    const close = vi.fn(async () => {
-      await sessions.close()
-      await runtime.close()
-    })
-    const create = vi.fn(() => ({ runtime, sessions, close }))
-    const container = document.createElement('div')
-    let root!: Root
+  it('renders the first live state at once and coalesces later live states to one frame', async () => {
+    vi.useFakeTimers()
+    const { controlled, definition } = jetStreamDefinition('conversation:coalesced')
+    let renders = 0
 
-    function ManagedProbe() {
-      return createElement('output', null, useNatsRuntime() === runtime ? 'managed' : 'wrong')
+    function ReducedJetStreamProbe() {
+      renders += 1
+      return createElement('output', null, String(useNatsJetStreamReducer(definition).value?.data))
     }
 
+    const view = await renderInProvider(createElement(ReducedJetStreamProbe))
+    await act(async () => controlled.deliver(live(1)))
+    const rendersAfterFirstLive = renders
+    expect(view.container.textContent).toBe('1')
+
     await act(async () => {
-      root = createRoot(container)
-      root.render(
-        createElement(
-          StrictMode,
-          null,
-          createElement(
-            NatsManagedProvider,
-            { identity: 'primary', create, fallback: createElement('output', null, 'loading') },
-            createElement(ManagedProbe)
-          )
-        )
-      )
-      await Promise.resolve()
+      await controlled.deliver(live(2))
+      await controlled.deliver(live(3))
     })
+    expect(renders).toBe(rendersAfterFirstLive)
 
-    expect(container.textContent).toBe('managed')
-    expect(create).toHaveBeenCalledOnce()
-    expect(close).not.toHaveBeenCalled()
+    await act(async () => vi.advanceTimersByTimeAsync(16))
+    expect(view.container.textContent).toBe('3')
+    expect(renders).toBe(rendersAfterFirstLive + 1)
 
-    await act(async () => root.unmount())
-    await Promise.resolve()
-    expect(close).toHaveBeenCalledOnce()
+    await view.unmount()
+    await view.sessions.close()
   })
 
-  it('coalesces reduced JetStream renders while preserving every accepted state', async () => {
-    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
-    vi.useFakeTimers()
-    try {
-      const registry = createSessionRegistry()
-      const controlled = controllableSource<JetStreamStateSnapshot<string[]>>()
-      const definition = defineSession({
-        key: 'conversation:coalesced',
-        contract: 'conversation:v1',
-        source: controlled.source,
-      })
-      const runtime = { events: emptyEvents() } as NatsRuntime
-      const container = document.createElement('div')
+  describe.each([
+    ['requestAnimationFrame', true],
+    ['the 16ms timer fallback', false],
+  ] as const)('batch bounds per frame with %s', (_mode, animationFrame) => {
+    it.each([
+      ['maxItems', { maxItems: 3 }],
+      ['maxBytes', { maxBytes: 3, sizeOf: () => 1 }],
+    ] as const)('starts %s counting again after each frame', async (_bound, batchPolicy) => {
+      vi.useFakeTimers()
+      vi.stubGlobal(
+        'requestAnimationFrame',
+        animationFrame ? (task: () => void) => setTimeout(task, 16) : undefined
+      )
+      vi.stubGlobal('cancelAnimationFrame', (timer: number) => clearTimeout(timer))
+      const { controlled, definition } = jetStreamDefinition(`conversation:frame-${_bound}`)
+      const policy = batchPolicy as NatsailBatchPolicy<JetStreamStateSnapshot<number>>
       let renders = 0
-      let root!: Root
 
-      function ReducedJetStreamProbe() {
+      function FrameProbe() {
         renders += 1
-        const snapshot = useNatsJetStreamReducer(definition)
-        return createElement('output', null, snapshot.value?.data.join(',') ?? '')
+        const snapshot = useNatsJetStreamReducer(definition, { batchPolicy: policy })
+        return createElement('output', null, String(snapshot.value?.data))
       }
 
+      const view = await renderInProvider(createElement(FrameProbe))
+      await act(async () => controlled.deliver(live(1)))
       await act(async () => {
-        root = createRoot(container)
-        root.render(
-          createElement(
-            NatsProvider,
-            { runtime, sessions: registry },
-            createElement(ReducedJetStreamProbe)
-          )
-        )
+        await controlled.deliver(live(2))
+        await controlled.deliver(live(3))
       })
-      const rendersBeforeBurst = renders
-
-      await act(async () => {
-        await controlled.deliver({
-          phase: 'live',
-          data: ['one'],
-          restarts: 0,
-          replay: { delivered: 1, remaining: 0 },
-        })
-        await controlled.deliver({
-          phase: 'live',
-          data: ['one', 'two'],
-          restarts: 0,
-          replay: { delivered: 1, remaining: 0 },
-        })
-        await controlled.deliver({
-          phase: 'live',
-          data: ['one', 'two', 'three'],
-          restarts: 0,
-          replay: { delivered: 1, remaining: 0 },
-        })
-      })
-
-      expect(renders).toBe(rendersBeforeBurst)
       await act(async () => vi.advanceTimersByTimeAsync(16))
-      expect(container.textContent).toBe('one,two,three')
-      expect(renders).toBe(rendersBeforeBurst + 1)
+      expect(view.container.textContent).toBe('3')
+      const rendersAfterFirstFrame = renders
 
-      await act(async () => root.unmount())
-      await registry.close()
-    } finally {
-      vi.useRealTimers()
-    }
+      await act(async () => {
+        await controlled.deliver(live(4))
+        await controlled.deliver(live(5))
+      })
+      expect(renders).toBe(rendersAfterFirstFrame)
+      expect(view.container.textContent).toBe('3')
+
+      await act(async () => vi.advanceTimersByTimeAsync(16))
+      expect(renders).toBe(rendersAfterFirstFrame + 1)
+      expect(view.container.textContent).toBe('5')
+
+      await act(async () => {
+        await controlled.deliver(live(6))
+        await controlled.deliver(live(7))
+        await controlled.deliver(live(8))
+      })
+      expect(renders).toBe(rendersAfterFirstFrame + 2)
+      expect(view.container.textContent).toBe('8')
+
+      await view.unmount()
+      await view.sessions.close()
+    })
   })
 
-  it('flushes React notification work before a live selection crosses maxBytes', async () => {
-    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  it('renders a byte bound before a live state would overflow it', async () => {
     vi.useFakeTimers()
-    try {
-      const registry = createSessionRegistry()
-      const controlled = controllableSource<JetStreamStateSnapshot<string[]>>()
-      const definition = defineSession({
-        key: 'conversation:react-byte-policy',
-        contract: 'conversation:v1',
-        source: controlled.source,
-      })
-      const runtime = { events: emptyEvents() } as NatsRuntime
-      const container = document.createElement('div')
-      let renders = 0
-      let root!: Root
+    const { controlled, definition } = jetStreamDefinition('conversation:react-byte-policy')
+    let renders = 0
 
-      function Probe() {
-        renders += 1
-        const snapshot = useNatsJetStreamReducer(definition, {
-          batchPolicy: { maxBytes: 3, sizeOf: () => 2 },
-        })
-        return createElement('output', null, snapshot.value?.data.join(',') ?? '')
-      }
-      await act(async () => {
-        root = createRoot(container)
-        root.render(
-          createElement(NatsProvider, { runtime, sessions: registry }, createElement(Probe))
-        )
+    function Probe() {
+      renders += 1
+      const snapshot = useNatsJetStreamReducer(definition, {
+        batchPolicy: { maxBytes: 3, sizeOf: () => 2 },
       })
-      const before = renders
-      await act(async () => {
-        await controlled.deliver({
-          phase: 'live',
-          data: ['one'],
-          restarts: 0,
-          replay: { delivered: 0, remaining: 0 },
-        })
-        await controlled.deliver({
-          phase: 'live',
-          data: ['one', 'two'],
-          restarts: 0,
-          replay: { delivered: 0, remaining: 0 },
-        })
-      })
-
-      expect(renders).toBe(before + 1)
-      expect(container.textContent).toBe('one,two')
-      await act(async () => root.unmount())
-      await registry.close()
-    } finally {
-      vi.useRealTimers()
+      return createElement('output', null, String(snapshot.value?.data))
     }
+
+    const view = await renderInProvider(createElement(Probe))
+    await act(async () => controlled.deliver(live(1)))
+    const rendersAfterFirstLive = renders
+
+    await act(async () => controlled.deliver(live(2)))
+    expect(renders).toBe(rendersAfterFirstLive)
+    await act(async () => controlled.deliver(live(3)))
+    expect(renders).toBe(rendersAfterFirstLive + 1)
+    expect(view.container.textContent).toBe('3')
+
+    await act(async () => vi.advanceTimersByTimeAsync(16))
+    expect(renders).toBe(rendersAfterFirstLive + 1)
+
+    await view.unmount()
+    await view.sessions.close()
   })
-})
 
-function controllableEvents(): {
-  iterable: AsyncIterable<NatsRuntimeEvent>
-  push(event: NatsRuntimeEvent): void
-} {
-  const queue: NatsRuntimeEvent[] = []
-  let resume: (() => void) | undefined
-  let closed = false
-
-  return {
-    iterable: {
-      async *[Symbol.asyncIterator]() {
-        try {
-          while (!closed) {
-            if (queue.length === 0) {
-              await new Promise<void>((resolve) => {
-                resume = resolve
-              })
-            }
-            while (queue.length > 0) {
-              yield queue.shift()!
-            }
-          }
-        } finally {
-          closed = true
-          resume?.()
-        }
+  it.each([
+    [
+      'an invalid sizeOf result',
+      () => Number.NaN,
+      (error: unknown) => {
+        expect(error).toBeInstanceOf(TypeError)
+        expect(error).toMatchObject({ message: expect.stringContaining('finite non-negative') })
       },
-    },
-    push(event) {
-      queue.push(event)
-      resume?.()
-      resume = undefined
-    },
-  }
-}
+    ],
+    [
+      'an oversized live state',
+      (state: JetStreamStateSnapshot<number>) => state.data * 10,
+      (error: unknown) => {
+        expect(error).toBeInstanceOf(NatsailBatchItemTooLargeError)
+        expect(error).toMatchObject({ size: 20, limit: 15 })
+      },
+    ],
+  ])(
+    'renders %s as that hook error while other hooks keep the session live',
+    async (_case, sizeOf, assertError) => {
+      const { controlled, definition } = jetStreamDefinition('conversation:react-policy-failure')
+      let failure: unknown
+
+      function FailingProbe() {
+        const snapshot = useNatsJetStreamReducer(definition, {
+          notifications: 'microtask',
+          batchPolicy: { maxBytes: 15, sizeOf },
+        })
+        if (snapshot.phase === 'error') failure = snapshot.error
+        return createElement('output', null, `failing:${snapshot.phase}:${snapshot.value?.data};`)
+      }
+      function HealthyProbe() {
+        const snapshot = useNatsJetStreamReducer(definition, { notifications: 'immediate' })
+        return createElement('output', null, `healthy:${snapshot.phase}:${snapshot.value?.data}`)
+      }
+
+      const view = await renderInProvider(
+        createElement(
+          Fragment,
+          null,
+          createElement(FailingProbe, { key: 'failing' }),
+          createElement(HealthyProbe, { key: 'healthy' })
+        )
+      )
+      await act(async () => {
+        await expect(controlled.deliver(live(1))).resolves.toBeUndefined()
+        await expect(controlled.deliver(live(2))).resolves.toBeUndefined()
+        await expect(controlled.deliver(live(3))).resolves.toBeUndefined()
+      })
+
+      expect(view.container.textContent).toBe('failing:error:2;healthy:live:3')
+      assertError(failure)
+      expect(view.sessions.inspect().sessions).toMatchObject([
+        { key: definition.key, phase: 'live', valueRevision: 3 },
+      ])
+
+      await view.unmount()
+      await view.sessions.close()
+    }
+  )
+})

@@ -141,6 +141,11 @@ limits downstream state notifications. Concurrent Effect consumers retain
 separate registry handles but share the same source and latest cumulative
 state. Set `liveBatchWithin` to zero to observe every reduced state.
 
+When the session completes normally, the Stream emits the pending live state
+before it ends. When the session fails, the Stream drops the pending live state
+and fails with `NatsailSessionError`, the same as RxJS
+`observeNatsJetStreamState()`.
+
 Use `materializeJetStream()` instead when each Effect consumer should own a
 cold JetStream source and the batch reducer itself needs typed Effect failures
 or services. It avoids rendering every intermediate historical state, emits an
@@ -175,6 +180,11 @@ const conversation = materializeJetStream(
 
 const render = conversation.pipe(Stream.runForEach((snapshot) => updateConversation(snapshot.data)))
 ```
+
+A `batchPolicy` with `maxBytes` uses the core batch rule. A `sizeOf` that
+throws or returns a negative or non-finite number, or one delivery larger than
+`maxBytes`, is a configuration defect: the Stream dies with that `TypeError` or
+`NatsailBatchItemTooLargeError` and closes its consumer.
 
 `materializeNatsJetStreamEvents(events, materializer, options)` applies the same batching and atomic replay rules to an existing `NatsailJetStreamEvent` Stream. Use it when another component already owns event acquisition; `materializeJetStream()` remains the managed NATS source path.
 

@@ -1,19 +1,16 @@
 /** @vitest-environment jsdom */
 
 import { act, createElement } from 'react'
-import { createRoot, type Root } from 'react-dom/client'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { NatsRuntime } from '@natsail/core'
 import type {
   JetStreamProcessingDelivery,
   JetStreamProcessorInspection,
   JetStreamProcessorLease,
 } from '@natsail/jetstream'
-import { NatsProvider, useNatsJetStreamProcessor } from '@natsail/react'
-import { createSessionRegistry } from '@natsail/session'
+import { useNatsJetStreamProcessor } from '@natsail/react'
 
-import { emptyEvents } from './fixtures/fakes'
+import { renderInProvider } from './fixtures/fakes'
 
 const mocks = vi.hoisted(() => ({
   processJetStream: vi.fn(),
@@ -28,13 +25,8 @@ describe('React explicit-ack processor adapter', () => {
   beforeEach(() => mocks.processJetStream.mockReset())
 
   it('stays closed while options are disabled and starts when options become available', async () => {
-    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
     const close = vi.fn(async () => undefined)
     mocks.processJetStream.mockReturnValue(processorLease(close))
-    const runtime = { events: emptyEvents() } as NatsRuntime
-    const sessions = createSessionRegistry()
-    const container = document.createElement('div')
-    let root!: Root
 
     function ProcessorProbe({ enabled }: { enabled: boolean }) {
       const snapshot = useNatsJetStreamProcessor(
@@ -53,40 +45,20 @@ describe('React explicit-ack processor adapter', () => {
       return createElement('output', null, snapshot.phase)
     }
 
-    await act(async () => {
-      root = createRoot(container)
-      root.render(
-        createElement(
-          NatsProvider,
-          { runtime, sessions },
-          createElement(ProcessorProbe, { enabled: false })
-        )
-      )
-      await Promise.resolve()
-    })
+    const view = await renderInProvider(createElement(ProcessorProbe, { enabled: false }))
     expect(mocks.processJetStream).not.toHaveBeenCalled()
-    expect(container.textContent).toBe('closed')
+    expect(view.container.textContent).toBe('closed')
 
-    await act(async () => {
-      root.render(
-        createElement(
-          NatsProvider,
-          { runtime, sessions },
-          createElement(ProcessorProbe, { enabled: true })
-        )
-      )
-      await Promise.resolve()
-    })
+    await view.render(createElement(ProcessorProbe, { enabled: true }))
     expect(mocks.processJetStream).toHaveBeenCalledOnce()
-    expect(container.textContent).toBe('live')
+    expect(view.container.textContent).toBe('live')
 
-    await act(async () => root.unmount())
+    await view.unmount()
     expect(close).toHaveBeenCalledOnce()
-    await sessions.close()
+    await view.sessions.close()
   })
 
   it('owns one processor lease and closes it after unmount', async () => {
-    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
     let deliver!: (delivery: JetStreamProcessingDelivery<string>) => Promise<void>
     let closeLease!: () => void
     const closed = new Promise<void>((resolve) => {
@@ -99,11 +71,7 @@ describe('React explicit-ack processor adapter', () => {
         return processorLease(close, closed)
       }
     )
-    const runtime = { events: emptyEvents() } as NatsRuntime
-    const sessions = createSessionRegistry()
     const received: string[] = []
-    const container = document.createElement('div')
-    let root!: Root
 
     function ProcessorProbe() {
       const snapshot = useNatsJetStreamProcessor(
@@ -122,14 +90,10 @@ describe('React explicit-ack processor adapter', () => {
       return createElement('output', null, snapshot.phase)
     }
 
-    await act(async () => {
-      root = createRoot(container)
-      root.render(createElement(NatsProvider, { runtime, sessions }, createElement(ProcessorProbe)))
-      await Promise.resolve()
-    })
+    const view = await renderInProvider(createElement(ProcessorProbe))
 
     expect(mocks.processJetStream).toHaveBeenCalledOnce()
-    expect(container.textContent).toBe('live')
+    expect(view.container.textContent).toBe('live')
     await act(async () => {
       await deliver({
         value: 'processed',
@@ -141,13 +105,12 @@ describe('React explicit-ack processor adapter', () => {
     })
     expect(received).toEqual(['processed'])
 
-    await act(async () => root.unmount())
+    await view.unmount()
     expect(close).toHaveBeenCalledOnce()
-    await sessions.close()
+    await view.sessions.close()
   })
 
   it('waits for the previous lease to close before replacing its key', async () => {
-    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
     let finishFirstClose!: () => void
     const firstClose = new Promise<void>((resolve) => {
       finishFirstClose = resolve
@@ -157,10 +120,6 @@ describe('React explicit-ack processor adapter', () => {
     mocks.processJetStream
       .mockReturnValueOnce(processorLease(closeFirst))
       .mockReturnValueOnce(processorLease(closeSecond))
-    const runtime = { events: emptyEvents() } as NatsRuntime
-    const sessions = createSessionRegistry()
-    const container = document.createElement('div')
-    let root!: Root
 
     function ProcessorProbe({ processorKey }: { processorKey: string }) {
       const snapshot = useNatsJetStreamProcessor(
@@ -177,32 +136,13 @@ describe('React explicit-ack processor adapter', () => {
       return createElement('output', null, snapshot.phase)
     }
 
-    await act(async () => {
-      root = createRoot(container)
-      root.render(
-        createElement(
-          NatsProvider,
-          { runtime, sessions },
-          createElement(ProcessorProbe, { processorKey: 'first' })
-        )
-      )
-      await Promise.resolve()
-    })
+    const view = await renderInProvider(createElement(ProcessorProbe, { processorKey: 'first' }))
     expect(mocks.processJetStream).toHaveBeenCalledOnce()
 
-    await act(async () => {
-      root.render(
-        createElement(
-          NatsProvider,
-          { runtime, sessions },
-          createElement(ProcessorProbe, { processorKey: 'second' })
-        )
-      )
-      await Promise.resolve()
-    })
+    await view.render(createElement(ProcessorProbe, { processorKey: 'second' }))
     expect(closeFirst).toHaveBeenCalledOnce()
     expect(mocks.processJetStream).toHaveBeenCalledOnce()
-    expect(container.textContent).toBe('connecting')
+    expect(view.container.textContent).toBe('connecting')
 
     await act(async () => {
       finishFirstClose()
@@ -210,15 +150,14 @@ describe('React explicit-ack processor adapter', () => {
       await Promise.resolve()
     })
     expect(mocks.processJetStream).toHaveBeenCalledTimes(2)
-    expect(container.textContent).toBe('live')
+    expect(view.container.textContent).toBe('live')
 
-    await act(async () => root.unmount())
+    await view.unmount()
     expect(closeSecond).toHaveBeenCalledOnce()
-    await sessions.close()
+    await view.sessions.close()
   })
 
   it('reports processor recovery without remounting the hook', async () => {
-    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
     let inspection = processorInspection()
     const listeners = new Set<() => void>()
     const close = vi.fn(async () => undefined)
@@ -232,10 +171,6 @@ describe('React explicit-ack processor adapter', () => {
         return () => listeners.delete(listener)
       },
     })
-    const runtime = { events: emptyEvents() } as NatsRuntime
-    const sessions = createSessionRegistry()
-    const container = document.createElement('div')
-    let root!: Root
 
     function ProcessorProbe() {
       const snapshot = useNatsJetStreamProcessor(
@@ -253,12 +188,8 @@ describe('React explicit-ack processor adapter', () => {
       return createElement('output', null, `${snapshot.phase}:${snapshot.restarts}`)
     }
 
-    await act(async () => {
-      root = createRoot(container)
-      root.render(createElement(NatsProvider, { runtime, sessions }, createElement(ProcessorProbe)))
-      await Promise.resolve()
-    })
-    expect(container.textContent).toBe('live:0')
+    const view = await renderInProvider(createElement(ProcessorProbe))
+    expect(view.container.textContent).toBe('live:0')
 
     await act(async () => {
       inspection = processorInspection({
@@ -268,11 +199,11 @@ describe('React explicit-ack processor adapter', () => {
       })
       for (const listener of listeners) listener()
     })
-    expect(container.textContent).toBe('reconnecting:1')
+    expect(view.container.textContent).toBe('reconnecting:1')
 
-    await act(async () => root.unmount())
+    await view.unmount()
     expect(close).toHaveBeenCalledOnce()
-    await sessions.close()
+    await view.sessions.close()
   })
 })
 
