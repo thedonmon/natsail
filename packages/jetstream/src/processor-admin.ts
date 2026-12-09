@@ -1066,7 +1066,13 @@ class ProcessorController implements JetStreamProcessorController {
         try {
           rollbackInfo = await consumers.add(
             this.options.stream,
-            rollbackConfigAtBoundary(beforeInfo, boundary)
+            // The rollback restores the original consumer, so the new configured start never applies.
+            rollbackConfigAtBoundary(
+              beforeInfo,
+              this.context.resumeAfter === undefined
+                ? consumerBoundary
+                : Math.min(consumerBoundary, this.context.resumeAfter)
+            )
           )
         } catch (rollbackError) {
           this.active = undefined
