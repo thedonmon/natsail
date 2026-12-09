@@ -11,9 +11,9 @@
   "dependencies": {
     "@ai-sdk/react": "4.0.77",
     "@mcp-ui/client": "7.1.1",
-    "@nats-io/jetstream": "3.4.0",
-    "@nats-io/nats-core": "3.4.0",
-    "@nats-io/transport-node": "3.4.0",
+    "@nats-io/jetstream": "3.5.0",
+    "@nats-io/nats-core": "3.5.0",
+    "@nats-io/transport-node": "3.5.0",
     "@natsail/checkpoints": "workspace:*",
     "@natsail/core": "workspace:*",
     "@natsail/example-chat-ui": "workspace:*",

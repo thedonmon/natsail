@@ -36,7 +36,7 @@ The runtime replaces a permanently closed connection by default. Set `connection
 
 ### Rotating credentials
 
-nats.js calls a function authenticator on every connect and reconnect, and the function must be synchronous. Refresh asynchronously into a variable that the authenticator reads. Then call `runtime.reconnect()` before the old credentials expire so the server never has to disconnect you:
+nats.js calls a function authenticator on every connect and reconnect. The simplest pattern keeps it synchronous: refresh asynchronously into a variable that the authenticator reads, then call `runtime.reconnect()` before the old credentials expire so the server never has to disconnect you:
 
 ```ts
 let creds = await fetchCreds()
@@ -54,13 +54,15 @@ async function rotate() {
 }
 ```
 
+Since nats.js 3.5.0 an authenticator may also return a promise (experimental). It receives an `AbortSignal` as its second argument, which aborts when nats.js abandons that connection attempt, so pass it to the credential fetch. The promise must resolve within the server's `auth_timeout` (2 seconds by default), and a rejection closes the connection without a retry. When the server gives up while the promise is still pending, the runtime reports an `authenticator-pending` diagnostic.
+
 `tests/integration/authentication.test.ts` proves the authenticator runs again after `runtime.reconnect()`. For a browser broker, call `refreshCredentials()` on the client instead (see its README).
 
 Call `runtime.reconnect()` after an authenticator receives new credentials. A live connection starts a new handshake and calls the authenticator again. The promise resolves after the runtime observes the disconnect-to-connected cycle, so a subsequent publish does not race the offline socket.
 
 The reconnect can interrupt in-flight messages and requests. Normal NATS reconnect settings still apply.
 
-Concurrent `reconnect()` callers share one operation. During startup it waits for the shared factory, then forces a fresh handshake; disposal rejects reconnect callers without starting another attempt. The optional `connect: { create({ signal, attempt, attemptId }) { … } }` form supports cooperative pending-factory cancellation. Function factories still receive no arguments. A signal does not automatically abort a WebSocket.
+Concurrent `reconnect()` callers share one operation. During startup it waits for the shared factory, then forces a fresh handshake; disposal rejects reconnect callers without starting another attempt. The optional `connect: { create({ signal, attempt, attemptId }) { … } }` form supports cooperative pending-factory cancellation. Function factories still receive no arguments. A signal does not automatically abort a WebSocket. To keep a first connect retrying until the runtime is disposed, pass `waitOnFirstConnect: () => !signal.aborted` to `connect()` or `wsconnect()`; nats.js calls it after each failed dial and stops when it returns false.
 
 See the [connection lifecycle upgrade notes](https://github.com/thedonmon/natsail/blob/main/docs/UPGRADING-LIFECYCLE.md) for shutdown races, diagnostic codes, and factory compatibility.
 

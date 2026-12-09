@@ -51,6 +51,6 @@
     "@natsail/session": "workspace:^"
   },
   "peerDependencies": {
-    "effect": "^4.0.0"
+    "effect": "^4.1.3"
   }
 }

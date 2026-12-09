@@ -143,21 +143,6 @@ describe('JetStream processor administration', () => {
     expect(mocks.update).not.toHaveBeenCalled()
   })
 
-  it('clears the mutually exclusive filter field when filter cardinality changes', async () => {
-    active = info({ filter_subject: 'events.>' })
-    const controller = createJetStreamProcessorController(fakeConnectionRuntime(), {
-      ...baseOptions,
-      filter: ['events.a', 'events.b'],
-    })
-
-    await expect(controller.reconcile()).resolves.toMatchObject({ status: 'updated' })
-    expect(mocks.update).toHaveBeenCalledWith(
-      'EVENTS',
-      'processor',
-      expect.objectContaining({ filter_subject: '', filter_subjects: ['events.a', 'events.b'] })
-    )
-  })
-
   it('enforces inspect-only bind and ownership deletion guards at runtime', async () => {
     const bind = createJetStreamProcessorController(fakeConnectionRuntime(), {
       ...baseOptions,

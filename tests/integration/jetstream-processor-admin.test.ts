@@ -117,6 +117,30 @@ describe('durable JetStream processor administration', () => {
     })
   })
 
+  it('switches between one filter and several without leaving the other field set', async () => {
+    const { consumer, manager, runtime, stream, subject } = await fixture('admin-filters')
+    const other = `${subject}.other`
+    await manager.streams.update(stream, { subjects: [subject, other] })
+    const reconcile = (filter: string | string[]) =>
+      createJetStreamProcessorController(runtime, {
+        stream,
+        consumer: { mode: 'ensure', name: consumer },
+        filter,
+        start: 'all',
+      }).reconcile()
+
+    await expect(reconcile(subject)).resolves.toMatchObject({ status: 'created' })
+    await expect(reconcile([subject, other])).resolves.toMatchObject({ status: 'updated' })
+    const several = (await manager.consumers.info(stream, consumer)).config
+    expect(several.filter_subjects).toEqual([subject, other])
+    expect(several.filter_subject ?? '').toBe('')
+
+    await expect(reconcile(subject)).resolves.toMatchObject({ status: 'updated' })
+    const one = (await manager.consumers.info(stream, consumer)).config
+    expect(one.filter_subject).toBe(subject)
+    expect(one.filter_subjects ?? []).toEqual([])
+  })
+
   it('rejects immutable ensure drift without mutating editable fields', async () => {
     const { consumer, manager, runtime, stream, subject } = await fixture('admin-reject')
     await manager.consumers.add(stream, {

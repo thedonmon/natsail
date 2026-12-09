@@ -9,15 +9,15 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@nats-io/jetstream": "3.4.0",
-    "@nats-io/nats-core": "3.4.0",
-    "@nats-io/transport-node": "3.4.0",
+    "@nats-io/jetstream": "3.5.0",
+    "@nats-io/nats-core": "3.5.0",
+    "@nats-io/transport-node": "3.5.0",
     "@natsail/core": "workspace:*",
     "@natsail/effect": "workspace:*",
     "@natsail/example-chat-ui": "workspace:*",
     "@natsail/jetstream": "workspace:*",
     "@natsail/session": "workspace:*",
-    "effect": "4.0.0",
+    "effect": "4.2.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

@@ -539,6 +539,12 @@ class DefaultBrowserBrokerClient implements BrowserBrokerClient {
       return
     }
     if (message.type === 'result') {
+      // A relaunched worker realm (WebKit does this when the hosting tab closes) never saw our hello.
+      if (!message.ok && message.error?.code === 'not-connected' && !this.closed) {
+        void this.reconnect().catch((error) => {
+          for (const lease of [...this.leases.values()]) this.failLease(lease, error)
+        })
+      }
       const pending = this.pending.get(message.requestId)
       if (!pending) return
       clearTimeout(pending.timer)

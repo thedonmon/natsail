@@ -11,29 +11,29 @@ importers:
         specifier: 3.0.1
         version: 3.0.1
       '@effect/vitest':
-        specifier: 4.0.0
-        version: 4.0.0(effect@4.0.0)(vitest@5.0.3(@opentelemetry/api@1.9.0)(@types/node@24.13.3)(jsdom@26.1.0)(vite@7.3.6(@types/node@24.13.3)(jiti@2.7.0)(lightningcss@1.32.0)(yaml@2.9.0)))
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)(vitest@5.0.3(@opentelemetry/api@1.10.0)(@types/node@24.13.3)(jsdom@26.1.0)(vite@7.3.6(@types/node@24.13.3)(jiti@2.7.0)(lightningcss@1.32.0)(yaml@2.9.0)))
       '@nats-io/jetstream':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/kv':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/nats-core':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/nkeys':
-        specifier: 2.0.3
-        version: 2.0.3
+        specifier: 2.1.0
+        version: 2.1.0
       '@nats-io/transport-node':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@opentelemetry/api':
-        specifier: 1.9.0
-        version: 1.9.0
+        specifier: 1.10.0
+        version: 1.10.0
       '@opentelemetry/core':
-        specifier: 2.11.0
-        version: 2.11.0(@opentelemetry/api@1.9.0)
+        specifier: 3.1.2
+        version: 3.1.2(@opentelemetry/api@1.10.0)
       '@playwright/test':
         specifier: 1.62.1
         version: 1.62.1
@@ -47,8 +47,8 @@ importers:
         specifier: ^19.0.0
         version: 19.2.4(@types/react@19.2.18)
       effect:
-        specifier: 4.0.0
-        version: 4.0.0
+        specifier: 4.2.1
+        version: 4.2.1
       fake-indexeddb:
         specifier: 6.2.5
         version: 6.2.5
@@ -81,7 +81,7 @@ importers:
         version: 7.3.6(@types/node@24.13.3)(jiti@2.7.0)(lightningcss@1.32.0)(yaml@2.9.0)
       vitest:
         specifier: 5.0.3
-        version: 5.0.3(@opentelemetry/api@1.9.0)(@types/node@24.13.3)(jsdom@26.1.0)(vite@7.3.6(@types/node@24.13.3)(jiti@2.7.0)(lightningcss@1.32.0)(yaml@2.9.0))
+        version: 5.0.3(@opentelemetry/api@1.10.0)(@types/node@24.13.3)(jsdom@26.1.0)(vite@7.3.6(@types/node@24.13.3)(jiti@2.7.0)(lightningcss@1.32.0)(yaml@2.9.0))
       wrangler:
         specifier: 4.125.0
         version: 4.125.0
@@ -95,14 +95,14 @@ importers:
         specifier: 7.1.1
         version: 7.1.1(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
       '@nats-io/jetstream':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/nats-core':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/transport-node':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@natsail/checkpoints':
         specifier: workspace:*
         version: link:../../packages/checkpoints
@@ -123,16 +123,16 @@ importers:
         version: link:../../packages/session
       '@shadcn/helpers':
         specifier: 0.2.0
-        version: 0.2.0(@tanstack/ai-client@0.20.0(@opentelemetry/api@1.9.0))(@tanstack/ai@0.40.0(@opentelemetry/api@1.9.0))(ai@7.0.74(zod@3.25.76))
+        version: 0.2.0(@tanstack/ai-client@0.20.0(@opentelemetry/api@1.10.0))(@tanstack/ai@0.40.0(@opentelemetry/api@1.10.0))(ai@7.0.74(zod@3.25.76))
       '@tanstack/ai':
         specifier: 0.40.0
-        version: 0.40.0(@opentelemetry/api@1.9.0)
+        version: 0.40.0(@opentelemetry/api@1.10.0)
       '@tanstack/ai-client':
         specifier: 0.20.0
-        version: 0.20.0(@opentelemetry/api@1.9.0)
+        version: 0.20.0(@opentelemetry/api@1.10.0)
       '@tanstack/ai-react':
         specifier: 0.16.4
-        version: 0.16.4(@mcp-ui/client@7.1.1(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(@opentelemetry/api@1.9.0)(@tanstack/ai@0.40.0(@opentelemetry/api@1.9.0))(@types/react@19.2.18)(react@19.2.8)
+        version: 0.16.4(@mcp-ui/client@7.1.1(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(@opentelemetry/api@1.10.0)(@tanstack/ai@0.40.0(@opentelemetry/api@1.10.0))(@types/react@19.2.18)(react@19.2.8)
       ai:
         specifier: 7.0.74
         version: 7.0.74(zod@3.25.76)
@@ -214,14 +214,14 @@ importers:
   examples/effect-chat:
     dependencies:
       '@nats-io/jetstream':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/nats-core':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/transport-node':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@natsail/core':
         specifier: workspace:*
         version: link:../../packages/core
@@ -238,8 +238,8 @@ importers:
         specifier: workspace:*
         version: link:../../packages/session
       effect:
-        specifier: 4.0.0
-        version: 4.0.0
+        specifier: 4.2.1
+        version: 4.2.1
       react:
         specifier: ^19.0.0
         version: 19.2.8
@@ -306,8 +306,8 @@ importers:
   examples/react-chat:
     dependencies:
       '@nats-io/nats-core':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@natsail/core':
         specifier: workspace:*
         version: link:../../packages/core
@@ -355,14 +355,14 @@ importers:
   examples/rxjs-chat:
     dependencies:
       '@nats-io/jetstream':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/nats-core':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/transport-node':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@natsail/core':
         specifier: workspace:*
         version: link:../../packages/core
@@ -421,8 +421,8 @@ importers:
   packages/core:
     dependencies:
       '@nats-io/nats-core':
-        specifier: ^3.4.0
-        version: 3.4.0
+        specifier: ^3.5.0
+        version: 3.5.0
 
   packages/effect:
     dependencies:
@@ -436,14 +436,14 @@ importers:
         specifier: workspace:^
         version: link:../session
       effect:
-        specifier: ^4.0.0
-        version: 4.0.0
+        specifier: ^4.1.3
+        version: 4.2.1
 
   packages/jetstream:
     dependencies:
       '@nats-io/jetstream':
-        specifier: ^3.4.0
-        version: 3.4.0
+        specifier: ^3.5.0
+        version: 3.5.0
       '@natsail/checkpoints':
         specifier: workspace:^
         version: link:../checkpoints
@@ -461,7 +461,7 @@ importers:
         version: link:../core
       '@opentelemetry/api':
         specifier: '>=1.9.0 <2'
-        version: 1.9.0
+        version: 1.10.0
 
   packages/react:
     dependencies:
@@ -1073,13 +1073,13 @@ packages:
         integrity: sha512-VYJy0uhFm9zTJ1TxBaW/pA8bjbOM/OttaNMwZ1RHG4JKyRG7DhSdiqD1ipQoAyoD22olUtxbP78W9xY3Wd11bg==,
       }
 
-  '@effect/vitest@4.0.0':
+  '@effect/vitest@4.2.1':
     resolution:
       {
-        integrity: sha512-kGElCPFGtP+CgMCwV/HjJWqtE3zYo6I1+8MSA54l+EI24lPU9p2Efa+TBp1jfkg9j711KKzEqgSAy3VzTsb76Q==,
+        integrity: sha512-7F/u/v1xbegPssiyTjGUzpFe2U0V/+jJ4I0KgPPjdc4HNHb35fDPJBWd57Ok8GdT2EDF9n8DIa6EHMcFCCFQfg==,
       }
     peerDependencies:
-      effect: ^4.0.0
+      effect: ^4.2.1
       vitest: '>=5.0.0 <6.0.0'
 
   '@emnapi/runtime@1.11.3':
@@ -1854,12 +1854,6 @@ packages:
       }
     engines: { node: '>=6.0.0' }
 
-  '@jridgewell/sourcemap-codec@1.5.5':
-    resolution:
-      {
-        integrity: sha512-cYQ9310grqxueWbl+WuIUIaiUaDcj7WOq5fVhEljNVgRfOUhY9fy2zTvfoqWsnebh8Sl70VScFbICvJnLKB0Og==,
-      }
-
   '@jridgewell/sourcemap-codec@1.6.0':
     resolution:
       {
@@ -1948,44 +1942,47 @@ packages:
     os: [linux]
     libc: [glibc]
 
-  '@nats-io/jetstream@3.4.0':
+  '@nats-io/jetstream@3.5.0':
     resolution:
       {
-        integrity: sha512-GzHQodNJ942+R5LRb8PuZ5ugVWVWMRiufxUYLLVWkXKfwDXYN+Owo0d7L/b9O7BPyrbYD7jQWAC6+ZVuXa9Gyw==,
+        integrity: sha512-+auzo9mYvcsqq+H1ZBdSslkiPF96W4zbqpAT9Ni6ComcaA+j9cLpGGYYWpDqJCRrArZ8AxVAYvd7IxukZ/9z7w==,
       }
+    engines: { node: '>= 22' }
 
-  '@nats-io/kv@3.4.0':
+  '@nats-io/kv@3.5.0':
     resolution:
       {
-        integrity: sha512-168pcRJxWcIRHwdyczI3DaGk5r3CAj3CyKXuk4Nmx5KKj7N1znQOJPIxCoV0TPlAvoTidVb7eBv41J9imapMeQ==,
+        integrity: sha512-uxTiE79FxSYwvRZtW4B+rKc48ZR6VMyMkDCzhHQovQGL/6o6JJ10kQTxuenFwPmeTh6jC/kt75SjgPxuoX3Ftg==,
       }
+    engines: { node: '>= 22' }
 
-  '@nats-io/nats-core@3.4.0':
+  '@nats-io/nats-core@3.5.0':
     resolution:
       {
-        integrity: sha512-QMDM86EUNm+wudlKC67HLar/KHHQUvJGLfb4jbahje3pUk3K9afeck9fwsxBZF0eUFox6T/TA6m/t+lQqf+QsQ==,
+        integrity: sha512-iHsKhlzINdpL27pxvbHhBLRs4mnAKDfYrXMReBDNqvhKb/yVxz+Vz2rXujBAUiMsfOXFzixUK4Uu/qNnDRjZvA==,
       }
+    engines: { node: '>= 22' }
 
-  '@nats-io/nkeys@2.0.3':
+  '@nats-io/nkeys@2.1.0':
     resolution:
       {
-        integrity: sha512-JVt56GuE6Z89KUkI4TXUbSI9fmIfAmk6PMPknijmuL72GcD+UgIomTcRWiNvvJKxA01sBbmIPStqJs5cMRBC3A==,
+        integrity: sha512-vLMgwfPouG2Utp3hHUfdmMVEGEQ202tLES/pOAOfTJR5hwWGymm2mKuo3UMYv9kNw7awpcTBfEAljFqZcFm1lA==,
       }
     engines: { node: '>=18.0.0' }
 
-  '@nats-io/nuid@3.0.0':
+  '@nats-io/nuid@3.1.0':
     resolution:
       {
-        integrity: sha512-QbXZDrxmYlrn5AD06gYcUTmEHwxn96HBQMIk7XTjDlEcx6FPzVBBPjp4AMRh1lEv6B4iJ6Xb/Uz61JugPXFRQg==,
+        integrity: sha512-NC+JksVZl0zwpwsO6aIvsivqcqzgI2db0gCris/bSdZx56CdyniphijTfcjieUpR4HwZEiiid67NEviQ16sveA==,
       }
-    engines: { node: '>= 22.x' }
+    engines: { node: '>= 20' }
 
-  '@nats-io/transport-node@3.4.0':
+  '@nats-io/transport-node@3.5.0':
     resolution:
       {
-        integrity: sha512-hH7u7ejIBTFEJIZ8rIcMrHJI6wl+HhpO5sVFs1+ppmXa8RuB2+Lh1+UwTzZ5xTNNm1TKcRkYy+2qCV56qp8RxA==,
+        integrity: sha512-5Ebt62tnQsrrb3p+aHJt0+zRHAkxbUhhD+8HnHNBTYRgXJ2X2LgvOD19EiiAISdW7yR4IQSmsdvpfX+I5oG5ew==,
       }
-    engines: { node: '>= 18.0.0' }
+    engines: { node: '>= 22' }
 
   '@nodelib/fs.scandir@2.1.5':
     resolution:
@@ -2008,21 +2005,21 @@ packages:
       }
     engines: { node: '>= 8' }
 
-  '@opentelemetry/api@1.9.0':
+  '@opentelemetry/api@1.10.0':
     resolution:
       {
-        integrity: sha512-3giAOQvZiH5F9bMlMiv8+GSPMeqg0dbaeo58/0SlA9sxSqZhnUtxzX9/2FzyhS9sWQf5S0GJE0AKBrFqjpeYcg==,
+        integrity: sha512-lMkyes8iHrG+mk6WH7X70MdCLI2RS0FwNBY1PyQ8UemaijE2m5mv5A0Niy3HtbYTFrgkUEQjFMXmSAk2hQDuPQ==,
       }
     engines: { node: '>=8.0.0' }
 
-  '@opentelemetry/core@2.11.0':
+  '@opentelemetry/core@3.1.2':
     resolution:
       {
-        integrity: sha512-7YP44XH0tV6+Mb54x2YGf84i7yi+31MBZlE8JwvozkxyTvXbSp10X7cI7YE49ChJ3shMJoBmCJF3+1QFBJctGA==,
+        integrity: sha512-Vbur9GXZq8dev/3urTac9519yJjQohCOyWBl1F2wF8oLvBmHo13QYL5VmBJUaU2GVyoGzYwv/tupCv/34s79OQ==,
       }
-    engines: { node: ^18.19.0 || >=20.6.0 }
+    engines: { node: '>=22.15.0' }
     peerDependencies:
-      '@opentelemetry/api': '>=1.0.0 <1.10.0'
+      '@opentelemetry/api': '>=1.10.0 <1.11.0'
 
   '@opentelemetry/semantic-conventions@1.43.0':
     resolution:
@@ -3563,10 +3560,10 @@ packages:
         integrity: sha512-WMwm9LhRUo+WUaRN+vRuETqG89IgZphVSNkdFgeb6sS/E4OrDIN7t48CAewSHXc6C8lefD8KKfr5vY61brQlow==,
       }
 
-  effect@4.0.0:
+  effect@4.2.1:
     resolution:
       {
-        integrity: sha512-ooc1TG5t+FfzgYnFz2ff6BBKyZ7EwBRVXC7c4RhQUAD6/TZ2gTXXMeb4WX7a19ozQo4J73/QW+S00YAIresoMQ==,
+        integrity: sha512-8iAVVp7ERkoZ/UnvdLryTMv84qJZTdcBHDJgKuPWsfZNrIvcE+otuWtFeEXvobvCmJqoJ++V18Va7ZjNbF2+xw==,
       }
 
   electron-to-chromium@1.5.412:
@@ -4668,6 +4665,7 @@ packages:
         integrity: sha512-tB/a0shZL5UZWSwsoeyqfTszONTt4k2YS0tuQioMOD180+MbombYVgzDUYHlx+gejYK6rgf08n/2Df99WY0Sxg==,
       }
     engines: { node: '>=10.0.0' }
+    deprecated: 'Package moved. Use @nats-io/nkeys instead: https://www.npmjs.com/package/@nats-io/nkeys'
 
   node-releases@2.0.53:
     resolution:
@@ -4928,13 +4926,6 @@ packages:
         integrity: sha512-V7+vQEJ06Z+c5tSye8S+nHUfI51xoXIXjHQ99cQtKUkQqqO1kO/KCJUfZXuB47h/YBlDhah2H3hdUGXn8ie0oA==,
       }
     engines: { node: '>=8.6' }
-
-  picomatch@4.0.5:
-    resolution:
-      {
-        integrity: sha512-RvwwcruNjI1ncT5xRakeyS9Lf8lcItv34KD+aif+VH9kduAyfYBipGh12274xtenIPZ119/R9BdTBa8gAwSh0A==,
-      }
-    engines: { node: '>=12' }
 
   picomatch@4.0.7:
     resolution:
@@ -6267,7 +6258,7 @@ snapshots:
       '@changesets/should-skip-package': 1.0.0
       '@changesets/types': 7.0.0
       '@manypkg/get-packages': 3.1.0
-      picomatch: 4.0.5
+      picomatch: 4.0.7
 
   '@changesets/errors@1.0.0': {}
 
@@ -6286,7 +6277,7 @@ snapshots:
       '@changesets/errors': 1.0.0
       '@changesets/types': 7.0.0
       '@manypkg/get-packages': 3.1.0
-      picomatch: 4.0.5
+      picomatch: 4.0.7
       tinyexec: 1.3.0
 
   '@changesets/parse@1.0.0':
@@ -6386,11 +6377,11 @@ snapshots:
       enquirer: 2.4.1
       env-paths: 2.2.1
       execa: 5.1.1
-      fdir: 6.5.0(picomatch@4.0.5)
+      fdir: 6.5.0(picomatch@4.0.7)
       ignore: 5.3.2
       object-treeify: 1.1.33
       open: 8.4.2
-      picomatch: 4.0.5
+      picomatch: 4.0.7
       systeminformation: 5.33.1
       undici: 7.29.0
       which: 4.0.0
@@ -6398,10 +6389,10 @@ snapshots:
 
   '@dotenvx/primitives@0.8.0': {}
 
-  '@effect/vitest@4.0.0(effect@4.0.0)(vitest@5.0.3(@opentelemetry/api@1.9.0)(@types/node@24.13.3)(jsdom@26.1.0)(vite@7.3.6(@types/node@24.13.3)(jiti@2.7.0)(lightningcss@1.32.0)(yaml@2.9.0)))':
+  '@effect/vitest@4.2.1(effect@4.2.1)(vitest@5.0.3(@opentelemetry/api@1.10.0)(@types/node@24.13.3)(jsdom@26.1.0)(vite@7.3.6(@types/node@24.13.3)(jiti@2.7.0)(lightningcss@1.32.0)(yaml@2.9.0)))':
     dependencies:
-      effect: 4.0.0
-      vitest: 5.0.3(@opentelemetry/api@1.9.0)(@types/node@24.13.3)(jsdom@26.1.0)(vite@7.3.6(@types/node@24.13.3)(jiti@2.7.0)(lightningcss@1.32.0)(yaml@2.9.0))
+      effect: 4.2.1
+      vitest: 5.0.3(@opentelemetry/api@1.10.0)(@types/node@24.13.3)(jsdom@26.1.0)(vite@7.3.6(@types/node@24.13.3)(jiti@2.7.0)(lightningcss@1.32.0)(yaml@2.9.0))
 
   '@emnapi/runtime@1.11.3':
     dependencies:
@@ -6693,7 +6684,7 @@ snapshots:
 
   '@jridgewell/gen-mapping@0.3.13':
     dependencies:
-      '@jridgewell/sourcemap-codec': 1.5.5
+      '@jridgewell/sourcemap-codec': 1.6.0
       '@jridgewell/trace-mapping': 0.3.31
 
   '@jridgewell/remapping@2.3.5':
@@ -6703,19 +6694,17 @@ snapshots:
 
   '@jridgewell/resolve-uri@3.1.2': {}
 
-  '@jridgewell/sourcemap-codec@1.5.5': {}
-
   '@jridgewell/sourcemap-codec@1.6.0': {}
 
   '@jridgewell/trace-mapping@0.3.31':
     dependencies:
       '@jridgewell/resolve-uri': 3.1.2
-      '@jridgewell/sourcemap-codec': 1.5.5
+      '@jridgewell/sourcemap-codec': 1.6.0
 
   '@jridgewell/trace-mapping@0.3.9':
     dependencies:
       '@jridgewell/resolve-uri': 3.1.2
-      '@jridgewell/sourcemap-codec': 1.5.5
+      '@jridgewell/sourcemap-codec': 1.6.0
 
   '@manypkg/find-root@3.1.0':
     dependencies:
@@ -6777,31 +6766,31 @@ snapshots:
   '@napi-rs/lzma-linux-x64-gnu@1.5.1':
     optional: true
 
-  '@nats-io/jetstream@3.4.0':
+  '@nats-io/jetstream@3.5.0':
     dependencies:
-      '@nats-io/nats-core': 3.4.0
+      '@nats-io/nats-core': 3.5.0
 
-  '@nats-io/kv@3.4.0':
+  '@nats-io/kv@3.5.0':
     dependencies:
-      '@nats-io/jetstream': 3.4.0
-      '@nats-io/nats-core': 3.4.0
+      '@nats-io/jetstream': 3.5.0
+      '@nats-io/nats-core': 3.5.0
 
-  '@nats-io/nats-core@3.4.0':
+  '@nats-io/nats-core@3.5.0':
     dependencies:
-      '@nats-io/nkeys': 2.0.3
-      '@nats-io/nuid': 3.0.0
+      '@nats-io/nkeys': 2.1.0
+      '@nats-io/nuid': 3.1.0
 
-  '@nats-io/nkeys@2.0.3':
+  '@nats-io/nkeys@2.1.0':
     dependencies:
       tweetnacl: 1.0.3
 
-  '@nats-io/nuid@3.0.0': {}
+  '@nats-io/nuid@3.1.0': {}
 
-  '@nats-io/transport-node@3.4.0':
+  '@nats-io/transport-node@3.5.0':
     dependencies:
-      '@nats-io/nats-core': 3.4.0
-      '@nats-io/nkeys': 2.0.3
-      '@nats-io/nuid': 3.0.0
+      '@nats-io/nats-core': 3.5.0
+      '@nats-io/nkeys': 2.1.0
+      '@nats-io/nuid': 3.1.0
 
   '@nodelib/fs.scandir@2.1.5':
     dependencies:
@@ -6815,11 +6804,11 @@ snapshots:
       '@nodelib/fs.scandir': 2.1.5
       fastq: 1.20.1
 
-  '@opentelemetry/api@1.9.0': {}
+  '@opentelemetry/api@1.10.0': {}
 
-  '@opentelemetry/core@2.11.0(@opentelemetry/api@1.9.0)':
+  '@opentelemetry/core@3.1.2(@opentelemetry/api@1.10.0)':
     dependencies:
-      '@opentelemetry/api': 1.9.0
+      '@opentelemetry/api': 1.10.0
       '@opentelemetry/semantic-conventions': 1.43.0
 
   '@opentelemetry/semantic-conventions@1.43.0': {}
@@ -7035,10 +7024,10 @@ snapshots:
 
   '@sec-ant/readable-stream@0.4.1': {}
 
-  '@shadcn/helpers@0.2.0(@tanstack/ai-client@0.20.0(@opentelemetry/api@1.9.0))(@tanstack/ai@0.40.0(@opentelemetry/api@1.9.0))(ai@7.0.74(zod@3.25.76))':
+  '@shadcn/helpers@0.2.0(@tanstack/ai-client@0.20.0(@opentelemetry/api@1.10.0))(@tanstack/ai@0.40.0(@opentelemetry/api@1.10.0))(ai@7.0.74(zod@3.25.76))':
     optionalDependencies:
-      '@tanstack/ai': 0.40.0(@opentelemetry/api@1.9.0)
-      '@tanstack/ai-client': 0.20.0(@opentelemetry/api@1.9.0)
+      '@tanstack/ai': 0.40.0(@opentelemetry/api@1.10.0)
+      '@tanstack/ai-client': 0.20.0(@opentelemetry/api@1.10.0)
       ai: 7.0.74(zod@3.25.76)
 
   '@shadcn/react@0.3.0(@types/react@19.2.18)(react@19.2.8)':
@@ -7122,9 +7111,9 @@ snapshots:
       tailwindcss: 4.3.3
       vite: 7.3.6(@types/node@24.13.3)(jiti@2.7.0)(lightningcss@1.32.0)(yaml@2.9.0)
 
-  '@tanstack/ai-client@0.20.0(@opentelemetry/api@1.9.0)':
+  '@tanstack/ai-client@0.20.0(@opentelemetry/api@1.10.0)':
     dependencies:
-      '@tanstack/ai': 0.40.0(@opentelemetry/api@1.9.0)
+      '@tanstack/ai': 0.40.0(@opentelemetry/api@1.10.0)
       '@tanstack/ai-event-client': 0.6.8
       '@tanstack/ai-utils': 0.3.1
     transitivePeerDependencies:
@@ -7134,10 +7123,10 @@ snapshots:
     dependencies:
       '@tanstack/devtools-event-client': 0.4.4
 
-  '@tanstack/ai-react@0.16.4(@mcp-ui/client@7.1.1(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(@opentelemetry/api@1.9.0)(@tanstack/ai@0.40.0(@opentelemetry/api@1.9.0))(@types/react@19.2.18)(react@19.2.8)':
+  '@tanstack/ai-react@0.16.4(@mcp-ui/client@7.1.1(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(@opentelemetry/api@1.10.0)(@tanstack/ai@0.40.0(@opentelemetry/api@1.10.0))(@types/react@19.2.18)(react@19.2.8)':
     dependencies:
-      '@tanstack/ai': 0.40.0(@opentelemetry/api@1.9.0)
-      '@tanstack/ai-client': 0.20.0(@opentelemetry/api@1.9.0)
+      '@tanstack/ai': 0.40.0(@opentelemetry/api@1.10.0)
+      '@tanstack/ai-client': 0.20.0(@opentelemetry/api@1.10.0)
       '@types/react': 19.2.18
       react: 19.2.8
     optionalDependencies:
@@ -7147,7 +7136,7 @@ snapshots:
 
   '@tanstack/ai-utils@0.3.1': {}
 
-  '@tanstack/ai@0.40.0(@opentelemetry/api@1.9.0)':
+  '@tanstack/ai@0.40.0(@opentelemetry/api@1.10.0)':
     dependencies:
       '@ag-ui/core': 0.0.52
       '@standard-schema/spec': 1.1.0
@@ -7155,7 +7144,7 @@ snapshots:
       '@tanstack/ai-utils': 0.3.1
       partial-json: 0.1.7
     optionalDependencies:
-      '@opentelemetry/api': 1.9.0
+      '@opentelemetry/api': 1.10.0
 
   '@tanstack/devtools-event-client@0.4.4': {}
 
@@ -7505,7 +7494,7 @@ snapshots:
 
   ee-first@1.1.1: {}
 
-  effect@4.0.0: {}
+  effect@4.2.1: {}
 
   electron-to-chromium@1.5.412: {}
 
@@ -7717,9 +7706,9 @@ snapshots:
     dependencies:
       reusify: 1.1.0
 
-  fdir@6.5.0(picomatch@4.0.5):
+  fdir@6.5.0(picomatch@4.0.7):
     optionalDependencies:
-      picomatch: 4.0.5
+      picomatch: 4.0.7
 
   figures@6.1.0:
     dependencies:
@@ -8065,7 +8054,7 @@ snapshots:
 
   magic-string@0.30.21:
     dependencies:
-      '@jridgewell/sourcemap-codec': 1.5.5
+      '@jridgewell/sourcemap-codec': 1.6.0
 
   magic-string@1.4.2:
     dependencies:
@@ -8292,8 +8281,6 @@ snapshots:
   picocolors@1.1.1: {}
 
   picomatch@2.3.2: {}
-
-  picomatch@4.0.5: {}
 
   picomatch@4.0.7: {}
 
@@ -8673,8 +8660,8 @@ snapshots:
 
   tinyglobby@0.2.17:
     dependencies:
-      fdir: 6.5.0(picomatch@4.0.5)
-      picomatch: 4.0.5
+      fdir: 6.5.0(picomatch@4.0.7)
+      picomatch: 4.0.7
 
   tinypool@2.1.0: {}
 
@@ -8756,8 +8743,8 @@ snapshots:
   vite@7.3.6(@types/node@24.13.3)(jiti@2.7.0)(lightningcss@1.32.0)(yaml@2.9.0):
     dependencies:
       esbuild: 0.28.2
-      fdir: 6.5.0(picomatch@4.0.5)
-      picomatch: 4.0.5
+      fdir: 6.5.0(picomatch@4.0.7)
+      picomatch: 4.0.7
       postcss: 8.5.26
       rollup: 4.62.5
       tinyglobby: 0.2.17
@@ -8768,7 +8755,7 @@ snapshots:
       lightningcss: 1.32.0
       yaml: 2.9.0
 
-  vitest@5.0.3(@opentelemetry/api@1.9.0)(@types/node@24.13.3)(jsdom@26.1.0)(vite@7.3.6(@types/node@24.13.3)(jiti@2.7.0)(lightningcss@1.32.0)(yaml@2.9.0)):
+  vitest@5.0.3(@opentelemetry/api@1.10.0)(@types/node@24.13.3)(jsdom@26.1.0)(vite@7.3.6(@types/node@24.13.3)(jiti@2.7.0)(lightningcss@1.32.0)(yaml@2.9.0)):
     dependencies:
       '@types/chai': 5.2.3
       '@vitest/mocker': 5.0.3(vite@7.3.6(@types/node@24.13.3)(jiti@2.7.0)(lightningcss@1.32.0)(yaml@2.9.0))
@@ -8785,7 +8772,7 @@ snapshots:
       vite: 7.3.6(@types/node@24.13.3)(jiti@2.7.0)(lightningcss@1.32.0)(yaml@2.9.0)
       why-is-node-running: 3.2.1
     optionalDependencies:
-      '@opentelemetry/api': 1.9.0
+      '@opentelemetry/api': 1.10.0
       '@types/node': 24.13.3
       jsdom: 26.1.0
     transitivePeerDependencies:
