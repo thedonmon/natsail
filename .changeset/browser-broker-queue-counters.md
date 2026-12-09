@@ -15,3 +15,4 @@ Fixes:
 - A tab whose port closes while it is attaching no longer leaves a subscription, its physical source, or queued items behind in the worker, no longer restarts a failed source it will never use, and gets `unavailable` instead of success when its port fails during the attach.
 - A tab that opens a source while another tab attaches to the same key and then closes no longer ends up attached to a source that was already torn down. The worker opens and registers a source in the same step that adds its first subscription.
 - `close()` on the worker host now waits for tabs that were already closing.
+- A live source that delivers invalid data or an invalid cursor now fails every attached tab with `source-failed` and is released, so the next attach opens a fresh source. Before, the item was dropped and no tab was told.

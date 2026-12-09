@@ -89,6 +89,8 @@ function controlledSource() {
         data: encoder.encode(value),
         ...(activeCursor === undefined ? {} : { cursor: activeCursor }),
       }),
+    deliver: (source: number, delivery: unknown) =>
+      accepts[source]!(delivery as BrowserBrokerDelivery),
   }
 }
 
@@ -1861,6 +1863,66 @@ describe('@natsail/browser-broker', () => {
     expect(closes).toBe(1)
 
     await closeAll([client], [host], [sessions])
+  })
+
+  it.each([
+    ['string data', { data: 'not-bytes', cursor: cursor(2) }],
+    ['an invalid cursor', { data: encoder.encode('bad'), cursor: { stream: 'S', sequence: -1 } }],
+  ])('fails every tab and releases a live source that delivers %s', async (_name, invalid) => {
+    const source = controlledSource()
+    const sessions = createSessionRegistry()
+    const host = createHost(source, { sessions, createSource: source.factory })
+    const clients = await Promise.all(
+      [0, 1].map(() =>
+        createBrowserBrokerClient({
+          identity,
+          credentials,
+          connect: connector(host),
+          heartbeatIntervalMs: 0,
+        })
+      )
+    )
+    const values: string[][] = [[], []]
+    const outcomes: unknown[] = []
+    const leases = clients.map((client, index) =>
+      client.createSource(descriptor)(async (delivery) => {
+        values[index]!.push(decoder.decode(delivery.data))
+      })
+    )
+    for (const lease of leases) {
+      lease.closed.then(
+        () => outcomes.push('closed'),
+        (error: unknown) => outcomes.push((error as { code?: string }).code)
+      )
+    }
+    await Promise.all(leases.map((lease) => lease.ready))
+    await source.emit(0, 'valid', cursor(1))
+    await vi.waitFor(() => expect(values).toEqual([['valid'], ['valid']]))
+
+    await source.deliver(0, invalid)
+
+    await vi.waitFor(() => expect(outcomes).toEqual(['source-failed', 'source-failed']))
+    await vi.waitFor(() =>
+      expect(host.inspect()).toMatchObject({
+        physicalSourceCount: 0,
+        subscriptionCount: 0,
+        queuedItems: 0,
+        queuedBytes: 0,
+      })
+    )
+    expect(source.closes).toBe(1)
+    expect(values).toEqual([['valid'], ['valid']])
+
+    const reopened = clients[0]!.createSource(descriptor)(async (delivery) => {
+      values[0]!.push(decoder.decode(delivery.data))
+    })
+    await reopened.ready
+    expect(source.opens).toBe(2)
+    await source.emit(1, 'fresh', cursor(1))
+    await vi.waitFor(() => expect(values[0]).toEqual(['valid', 'fresh']))
+
+    await reopened.close()
+    await closeAll(clients, [host], [sessions])
   })
 
   it('releases a source whose initial broker snapshot is invalid', async () => {

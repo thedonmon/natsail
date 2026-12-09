@@ -576,7 +576,7 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
         idleTimer: undefined,
         closed: false,
       }
-      unsubscribe = handle.subscribe(() => this.syncSource(physical!))
+      unsubscribe = handle.subscribe(() => this.observeSource(physical!))
       this.sources.set(key, physical)
       this.syncSource(physical)
       this.telemetryEvent('physical-source-opened')
@@ -599,6 +599,32 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
         })
       return { error, released }
     }
+  }
+
+  // The session isolates listener throws, so an invalid live delivery must fail the source here.
+  private observeSource(source: PhysicalSource): void {
+    try {
+      this.syncSource(source)
+    } catch {
+      this.failSource(source)
+    }
+  }
+
+  private failSource(source: PhysicalSource): void {
+    if (source.closed) return
+    this.telemetryEvent('physical-source-failed')
+    for (const subscription of [...source.subscriptions]) {
+      this.postState(subscription, 'error', 'source-error', subscription.lastCursor)
+      const client = subscription.client
+      if (client.subscriptions.get(subscription.id) === subscription) {
+        client.subscriptions.delete(subscription.id)
+      }
+      source.subscriptions.delete(subscription)
+      this.dropQueue(subscription)
+    }
+    void this.teardownSource(source).catch(() => {
+      this.telemetryEvent('idle-resource-close-failed')
+    })
   }
 
   private syncSource(source: PhysicalSource): void {
