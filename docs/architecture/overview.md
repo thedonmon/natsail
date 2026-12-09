@@ -127,7 +127,7 @@ Reducing sessions accept `batchPolicy`, `liveBatchMs` (16 ms default, `0` disabl
 
 Each adapter applies the same policy in its own idiom:
 
-- React: `notifications: 'immediate' | 'microtask' | 'animation-frame'` plus `batchPolicy` on the reducer hooks.
+- React: `notifications: 'immediate' | 'microtask' | 'animation-frame'` on every session hook (`'animation-frame'` by default), plus `batchPolicy` on the reducer hooks.
 - RxJS: `observeNatsJetStreamState()` with `liveBatchMs` or `batchPolicy`, and the generic `batchWithPolicy(policy)` operator.
 - Effect: `materializeJetStream()` reduces its own consumer in bounded batches (`batchPolicy`, `workBudget`). `jetStreamStates()` coalesces a shared reducing definition (`liveBatchWithin`).
 

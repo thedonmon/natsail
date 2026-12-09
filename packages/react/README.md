@@ -22,6 +22,12 @@ Default managed cleanup uses `closeNatsResources({ runtime, sessions })` from `@
 </NatsManagedProvider>
 ```
 
+Session hooks render on the next animation frame by default. `useNatsSession()`, `useNatsSessionSelector()`, the Core hooks and `useNatsJetStreamSubscription()` take a last `{ notifications }` argument: `'animation-frame'` (the default), `'microtask'` or `'immediate'`. A frame always renders the latest snapshot. Session error, close and restart, and the first value after the session goes live, render right away. Pass `'immediate'` when every message must commit on its own.
+
+```tsx
+const snapshot = useNatsCoreSubscription('orders', { subject: 'orders.>', codec }, { notifications: 'immediate' })
+```
+
 `useNatsJetStreamSubscription()` opens one registry-shared, checkpointed JetStream source. To select from a source, call `useNatsSessionSelector(key, createJetStreamSessionSource(runtime, options), selector)`.
 
 `useNatsJetStreamReducer()` accepts a validated reducing definition and returns its atomic replay/live snapshot. `useNatsJetStreamReducerSelector()` can schedule React notifications immediately, in a microtask, or on the next animation frame (the default for both reducer hooks, set with `notifications`). The underlying session still reduces every delivery serially; only rendering is coalesced.
@@ -32,7 +38,7 @@ If `sizeOf` returns a negative or non-finite number, or a live state is larger t
 
 `useNatsConnection()` follows the runtime-owned connection for advanced nats.js operations without adding an application connection effect.
 
-`useNatsJetStreamProcessor()` owns one explicit-ack processor lease. Pass `null` options to disable it without conditionally calling a hook; change the key when its consumer configuration changes. A replacement waits for the previous lease to close, so an owned consumer cannot be recreated while its prior lease is still deleting it. When processor recovery is enabled, the hook reports `reconnecting` and the restart count without requiring a React remount.
+`useNatsJetStreamProcessor()` owns one explicit-ack processor lease. Pass `null` options to disable it without conditionally calling a hook; change the key when its consumer configuration changes. A replacement waits for the previous lease to close, so an owned consumer cannot be recreated while its prior lease is still deleting it. When processor recovery is enabled, the hook reports `reconnecting` and the restart count without requiring a React remount. It renders only when the phase, restart count or error changes, not on every delivery and acknowledgement.
 
 See the [NATSail README](https://github.com/thedonmon/natsail#shared-session-adapters) for React examples.
 
