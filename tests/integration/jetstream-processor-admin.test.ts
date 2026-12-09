@@ -1134,6 +1134,56 @@ describe('durable JetStream processor administration', () => {
     await expect.poll(() => received, { timeout: 5_000 }).toEqual(['4', '5', '6'])
   }, 20_000)
 
+  it('keeps the replacement boundary when the delete removes the consumer but fails', async () => {
+    const { client, consumer, controller, runtime, runtimeConnection, stream, subject } =
+      await fixture('admin-ambiguous-delete')
+    await expect(controller('owned', { start: 'new' }).reconcile()).resolves.toMatchObject({
+      status: 'created',
+    })
+    const original = await client.consumers.get(stream, consumer)
+    for (let value = 1; value <= 3; value += 1) {
+      await client.publish(subject, String(value))
+      await (await original.next({ expires: 1_000 }))!.ackAck()
+    }
+    const request = runtimeConnection.request
+    let deletes = 0
+    runtimeConnection.request = async function (requested, ...rest) {
+      const reply = await request.call(runtimeConnection, requested, ...rest)
+      if (requested.startsWith(`$JS.API.CONSUMER.DELETE.${stream}.${consumer}`) && deletes++ === 0) {
+        runtimeConnection.request = request
+        for (const value of ['4', '5']) await client.publish(subject, value)
+        throw new Error('injected delete reply loss')
+      }
+      return reply
+    }
+    closeAfterTest.push(async () => {
+      runtimeConnection.request = request
+    })
+    const received: string[] = []
+    const lease = processJetStream(
+      runtime,
+      {
+        stream,
+        consumer: { mode: 'owned', name: consumer },
+        filter: subject,
+        start: 'new',
+        memoryStorage: true,
+        recovery: { maxAttempts: 5, delayMs: 10 },
+        codec: natsCodecs.text,
+      },
+      ({ value }) => {
+        received.push(value)
+      }
+    )
+    closeAfterTest.push(() => lease.close().catch(() => undefined))
+
+    await lease.ready
+    expect(deletes).toBe(1)
+    expect(lease.inspect().restarts).toBeGreaterThanOrEqual(1)
+    await client.publish(subject, '6')
+    await expect.poll(() => received, { timeout: 5_000 }).toEqual(['4', '5', '6'])
+  }, 20_000)
+
   it.each([
     ['a start sequence above a zero recovery boundary', { after: 4 }, 'all', 0],
     ['an after-10 start above a recovery boundary of 5', { after: 10 }, { after: 10 }, 5],

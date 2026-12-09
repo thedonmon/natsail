@@ -898,6 +898,7 @@ class ProcessorController implements JetStreamProcessorController {
     }
     this.active = normalizeJetStreamProcessorActive(info)
     this.state = inspectJetStreamProcessorConsumerState(info)
+    this.replacementBoundary = undefined
     return info
   }
 
@@ -1039,7 +1040,6 @@ class ProcessorController implements JetStreamProcessorController {
     if (this.options.consumer.mode === 'owned' && !this.isOwned(beforeInfo)) {
       return this.rejected(policy, 'ownership', [], [], before)
     }
-    this.replacementBoundary = undefined
     const start = this.recoveredStart(beforeInfo) ?? this.options.start
     const desired = this.desiredFor(start)
     const drift = classifyJetStreamProcessorDrift(this.options, desired, before)
@@ -1073,12 +1073,15 @@ class ProcessorController implements JetStreamProcessorController {
       const boundary = this.boundedBoundary(consumerBoundary)
       const deliveryBoundary = deliverySequenceAfter(boundary)
       const replacementStart = this.startAfter(boundary)
+      // A delete can remove the consumer and still fail, so the boundary is recorded first.
+      this.replacementBoundary = boundary
       await consumers.delete(this.options.stream, this.options.consumer.name)
       try {
         await consumers.add(
           this.options.stream,
           jetStreamProcessorConsumerConfig(this.desiredFor(replacementStart))
         )
+        this.replacementBoundary = undefined
       } catch (error) {
         let rollbackInfo: ConsumerInfo
         try {
@@ -1092,7 +1095,6 @@ class ProcessorController implements JetStreamProcessorController {
         } catch (rollbackError) {
           this.active = undefined
           this.state = undefined
-          this.replacementBoundary = boundary
           throw new AggregateError(
             [error, rollbackError],
             'JetStream consumer recreation and safe rollback both failed'
@@ -1100,6 +1102,7 @@ class ProcessorController implements JetStreamProcessorController {
         }
         this.active = normalizeJetStreamProcessorActive(rollbackInfo)
         this.state = inspectJetStreamProcessorConsumerState(rollbackInfo)
+        this.replacementBoundary = undefined
         throw error
       }
       this.commitDesired(replacementStart)
