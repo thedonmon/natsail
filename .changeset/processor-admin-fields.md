@@ -12,6 +12,12 @@ Fixes:
 
 - A processor that starts on an existing consumer with acknowledged work now records the acknowledgement floor as its recovery boundary, so recreating a deleted owned consumer does not replay work that was already acknowledged.
 - `refresh()` and `reconcile()` clear the controller's cached `active` and `state` when the consumer no longer exists, instead of showing the deleted consumer.
+- A recovering owned processor that reconnects to the consumer it recreated from its recovery boundary no longer reports `deliverPolicy` and `startSequence` drift. Before, `driftPolicy: 'error'` and `'update-editable'` failed the processor and `'recreate-owned'` recreated the consumer again. A `start: 'all'` consumer recovered before any acknowledgement keeps `DeliverPolicy.All`.
+- After `delete()`, or when the consumer is missing and no recovery boundary applies, the controller creates the consumer from the configured `start` again instead of an earlier adopted start sequence.
+- If an owned consumer is deleted for recreation and both the replacement and the rollback fail, the controller clears its cached state and the next `reconcile()` recreates from the same boundary.
+- `memoryStorage: false` no longer reports false drift, since the server omits `mem_storage` for file-backed consumers.
+- Owned recreation refuses a consumer whose delivery policy has no safe boundary (for example `last`) instead of replaying the whole stream.
+- The controller copies its options when created and `inspect()` returns copies, so mutating either no longer causes false drift.
 
 Changes:
 

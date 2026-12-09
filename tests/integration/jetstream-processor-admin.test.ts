@@ -62,17 +62,45 @@ describe('durable JetStream processor administration', () => {
     return { client, consumer, controller, manager, other, runtime, runtimeConnection, stream, subject }
   }
 
-  /** Runs `before` ahead of the first JetStream API request whose subject contains `fragment`. */
-  function beforeRequest(connection: NatsConnection, fragment: string, before: () => Promise<void>) {
-    const request = connection.request.bind(connection)
-    let fired = false
-    connection.request = async (subject, ...rest) => {
-      if (!fired && subject.includes(fragment)) {
-        fired = true
+  /**
+   * Runs `before` ahead of the next `times` JetStream API requests whose subject starts with
+   * `prefix`, such as `$JS.API.CONSUMER.CREATE.<stream>.<consumer>`, then restores the connection.
+   */
+  function beforeRequest(
+    connection: NatsConnection,
+    prefix: string,
+    before: () => Promise<void>,
+    times = 1
+  ): () => number {
+    const request = connection.request
+    let fired = 0
+    const restore = () => {
+      connection.request = request
+    }
+    connection.request = async function (requested, ...rest) {
+      if (requested.startsWith(prefix) && fired < times) {
+        fired += 1
+        if (fired === times) restore()
         await before()
       }
-      return request(subject, ...rest)
+      return request.call(connection, requested, ...rest)
     }
+    closeAfterTest.push(async () => restore())
+    return () => fired
+  }
+
+  /** A runtime that opens a new server connection whenever the previous one closed. */
+  function reconnectingRuntime() {
+    const connections: NatsConnection[] = []
+    const runtime = createNatsRuntime({
+      connect: async () => {
+        const connection = await connectToTestNats()
+        connections.push(connection)
+        return connection
+      },
+    })
+    closeAfterTest.push(() => runtime.close())
+    return { connections, runtime }
   }
 
   it('creates a configured durable consumer, then reports it unchanged', async () => {
@@ -347,6 +375,12 @@ describe('durable JetStream processor administration', () => {
     const after = await manager.consumers.info(stream, consumer)
     expect(after.config).toEqual(before.config)
     expect(after.paused ?? false).toBe(false)
+
+    expect(bind.inspect().active).toBeDefined()
+    await manager.consumers.delete(stream, consumer)
+    await expect(bind.reconcile()).resolves.toMatchObject({ status: 'rejected', reason: 'missing' })
+    expect(bind.inspect().active).toBeUndefined()
+    expect(bind.inspect().state).toBeUndefined()
   })
 
   it('pauses, resumes, refreshes cached state, and enforces delete ownership', async () => {
@@ -421,11 +455,16 @@ describe('durable JetStream processor administration', () => {
     await controller('ensure').reconcile()
     const updater = controller('ensure', { maxAckPending: 11 })
     await updater.refresh()
-    beforeRequest(runtimeConnection, '.CONSUMER.CREATE.', async () => {
-      await manager.consumers.delete(stream, consumer)
-    })
+    const fired = beforeRequest(
+      runtimeConnection,
+      `$JS.API.CONSUMER.CREATE.${stream}.${consumer}`,
+      async () => {
+        await manager.consumers.delete(stream, consumer)
+      }
+    )
 
     await expect(updater.reconcile()).rejects.toThrow()
+    expect(fired()).toBe(1)
     await expect(manager.consumers.info(stream, consumer)).rejects.toThrow()
     await expect(updater.refresh()).rejects.toThrow()
     expect(updater.inspect().active).toBeUndefined()
@@ -435,6 +474,204 @@ describe('durable JetStream processor administration', () => {
       status: 'created',
       after: { maxAckPending: 11 },
     })
+  })
+
+  it.each(['controller delete', 'external delete'] as const)(
+    'creates a consumer missing after %s from the configured start, not an adopted boundary',
+    async (deletion) => {
+      const { client, consumer, controller, manager, stream, subject } = await fixture(
+        'admin-adopted-delete'
+      )
+      await expect(controller('owned').reconcile()).resolves.toMatchObject({ status: 'created' })
+      const pull = async () => (await client.consumers.get(stream, consumer)).next({ expires: 1_000 })
+      await client.publish(subject, 'one')
+      await (await pull())!.ackAck()
+      const owned = controller('owned', { start: 'new' })
+      await expect(owned.reconcile()).resolves.toMatchObject({ status: 'recreated' })
+      await client.publish(subject, 'two')
+      await (await pull())!.ackAck()
+
+      if (deletion === 'controller delete') {
+        await expect(owned.delete()).resolves.toEqual({ status: 'deleted' })
+      } else {
+        await manager.consumers.delete(stream, consumer)
+      }
+      await expect(owned.reconcile()).resolves.toMatchObject({ status: 'created' })
+      expect((await manager.consumers.info(stream, consumer)).config).toMatchObject({
+        deliver_policy: DeliverPolicy.New,
+      })
+      expect(owned.inspect().desired).not.toHaveProperty('startSequence')
+      await expect(owned.reconcile()).resolves.toMatchObject({ status: 'unchanged' })
+      const three = await client.publish(subject, 'three')
+      expect((await pull())?.seq).toBe(three.seq)
+    }
+  )
+
+  it.each([
+    ['error', false],
+    ['update-editable', false],
+    ['recreate-owned', false],
+    ['error', true],
+    ['update-editable', true],
+    ['recreate-owned', true],
+  ] as const)(
+    'reconnects to a consumer recovered from a boundary without drift (driftPolicy %s, acknowledged %s)',
+    async (driftPolicy, acknowledged) => {
+      const { client, consumer, manager, stream, subject } = await fixture('admin-recovered')
+      const { connections, runtime } = reconnectingRuntime()
+      const received: string[] = []
+      const lease = processJetStream(
+        runtime,
+        {
+          stream,
+          consumer: { mode: 'owned', name: consumer },
+          filter: subject,
+          start: 'all',
+          driftPolicy,
+          recovery: { maxAttempts: 10, delayMs: 10 },
+          codec: natsCodecs.text,
+        },
+        ({ value }) => {
+          received.push(value)
+        }
+      )
+      closeAfterTest.push(() => lease.close().catch(() => undefined))
+      await lease.ready
+      const expected: string[] = []
+      if (acknowledged) {
+        const last = await client.publish(subject, 'one')
+        expected.push('one')
+        await expect.poll(() => received).toEqual(expected)
+        await expect
+          .poll(async () => (await manager.consumers.info(stream, consumer)).ack_floor.stream_seq)
+          .toBe(last.seq)
+      }
+      const waiting = () =>
+        expect
+          .poll(async () => (await manager.consumers.info(stream, consumer)).num_waiting, {
+            timeout: 10_000,
+          })
+          .toBeGreaterThan(0)
+
+      await waiting()
+      await manager.consumers.delete(stream, consumer)
+      await expect.poll(() => lease.inspect().restarts, { timeout: 10_000 }).toBe(1)
+      await expect.poll(() => lease.inspect().phase, { timeout: 10_000 }).toBe('live')
+      const recovered = await manager.consumers.info(stream, consumer)
+      expect(recovered.config.deliver_policy).toBe(
+        acknowledged ? DeliverPolicy.StartSequence : DeliverPolicy.All
+      )
+
+      await waiting()
+      await connections.at(-1)!.close()
+      await expect.poll(() => lease.inspect().restarts, { timeout: 10_000 }).toBe(2)
+      await expect.poll(() => lease.inspect().phase, { timeout: 10_000 }).toBe('live')
+      expect((await manager.consumers.info(stream, consumer)).created).toBe(recovered.created)
+
+      await client.publish(subject, 'two')
+      expected.push('two')
+      await expect.poll(() => received, { timeout: 10_000 }).toEqual(expected)
+      expect(lease.inspect().phase).toBe('live')
+    },
+    30_000
+  )
+
+  it('snapshots administration options and isolates inspection results', async () => {
+    const { consumer, manager, runtime, stream, subject, other } = await fixture('admin-snapshot')
+    const filter = [subject]
+    const metadata: Record<string, string> = { revision: 'one' }
+    const options: JetStreamProcessorAdminOptions = {
+      stream,
+      consumer: { mode: 'ensure', name: consumer },
+      filter,
+      start: 'all',
+      metadata,
+    }
+    const controller = createJetStreamProcessorController(runtime, options)
+    await expect(controller.reconcile()).resolves.toMatchObject({ status: 'created' })
+    const before = await manager.consumers.info(stream, consumer)
+
+    options.maxAckPending = 50
+    options.start = 'new'
+    filter.push(other)
+    metadata.revision = 'two'
+    const inspection = controller.inspect()
+    ;(inspection.desired.filters as string[]).push(other)
+    ;(inspection.active!.metadata as Record<string, string>).revision = 'three'
+
+    await expect(controller.reconcile()).resolves.toMatchObject({ status: 'unchanged' })
+    expect(controller.inspect().desired).toMatchObject({
+      filters: [subject],
+      metadata: { revision: 'one' },
+      deliverPolicy: DeliverPolicy.All,
+    })
+    expect(controller.inspect().desired).not.toHaveProperty('maxAckPending')
+    expect((await manager.consumers.info(stream, consumer)).config).toEqual(before.config)
+  })
+
+  it('reports a memoryStorage: false consumer as unchanged after creating it', async () => {
+    const { controller } = await fixture('admin-file-storage')
+    const ensure = controller('ensure', { memoryStorage: false })
+    await expect(ensure.reconcile()).resolves.toMatchObject({ status: 'created' })
+    await expect(ensure.reconcile()).resolves.toMatchObject({ status: 'unchanged' })
+    expect(ensure.inspect().active).toMatchObject({ memoryStorage: false })
+  })
+
+  it('refuses to recreate an owned consumer whose delivery policy has no safe boundary', async () => {
+    const { client, consumer, controller, manager, stream, subject } = await fixture(
+      'admin-last-policy'
+    )
+    await client.publish(subject, 'retained')
+    await manager.consumers.add(stream, {
+      durable_name: consumer,
+      ack_policy: AckPolicy.Explicit,
+      deliver_policy: DeliverPolicy.Last,
+      filter_subject: subject,
+      metadata: { 'natsail.io/processor-owner': 'natsail' },
+    })
+    const before = await manager.consumers.info(stream, consumer)
+
+    const error = await controller('owned').reconcile().then(
+      () => undefined,
+      (failure: unknown) => failure
+    )
+    expect(error).toBeInstanceOf(JetStreamProcessorConfigurationError)
+    expect(error).toMatchObject({ code: 'reconciliation-rejected' })
+    expect((error as Error).message).not.toContain('start:new')
+    const after = await manager.consumers.info(stream, consumer)
+    expect(after.created).toBe(before.created)
+    expect(after.config.deliver_policy).toBe(DeliverPolicy.Last)
+  })
+
+  it('clears cached state when an owned replacement and its rollback both fail', async () => {
+    const { client, consumer, controller, manager, runtimeConnection, stream, subject } =
+      await fixture('admin-double-failure')
+    await expect(controller('owned').reconcile()).resolves.toMatchObject({ status: 'created' })
+    const pending = await client.publish(subject, 'pending')
+    const recreator = controller('owned', { start: 'new' })
+    await recreator.refresh()
+    const fired = beforeRequest(
+      runtimeConnection,
+      `$JS.API.CONSUMER.CREATE.${stream}.${consumer}`,
+      async () => {
+        throw new Error('injected consumer create failure')
+      },
+      2
+    )
+
+    await expect(recreator.reconcile()).rejects.toBeInstanceOf(AggregateError)
+    expect(fired()).toBe(2)
+    await expect(manager.consumers.info(stream, consumer)).rejects.toThrow()
+    expect(recreator.inspect().active).toBeUndefined()
+    expect(recreator.inspect().state).toBeUndefined()
+
+    // The next reconciliation rebuilds from the deleted consumer's boundary, not a new tail.
+    await expect(recreator.reconcile()).resolves.toMatchObject({
+      status: 'created',
+      deliveryBoundary: 1,
+    })
+    const delivery = await (await client.consumers.get(stream, consumer)).next({ expires: 1_000 })
+    expect(delivery?.seq).toBe(pending.seq)
   })
 
   it('serializes concurrent reconciliations of one controller', async () => {
@@ -451,9 +688,14 @@ describe('durable JetStream processor administration', () => {
       'admin-closed'
     )
     const owned = controller('owned')
-    beforeRequest(runtimeConnection, '.CONSUMER.CREATE.', () => runtime.close())
+    const fired = beforeRequest(
+      runtimeConnection,
+      `$JS.API.CONSUMER.CREATE.${stream}.${consumer}`,
+      () => runtime.close()
+    )
 
     await expect(owned.reconcile()).rejects.toThrow()
+    expect(fired()).toBe(1)
     expect(runtimeConnection.isClosed()).toBe(true)
     await expect(manager.consumers.info(stream, consumer)).rejects.toThrow()
     expect(owned.inspect().active).toBeUndefined()

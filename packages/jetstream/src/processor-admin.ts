@@ -452,7 +452,8 @@ const fields: {
     mutability: 'immutable',
     requested: (options) => options.memoryStorage !== undefined,
     desired: (options) => options.memoryStorage,
-    active: (info) => info.config.mem_storage,
+    // The server omits mem_storage for file-backed consumers.
+    active: (info) => info.config.mem_storage ?? false,
     write: (value, config) => {
       config.mem_storage = value
     },
@@ -693,7 +694,26 @@ function startBoundary(info: ConsumerInfo): number | undefined {
       ? state.delivered.stream
       : undefined
   }
-  return 0
+  return policy === DeliverPolicy.All ? 0 : undefined
+}
+
+/** The boundary implied by the configured start, when the start itself fixes one. */
+function configuredBoundary(start: JetStreamProcessorStart): number | undefined {
+  return start === 'all' ? 0 : start === 'new' ? undefined : start.after
+}
+
+function snapshotAdminOptions(
+  options: JetStreamProcessorAdminOptions
+): JetStreamProcessorAdminOptions {
+  const { start, filter, backoffMs, metadata } = options
+  return {
+    ...options,
+    consumer: { ...options.consumer },
+    filter: typeof filter === 'string' ? filter : [...filter],
+    start: typeof start === 'object' && start !== null ? { ...start } : start,
+    ...(backoffMs === undefined ? {} : { backoffMs: [...backoffMs] }),
+    ...(metadata === undefined ? {} : { metadata: { ...metadata } }),
+  }
 }
 
 class ProcessorController implements JetStreamProcessorController {
@@ -705,6 +725,8 @@ class ProcessorController implements JetStreamProcessorController {
   private lastReconciliation?: JetStreamProcessorReconciliationResult
   private startAdopted = false
   private desired: JetStreamProcessorNormalizedConfig
+  /** Boundary of an owned consumer this controller deleted but could not replace. */
+  private replacementBoundary: number | undefined
 
   constructor(
     private readonly runtime: NatsRuntime,
@@ -715,7 +737,7 @@ class ProcessorController implements JetStreamProcessorController {
   }
 
   inspect(): JetStreamProcessorReconciliationInspection {
-    return {
+    return structuredClone({
       stream: this.options.stream,
       consumer: {
         name: this.options.consumer.name,
@@ -728,7 +750,7 @@ class ProcessorController implements JetStreamProcessorController {
       ...(this.lastReconciliation === undefined
         ? {}
         : { lastReconciliation: this.lastReconciliation }),
-    }
+    })
   }
 
   refresh(): Promise<JetStreamProcessorReconciliationInspection> {
@@ -744,7 +766,7 @@ class ProcessorController implements JetStreamProcessorController {
       const consumers = await this.consumers()
       const result = await this.reconcileWith(consumers)
       this.lastReconciliation = result
-      return result
+      return structuredClone(result)
     })
   }
 
@@ -812,6 +834,7 @@ class ProcessorController implements JetStreamProcessorController {
       }
       this.active = undefined
       this.state = undefined
+      this.adoptStart(undefined)
       return { status: 'deleted' }
     })
   }
@@ -860,9 +883,29 @@ class ProcessorController implements JetStreamProcessorController {
     return info
   }
 
-  private adoptStart(start: JetStreamProcessorStart): void {
-    this.startAdopted = true
-    this.desired = normalizeJetStreamProcessorDesired(this.options, start)
+  /** Adopts a start that differs from the configured one, or returns to the configured start. */
+  private adoptStart(start: JetStreamProcessorStart | undefined): void {
+    this.startAdopted = start !== undefined
+    this.desired = normalizeJetStreamProcessorDesired(this.options, start ?? this.options.start)
+  }
+
+  private adoptRecoveredStart(info: ConsumerInfo): void {
+    if (
+      !this.startAdopted &&
+      this.options.consumer.mode === 'owned' &&
+      info.config.deliver_policy === DeliverPolicy.StartSequence
+    ) {
+      // NATSail recreates owned consumers from a safe boundary: a start:new consumer at any
+      // boundary, and a recovering processor at or before its own recovery boundary.
+      const boundary = startBoundary(info)
+      const resumeAfter = this.context.resumeAfter
+      if (
+        boundary !== undefined &&
+        (this.options.start === 'new' || (resumeAfter !== undefined && boundary <= resumeAfter))
+      ) {
+        this.adoptStart({ after: boundary })
+      }
+    }
   }
 
   private isOwned(info: ConsumerInfo): boolean {
@@ -901,14 +944,19 @@ class ProcessorController implements JetStreamProcessorController {
       if (this.options.consumer.mode === 'bind') {
         return this.rejected(policy, 'missing', [], ['durableName'])
       }
-      const boundary = this.options.consumer.mode === 'owned' ? this.context.resumeAfter : undefined
+      const boundary =
+        this.options.consumer.mode === 'owned'
+          ? (this.replacementBoundary ?? this.context.resumeAfter)
+          : undefined
       const deliveryBoundary = boundary === undefined ? undefined : deliverySequenceAfter(boundary)
-      const desired =
-        boundary === undefined
-          ? this.desired
-          : normalizeJetStreamProcessorDesired(this.options, { after: boundary })
-      await consumers.add(this.options.stream, jetStreamProcessorConsumerConfig(desired))
-      if (boundary !== undefined) this.adoptStart({ after: boundary })
+      // A boundary at the configured start recreates the configured consumer, not a StartSequence one.
+      this.adoptStart(
+        boundary === undefined || boundary === configuredBoundary(this.options.start)
+          ? undefined
+          : { after: boundary }
+      )
+      await consumers.add(this.options.stream, jetStreamProcessorConsumerConfig(this.desired))
+      this.replacementBoundary = undefined
       const afterInfo = await this.read(consumers)
       return {
         status: 'created',
@@ -924,16 +972,7 @@ class ProcessorController implements JetStreamProcessorController {
     if (this.options.consumer.mode === 'owned' && !this.isOwned(beforeInfo)) {
       return this.rejected(policy, 'ownership', [], [], before)
     }
-    if (
-      !this.startAdopted &&
-      this.options.consumer.mode === 'owned' &&
-      this.options.start === 'new' &&
-      before.deliverPolicy === DeliverPolicy.StartSequence
-    ) {
-      // Owned start:new consumers recreated by NATSail retain the explicit safe boundary.
-      const boundary = startBoundary(beforeInfo)
-      if (boundary !== undefined) this.adoptStart({ after: boundary })
-    }
+    this.adoptRecoveredStart(beforeInfo)
     const drift = classifyJetStreamProcessorDrift(this.options, this.desired, before)
     if (drift.editable.length === 0 && drift.immutable.length === 0) {
       return {
@@ -958,7 +997,7 @@ class ProcessorController implements JetStreamProcessorController {
       if (boundary === undefined) {
         throw new JetStreamProcessorConfigurationError(
           'reconciliation-rejected',
-          'The unacknowledged start:new creation boundary is unavailable; refusing unsafe recreation'
+          'The JetStream consumer has no safe recovery boundary; refusing unsafe recreation'
         )
       }
       const deliveryBoundary = deliverySequenceAfter(boundary)
@@ -978,6 +1017,9 @@ class ProcessorController implements JetStreamProcessorController {
             rollbackConfigAtBoundary(beforeInfo.config, boundary)
           )
         } catch (rollbackError) {
+          this.active = undefined
+          this.state = undefined
+          this.replacementBoundary = boundary
           throw new AggregateError(
             [error, rollbackError],
             'JetStream consumer recreation and safe rollback both failed'
@@ -1033,8 +1075,9 @@ export function createJetStreamProcessorController(
   runtime: NatsRuntime,
   options: JetStreamProcessorAdminOptions
 ): JetStreamProcessorController {
-  validateJetStreamProcessorAdminOptions(options)
-  return new ProcessorController(runtime, options, {})
+  const snapshot = snapshotAdminOptions(options)
+  validateJetStreamProcessorAdminOptions(snapshot)
+  return new ProcessorController(runtime, snapshot, {})
 }
 
 /** @internal Recovery-only factory. The public controller cannot claim a missing boundary. */
@@ -1043,6 +1086,11 @@ export function createJetStreamProcessorControllerForRecovery(
   options: JetStreamProcessorAdminOptions,
   resumeAfter: number | undefined
 ): JetStreamProcessorController {
-  validateJetStreamProcessorAdminOptions(options)
-  return new ProcessorController(runtime, options, resumeAfter === undefined ? {} : { resumeAfter })
+  const snapshot = snapshotAdminOptions(options)
+  validateJetStreamProcessorAdminOptions(snapshot)
+  return new ProcessorController(
+    runtime,
+    snapshot,
+    resumeAfter === undefined ? {} : { resumeAfter }
+  )
 }

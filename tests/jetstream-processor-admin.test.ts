@@ -11,7 +11,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   createJetStreamProcessorController,
   type JetStreamProcessorAdminOptions,
-  type JetStreamProcessorController,
 } from '@natsail/jetstream'
 
 import { fakeConnectionRuntime } from './fixtures/fakes'
@@ -93,9 +92,7 @@ describe('JetStream processor administration', () => {
     mocks.manager.mockReset().mockImplementation(() => ({ consumers: mocks }))
   })
 
-  it.each<
-    [object, string, ((controller: JetStreamProcessorController) => Promise<unknown>)?]
-  >([
+  it.each([
     [{ backoffMs: [] }, 'backoffMs'],
     [{ backoffMs: [100, 50] }, 'ordered'],
     [{ backoffMs: [100], ackWaitMs: 50 }, 'first backoffMs'],
@@ -108,15 +105,18 @@ describe('JetStream processor administration', () => {
     [{ consumer: { mode: 'adopt', name: 'processor' } }, 'consumer.mode'],
     [{ start: { after: -1 } }, 'start.after'],
     [{ start: { after: Number.MAX_SAFE_INTEGER } }, 'room for the next sequence'],
-    [{}, 'pause date must be in the future', (controller) => controller.pause(new Date(0))],
-  ])('rejects invalid administration input %#', async (patch, message, operate) => {
-    await expect(async () => {
-      const controller = createJetStreamProcessorController(fakeConnectionRuntime(), {
+  ] as const)('rejects invalid administration options synchronously %#', (patch, message) => {
+    expect(() =>
+      createJetStreamProcessorController(fakeConnectionRuntime(), {
         ...baseOptions,
         ...patch,
       } as JetStreamProcessorAdminOptions)
-      await operate?.(controller)
-    }).rejects.toThrow(message)
+    ).toThrow(message)
+  })
+
+  it('rejects a past pause deadline without contacting the server', async () => {
+    const controller = createJetStreamProcessorController(fakeConnectionRuntime(), baseOptions)
+    await expect(controller.pause(new Date(0))).rejects.toThrow('pause date must be in the future')
     expect(mocks.pause).not.toHaveBeenCalled()
   })
 
