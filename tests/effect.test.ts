@@ -5,12 +5,12 @@ import { describe, expect, vi } from 'vitest'
 
 import type {
   CoreRequestOptions,
+  CoreSubscriptionLease,
   CoreSubscriptionOptions,
   MessageHandler,
   NatsRuntime,
   NatsailTelemetryEvent,
   RuntimeResource,
-  SubscriptionLease,
 } from '@natsail/core'
 import { createNatsailTelemetryReporter, NATS_RUNTIME_ADAPTER } from '@natsail/core'
 import {
@@ -64,10 +64,11 @@ function controllableSubscription<T>(
     if (drainOnClose) await Promise.allSettled(inFlight)
     closeSubscription()
   })
-  const lease: SubscriptionLease = {
+  const lease: CoreSubscriptionLease = {
     ready: Promise.resolve(),
     closed,
     close,
+    inspect: () => ({ pending: 0, dropped: 0 }),
   }
   const subscribe = vi.fn((_options: CoreSubscriptionOptions<T>, next: MessageHandler<T>) => {
     handler = next

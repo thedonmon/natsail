@@ -6,7 +6,7 @@ This document describes where NATSail starts and stops. It also explains which d
 
 Core NATS delivers live messages. It does not replay messages that arrive while a subscriber is offline.
 
-The runtime uses one connection for Core subscriptions, publish, and request/reply. Each subscription handler runs serially.
+The runtime uses one connection for Core subscriptions, publish, and request/reply. Each subscription handler runs serially. `runtime.subscribe()` returns a `CoreSubscriptionLease` whose `inspect()` method reports `{ pending, dropped }`. When `maxPending` is set, unread deliveries are buffered in a fixed-capacity ring buffer with `overflow: 'close'` (default, failing `closed` with `NatsSubscriptionOverflowError`) or `overflow: 'drop-oldest'` (keeping the newest `maxPending` messages). Both emit `'core-subscription-overflow'` diagnostics and `'natsail.buffer.signals'` telemetry.
 
 `runtime.request()` supports a payload codec, timeout, headers, and an abort signal. NATSail never retries an ambiguous request after it can reach a responder.
 
@@ -104,7 +104,7 @@ Call `runtime.reconnect()` after an authenticator receives new credentials. It c
 
 Runtime event iterators have a bounded oldest-drop queue (256 events by default), with an explicit overflow diagnostic. Runtime shutdown has a 30-second default grace period and reports unfinished work when it expires. These are independent of JetStream pull capacity; see the [shutdown contract](./PRODUCTION.md#runtime-shutdown-and-observation).
 
-The JetStream adapter bounds each nats.js pull loop to 32 buffered messages by default. Set `maxBufferedMessages` to change this bound.
+The JetStream adapter bounds each nats.js pull loop to 32 buffered messages by default. Set `maxBufferedMessages` to change this bound. Bounded Core subscriptions reserve `maxPending` against the same runtime `limits.maxBufferedMessages` budget and release it when the lease settles.
 
 Set `maxBufferedBytes` to use a byte limit. A consumer cannot use message and byte limits at the same time.
 
