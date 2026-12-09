@@ -1,7 +1,7 @@
 import type { Consumer, ConsumerMessages, JsMsg } from '@nats-io/jetstream'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { natsCodecs, NatsRuntimeLimitError } from '@natsail/core'
+import { natsCodecs, NatsRuntimeLimitError, type NatsailTelemetryEvent } from '@natsail/core'
 import {
   createReducingJetStreamSessionSource,
   defineReducingJetStreamSession,
@@ -549,6 +549,31 @@ describe('defineReducingJetStreamSession', () => {
     expect(new Set(notified)).toEqual(new Set(['replaying', 'live']))
     expect(notified.length).toBeLessThanOrEqual(4)
     await lease.close()
+    await active.close()
+  })
+
+  it('saves the replay cursor once per batch, not once per message', async () => {
+    const controlled = controlledMessages()
+    for (let sequence = 1; sequence <= 500; sequence += 1) controlled.push(sequence)
+    arrangeConsumer(controlled, 500)
+    const events: NatsailTelemetryEvent[] = []
+    const active = fakeConnectionRuntime({ telemetry: { record: (event) => events.push(event) } })
+    const lease = createReducingJetStreamSessionSource(
+      active,
+      { ...streamOptions, batchPolicy: { maxItems: 100 } },
+      reducer
+    )(async () => undefined)
+
+    await lease.caughtUp
+    await lease.close()
+
+    const saves = events.filter(
+      (event) =>
+        event.name === 'natsail.checkpoint.operation.duration' &&
+        event.attributes?.operation === 'save'
+    )
+    expect(saves.length).toBeGreaterThan(0)
+    expect(saves.length).toBeLessThanOrEqual(500 / 100)
     await active.close()
   })
 

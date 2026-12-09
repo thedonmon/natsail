@@ -691,7 +691,8 @@ async function observeConsumerStatus(
   runtime: NatsRuntime,
   messages: ConsumerMessages,
   options: JetStreamConsumerDiagnosticOptions & { readonly consumer?: { readonly name: string } },
-  onConsumerDeleted?: () => Promise<void>
+  onConsumerLost?: () => Promise<void>,
+  lostOn: readonly ConsumerNotification['type'][] = ['consumer_deleted']
 ): Promise<void> {
   const adapter = runtime[NATS_RUNTIME_ADAPTER]
   try {
@@ -699,8 +700,8 @@ async function observeConsumerStatus(
       reportConsumerBufferSignal(adapter.telemetry, notification)
       const diagnostic = consumerDiagnostic(notification, options)
       if (diagnostic) adapter.reportDiagnostic(diagnostic)
-      if (notification.type === 'consumer_deleted' && onConsumerDeleted) {
-        await onConsumerDeleted()
+      if (onConsumerLost && lostOn.includes(notification.type)) {
+        await onConsumerLost()
         return
       }
     }
@@ -816,12 +817,15 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
   private readonly telemetry: NatsailTelemetryReporter
   private readonly replayStartedAt: number
   private batchSettlement = Promise.resolve()
+  private statusFailure?: Error
 
   constructor(
     private readonly runtime: NatsRuntime,
     private readonly options: JetStreamSubscriptionOptions<T>,
     private readonly handler: JetStreamHandler<T>,
-    private readonly batchControl?: JetStreamBatchHandlerControl
+    private readonly batchControl?: JetStreamBatchHandlerControl,
+    /** Fails the attempt on a lost consumer instead of waiting for the SDK's heartbeat reset. */
+    private readonly recovered = false
   ) {
     this.telemetry = runtime[NATS_RUNTIME_ADAPTER].telemetry
     this.replayStartedAt = this.telemetry.enabled ? this.telemetry.now() : 0
@@ -966,7 +970,23 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
         this.resolveReady()
         return
       }
-      void observeConsumerStatus(runtime, this.messages, this.options)
+      const messages = this.messages
+      void observeConsumerStatus(
+        runtime,
+        messages,
+        this.options,
+        this.recovered
+          ? async () => {
+              if (this.closeRequested) return
+              this.statusFailure = new Error(
+                `The ordered JetStream consumer on ${this.options.stream} was deleted`
+              )
+              await messages.close().catch(() => undefined)
+            }
+          : undefined,
+        // A pull to a deleted ordered consumer answers 503, not 409.
+        ['consumer_deleted', 'no_responders']
+      )
       abort = () => {
         void this.close().catch(() => undefined)
       }
@@ -1109,6 +1129,7 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
       if (messageError) {
         throw messageError
       }
+      if (this.statusFailure) throw this.statusFailure
     } catch (error) {
       failure = { error }
       this.batchControl?.cancel()
@@ -2147,7 +2168,7 @@ export function createJetStreamSessionSource<T>(
           runtime,
           effectiveOptions,
           recovery,
-          () => new JetStreamSubscription(runtime, effectiveOptions, accept)
+          () => new JetStreamSubscription(runtime, effectiveOptions, accept, undefined, true)
         )
       : consumeJetStream(runtime, effectiveOptions, accept)
 }
@@ -2308,7 +2329,7 @@ export function createReducingJetStreamSessionSource<Value, State>(
         settled: () => batcher.settled(),
         cancel: () => batcher.cancel(),
       }
-      return new JetStreamSubscription(runtime, effectiveOptions, handle, control)
+      return new JetStreamSubscription(runtime, effectiveOptions, handle, control, true)
     }
     const lease = recoverJetStream(runtime, effectiveOptions, recovery, open)
     // Publish only once validation and the runtime reservation succeeded.

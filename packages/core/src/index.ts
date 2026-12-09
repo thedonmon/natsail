@@ -905,7 +905,8 @@ function rejectWhenAborted<T>(
 
 type RuntimeEventSubscriber = {
   readonly queue: NatsRuntimeEvent[]
-  waiting: Deferred<IteratorResult<NatsRuntimeEvent, undefined>> | undefined
+  /** Pending `next()` calls, resolved in call order. Non-empty only while the queue is empty. */
+  readonly waiting: Deferred<IteratorResult<NatsRuntimeEvent, undefined>>[]
   closed: boolean
   dropped: number
 }
@@ -916,7 +917,7 @@ class RuntimeEventStream implements AsyncIterable<NatsRuntimeEvent> {
   [Symbol.asyncIterator](): AsyncIterator<NatsRuntimeEvent> {
     const subscriber: RuntimeEventSubscriber = {
       queue: [this.currentStatus],
-      waiting: undefined,
+      waiting: [],
       closed: this.closed,
       dropped: 0,
     }
@@ -952,7 +953,7 @@ class RuntimeEventStream implements AsyncIterable<NatsRuntimeEvent> {
         }
 
         const waiting = deferred<IteratorResult<NatsRuntimeEvent, undefined>>()
-        subscriber.waiting = waiting
+        subscriber.waiting.push(waiting)
         return waiting.promise
       },
       return: async () => {
@@ -995,6 +996,9 @@ class RuntimeEventStream implements AsyncIterable<NatsRuntimeEvent> {
       this.closed = true
       for (const subscriber of this.subscribers) {
         subscriber.closed = true
+        for (const waiting of subscriber.waiting.splice(0)) {
+          waiting.resolve({ done: true, value: undefined })
+        }
       }
       this.subscribers.clear()
     }
@@ -1008,9 +1012,9 @@ class RuntimeEventStream implements AsyncIterable<NatsRuntimeEvent> {
     if (this.closed) return
 
     for (const subscriber of this.subscribers) {
-      if (subscriber.waiting) {
-        subscriber.waiting.resolve({ done: false, value: event })
-        subscriber.waiting = undefined
+      const waiting = subscriber.waiting.shift()
+      if (waiting) {
+        waiting.resolve({ done: false, value: event })
       } else {
         if (subscriber.queue.length === this.capacity) {
           subscriber.queue.shift()
@@ -1026,8 +1030,9 @@ class RuntimeEventStream implements AsyncIterable<NatsRuntimeEvent> {
     subscriber.queue.length = 0
     subscriber.dropped = 0
     this.subscribers.delete(subscriber)
-    subscriber.waiting?.resolve({ done: true, value: undefined })
-    subscriber.waiting = undefined
+    for (const waiting of subscriber.waiting.splice(0)) {
+      waiting.resolve({ done: true, value: undefined })
+    }
   }
 }
 

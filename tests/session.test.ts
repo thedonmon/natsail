@@ -9,7 +9,7 @@ import {
   type SessionRegistryEvent,
 } from '@natsail/session'
 
-import { controllableSource } from './fixtures/fakes'
+import { controllableSource, settledWithin } from './fixtures/fakes'
 
 function controllableLease(): {
   lease: SubscriptionLease
@@ -516,6 +516,69 @@ describe('session registry events', () => {
         ]),
       ])
       await unread.return?.()
+      await registry.close()
+    }
+  )
+
+  it('moves a merged update to the newest slot so overflow evicts older events first', async () => {
+    const registry = createSessionRegistry({ maxBufferedEvents: 3 })
+    const unread = registry.events[Symbol.asyncIterator]()
+    const connecting = new Promise<void>(() => undefined)
+    const neverReady = () => ({
+      ready: connecting,
+      closed: connecting,
+      close: async () => undefined,
+    })
+    const controlled = controllableSource<string>()
+    const handle = registry.acquire('conversation:a', controlled.source)
+    await handle.ready
+    registry.acquire('conversation:b', neverReady)
+    await controlled.deliver('latest')
+    registry.acquire('conversation:c', neverReady)
+
+    const read: SessionRegistryEvent[] = []
+    for (let index = 0; index < 4; index += 1) read.push((await unread.next()).value!)
+
+    // Without the move, the merged update would keep its first slot and be evicted.
+    expect(read).toEqual([
+      expect.objectContaining({ type: 'overflow', dropped: 4 }),
+      expect.objectContaining({ type: 'updated', key: 'conversation:a', valueRevision: 1 }),
+      expect.objectContaining({ type: 'opened', key: 'conversation:c' }),
+      expect.objectContaining({ type: 'retained', key: 'conversation:c' }),
+    ])
+    await unread.return?.()
+    await registry.close()
+  })
+
+  it.each(['return', 'registry close'] as const)(
+    'resolves concurrent next() calls in call order and ends pending calls on %s',
+    async (end) => {
+      const registry = createSessionRegistry()
+      const events = registry.events[Symbol.asyncIterator]()
+      const first = events.next()
+      const second = events.next()
+      const connecting = new Promise<void>(() => undefined)
+      registry.acquire('conversation:waiters', () => ({
+        ready: connecting,
+        closed: connecting,
+        close: async () => undefined,
+      }))
+      expect(await settledWithin([first, second])).toEqual([
+        { done: false, value: expect.objectContaining({ type: 'opened' }) },
+        { done: false, value: expect.objectContaining({ type: 'retained' }) },
+      ])
+
+      const pending = Array.from({ length: 4 }, () => events.next())
+      if (end === 'return') await events.return?.()
+      else await registry.close()
+
+      const results = await settledWithin(pending)
+      expect(results.at(-1)).toEqual({ done: true, value: undefined })
+      if (end === 'registry close') {
+        expect(results.filter((result) => !result.done).at(-1)).toMatchObject({
+          value: { type: 'closed' },
+        })
+      }
       await registry.close()
     }
   )
