@@ -65,7 +65,15 @@ The same `codec` option works with `processJetStream()`. Supply any `NatsPayload
 
 Existing consumers are reconciled through one ownership-aware implementation. `bind` is inspect-only. `ensure` updates editable drift by default but rejects immutable drift without applying a partial update. `owned` may recreate only its own consumer when immutable drift is present. Override those defaults with `driftPolicy: 'error' | 'update-editable' | 'recreate-owned'`; invalid mode/policy combinations fail synchronously.
 
-Editable fields are filters, acknowledgement wait/backoff, maximum deliveries, maximum pending acknowledgements, metadata, acknowledgement sampling, and replicas. Durable identity, pull/push kind, acknowledgement policy, delivery/start policy, replay policy, and memory/file consumer storage are immutable. Optional fields participate in drift checks only when supplied. A rejection is a discriminated reconciliation result in the controller API and a `JetStreamProcessorReconciliationError` (also a `JetStreamProcessorConfigurationError`) when processor startup cannot honor the contract.
+Editable fields are filters, acknowledgement wait/backoff, maximum deliveries, maximum pending acknowledgements, metadata, acknowledgement sampling, and replicas. Durable identity, pull/push kind, acknowledgement policy, delivery/start policy, replay policy, and memory/file consumer storage are immutable. Optional fields participate in drift checks only when supplied. A rejection is a discriminated reconciliation result in the controller API and a `JetStreamProcessorReconciliationError` (also a `JetStreamProcessorConfigurationError`) when processor startup cannot honor the contract. The error's `result` is that same rejected result, so read `error.result.reason`, `editableDrift`, and `immutableDrift` to see what differed. Its `code` is only `consumer-missing`, `ownership-required`, or `reconciliation-rejected`; there is no code per field.
+
+```ts
+lease.closed.catch((error) => {
+  if (error instanceof JetStreamProcessorReconciliationError) {
+    console.error(error.result.reason, error.result.immutableDrift, error.result.editableDrift)
+  }
+})
+```
 
 Use `createJetStreamProcessorController(runtime, options)` for administration without starting a handler loop. Its cached `inspect()` is synchronous; `refresh()` reads authoritative state. `reconcile()`, `pause(futureDate)`, `resume()`, and `delete()` are serialized. A bound controller rejects pause, resume, and delete, and the delete guard checks ownership at runtime. Reconciliation returns `unchanged`, `created`, `updated`, `recreated`, or `rejected`, including editable/immutable drift plus normalized before/after state. A recreation reports the first eligible `deliveryBoundary` sequence.
 

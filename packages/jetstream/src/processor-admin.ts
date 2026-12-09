@@ -6,7 +6,6 @@ import {
   type ConsumerAPI,
   type ConsumerConfig,
   type ConsumerInfo,
-  type ConsumerUpdateConfig,
 } from '@nats-io/jetstream'
 
 import { type NatsConnection, type NatsRuntime } from '@natsail/core'
@@ -132,14 +131,6 @@ export type JetStreamProcessorReconciliationResult =
     })
 
 export type JetStreamProcessorConfigurationErrorCode =
-  | 'ack-policy'
-  | 'push-consumer'
-  | 'filter-mismatch'
-  | 'start-mismatch'
-  | 'ack-wait-mismatch'
-  | 'max-deliver-mismatch'
-  | 'max-ack-pending-mismatch'
-  | 'replay-policy-mismatch'
   | 'consumer-missing'
   | 'reconciliation-rejected'
   | 'ownership-required'
@@ -161,31 +152,12 @@ export class JetStreamProcessorReconciliationError extends JetStreamProcessorCon
   constructor(
     readonly result: Extract<JetStreamProcessorReconciliationResult, { status: 'rejected' }>
   ) {
-    const field = result.immutableDrift[0] ?? result.editableDrift[0]
-    const compatibilityCode: JetStreamProcessorConfigurationErrorCode =
-      field === 'ackPolicy'
-        ? 'ack-policy'
-        : field === 'deliveryKind'
-          ? 'push-consumer'
-          : field === 'filters'
-            ? 'filter-mismatch'
-            : field === 'deliverPolicy' || field === 'startSequence'
-              ? 'start-mismatch'
-              : field === 'ackWaitMs' || field === 'backoffMs'
-                ? 'ack-wait-mismatch'
-                : field === 'maxDeliver'
-                  ? 'max-deliver-mismatch'
-                  : field === 'maxAckPending'
-                    ? 'max-ack-pending-mismatch'
-                    : field === 'replayPolicy'
-                      ? 'replay-policy-mismatch'
-                      : result.reason === 'missing'
-                        ? 'consumer-missing'
-                        : result.reason === 'ownership'
-                          ? 'ownership-required'
-                          : 'reconciliation-rejected'
     super(
-      compatibilityCode,
+      result.reason === 'missing'
+        ? 'consumer-missing'
+        : result.reason === 'ownership'
+          ? 'ownership-required'
+          : 'reconciliation-rejected',
       result.reason === 'missing'
         ? 'The requested JetStream processor consumer does not exist'
         : result.reason === 'ownership'
@@ -227,26 +199,6 @@ interface JetStreamProcessorReconcileContext {
   /** Safe local acknowledgement boundary used when a deleted owned consumer must be recreated. */
   resumeAfter?: number
 }
-
-const editableOrder: readonly JetStreamProcessorEditableField[] = [
-  'filters',
-  'ackWaitMs',
-  'backoffMs',
-  'maxDeliver',
-  'maxAckPending',
-  'metadata',
-  'ackSamplePercent',
-  'replicas',
-]
-const immutableOrder: readonly JetStreamProcessorImmutableField[] = [
-  'durableName',
-  'deliveryKind',
-  'ackPolicy',
-  'deliverPolicy',
-  'startSequence',
-  'replayPolicy',
-  'memoryStorage',
-]
 
 function millisecondsToNanos(value: number): number {
   const nanos = value * 1_000_000
@@ -419,71 +371,208 @@ export function validateJetStreamProcessorAdminOptions(
   }
 }
 
-function normalizeJetStreamProcessorDesired(
-  options: JetStreamProcessorAdminOptions,
-  start: JetStreamProcessorStart = options.start
-): JetStreamProcessorNormalizedConfig {
-  const backoffMs = options.backoffMs === undefined ? undefined : [...options.backoffMs]
-  const metadata =
-    options.consumer.mode === 'owned'
-      ? normalizedMetadata({ ...options.metadata, [ownedMetadataKey]: ownedMetadataValue })
-      : normalizedMetadata(options.metadata)
-  return {
-    durableName: options.consumer.name,
-    deliveryKind: 'pull',
-    ackPolicy: AckPolicy.Explicit,
-    deliverPolicy:
+type JetStreamProcessorField = JetStreamProcessorEditableField | JetStreamProcessorImmutableField
+
+interface ConsumerFieldSpec<V> {
+  readonly mutability: 'editable' | 'immutable'
+  /** Whether drift is checked; optional fields count only when the caller supplies them. */
+  requested(options: JetStreamProcessorAdminOptions): boolean
+  desired(options: JetStreamProcessorAdminOptions, start: JetStreamProcessorStart): V | undefined
+  active(info: ConsumerInfo): V | undefined
+  write(value: V, config: Partial<ConsumerConfig>): void
+}
+
+const always = (): boolean => true
+
+const fields: {
+  readonly [F in JetStreamProcessorField]: ConsumerFieldSpec<
+    NonNullable<JetStreamProcessorNormalizedConfig[F]>
+  > & {
+    readonly mutability: F extends JetStreamProcessorEditableField ? 'editable' : 'immutable'
+  }
+} = {
+  durableName: {
+    mutability: 'immutable',
+    requested: always,
+    desired: (options) => options.consumer.name,
+    active: (info) => info.config.durable_name ?? info.config.name ?? info.name,
+    write: (value, config) => {
+      config.durable_name = value
+    },
+  },
+  deliveryKind: {
+    mutability: 'immutable',
+    requested: always,
+    desired: () => 'pull',
+    active: (info) => (info.config.deliver_subject ? 'push' : 'pull'),
+    write: () => undefined,
+  },
+  ackPolicy: {
+    mutability: 'immutable',
+    requested: always,
+    desired: () => AckPolicy.Explicit,
+    active: (info) => info.config.ack_policy,
+    write: (value, config) => {
+      config.ack_policy = value as AckPolicy
+    },
+  },
+  deliverPolicy: {
+    mutability: 'immutable',
+    requested: always,
+    desired: (_options, start) =>
       start === 'all'
         ? DeliverPolicy.All
         : start === 'new'
           ? DeliverPolicy.New
           : DeliverPolicy.StartSequence,
-    ...(typeof start === 'object' ? { startSequence: start.after + 1 } : {}),
-    replayPolicy: options.replayPolicy ?? ReplayPolicy.Instant,
-    filters: normalizedFilters(options.filter),
-    ...((options.ackWaitMs ?? backoffMs?.[0]) === undefined
-      ? {}
-      : { ackWaitMs: options.ackWaitMs ?? backoffMs![0] }),
-    ...(backoffMs === undefined ? {} : { backoffMs }),
-    ...(options.maxDeliver === undefined ? {} : { maxDeliver: options.maxDeliver }),
-    ...(options.maxAckPending === undefined ? {} : { maxAckPending: options.maxAckPending }),
-    ...(metadata === undefined ? {} : { metadata }),
-    ...(options.ackSamplePercent === undefined
-      ? {}
-      : { ackSamplePercent: options.ackSamplePercent }),
-    ...(options.replicas === undefined ? {} : { replicas: options.replicas }),
-    ...(options.memoryStorage === undefined ? {} : { memoryStorage: options.memoryStorage }),
+    active: (info) => info.config.deliver_policy,
+    write: (value, config) => {
+      config.deliver_policy = value as DeliverPolicy
+    },
+  },
+  startSequence: {
+    mutability: 'immutable',
+    requested: always,
+    desired: (_options, start) => (typeof start === 'object' ? start.after + 1 : undefined),
+    active: (info) => info.config.opt_start_seq,
+    write: (value, config) => {
+      config.opt_start_seq = value
+    },
+  },
+  replayPolicy: {
+    mutability: 'immutable',
+    requested: (options) => options.replayPolicy !== undefined,
+    desired: (options) => options.replayPolicy ?? ReplayPolicy.Instant,
+    active: (info) => info.config.replay_policy,
+    write: (value, config) => {
+      config.replay_policy = value as ReplayPolicy
+    },
+  },
+  memoryStorage: {
+    mutability: 'immutable',
+    requested: (options) => options.memoryStorage !== undefined,
+    desired: (options) => options.memoryStorage,
+    active: (info) => info.config.mem_storage,
+    write: (value, config) => {
+      config.mem_storage = value
+    },
+  },
+  filters: {
+    mutability: 'editable',
+    requested: always,
+    desired: (options) => normalizedFilters(options.filter),
+    active: (info) =>
+      [
+        ...(info.config.filter_subject ? [info.config.filter_subject] : []),
+        ...(info.config.filter_subjects ?? []),
+      ].sort(),
+    write: (value, config) => {
+      if (value.length === 1) config.filter_subject = value[0]!
+      else config.filter_subjects = [...value]
+    },
+  },
+  ackWaitMs: {
+    mutability: 'editable',
+    requested: (options) => options.ackWaitMs !== undefined || options.backoffMs !== undefined,
+    desired: (options) => options.ackWaitMs ?? options.backoffMs?.[0],
+    active: (info) => nanosToMilliseconds(info.config.ack_wait),
+    write: (value, config) => {
+      config.ack_wait = millisecondsToNanos(value)
+    },
+  },
+  backoffMs: {
+    mutability: 'editable',
+    requested: (options) => options.backoffMs !== undefined,
+    desired: (options) => (options.backoffMs === undefined ? undefined : [...options.backoffMs]),
+    active: (info) => info.config.backoff?.map((delay) => nanosToMilliseconds(delay)!),
+    write: (value, config) => {
+      config.backoff = value.map(millisecondsToNanos)
+    },
+  },
+  maxDeliver: {
+    mutability: 'editable',
+    requested: (options) => options.maxDeliver !== undefined,
+    desired: (options) => options.maxDeliver,
+    active: (info) => info.config.max_deliver,
+    write: (value, config) => {
+      config.max_deliver = value
+    },
+  },
+  maxAckPending: {
+    mutability: 'editable',
+    requested: (options) => options.maxAckPending !== undefined,
+    desired: (options) => options.maxAckPending,
+    active: (info) => info.config.max_ack_pending,
+    write: (value, config) => {
+      config.max_ack_pending = value
+    },
+  },
+  metadata: {
+    mutability: 'editable',
+    requested: (options) => options.metadata !== undefined || options.consumer.mode === 'owned',
+    desired: (options) =>
+      options.consumer.mode === 'owned'
+        ? normalizedMetadata({ ...options.metadata, [ownedMetadataKey]: ownedMetadataValue })
+        : normalizedMetadata(options.metadata),
+    active: (info) => normalizedMetadata(info.config.metadata),
+    write: (value, config) => {
+      config.metadata = { ...value }
+    },
+  },
+  ackSamplePercent: {
+    mutability: 'editable',
+    requested: (options) => options.ackSamplePercent !== undefined,
+    desired: (options) => options.ackSamplePercent,
+    active: (info) => {
+      const sample = info.config.sample_freq?.replace('%', '')
+      const parsed = sample === undefined ? undefined : Number(sample)
+      return parsed === undefined || Number.isNaN(parsed) ? undefined : parsed
+    },
+    write: (value, config) => {
+      config.sample_freq = `${value}%`
+    },
+  },
+  replicas: {
+    mutability: 'editable',
+    requested: (options) => options.replicas !== undefined,
+    desired: (options) => options.replicas,
+    active: (info) => info.config.num_replicas,
+    write: (value, config) => {
+      config.num_replicas = value
+    },
+  },
+}
+
+const fieldNames = Object.keys(fields) as readonly JetStreamProcessorField[]
+
+function isEditable(field: JetStreamProcessorField): field is JetStreamProcessorEditableField {
+  return fields[field].mutability === 'editable'
+}
+
+function isImmutable(field: JetStreamProcessorField): field is JetStreamProcessorImmutableField {
+  return fields[field].mutability === 'immutable'
+}
+
+function normalizedConfig(
+  read: (spec: ConsumerFieldSpec<unknown>) => unknown
+): JetStreamProcessorNormalizedConfig {
+  const config: Record<string, unknown> = {}
+  for (const field of fieldNames) {
+    const value = read(fields[field])
+    if (value !== undefined) config[field] = value
   }
+  return config as unknown as JetStreamProcessorNormalizedConfig
+}
+
+function normalizeJetStreamProcessorDesired(
+  options: JetStreamProcessorAdminOptions,
+  start: JetStreamProcessorStart
+): JetStreamProcessorNormalizedConfig {
+  return normalizedConfig((spec) => spec.desired(options, start))
 }
 
 function normalizeJetStreamProcessorActive(info: ConsumerInfo): JetStreamProcessorNormalizedConfig {
-  const config = info.config
-  const sample = config.sample_freq?.replace('%', '')
-  const parsedSample = sample === undefined ? undefined : Number(sample)
-  return {
-    durableName: config.durable_name ?? config.name ?? info.name,
-    deliveryKind: config.deliver_subject ? 'push' : 'pull',
-    ackPolicy: config.ack_policy,
-    deliverPolicy: config.deliver_policy,
-    ...(config.opt_start_seq === undefined ? {} : { startSequence: config.opt_start_seq }),
-    replayPolicy: config.replay_policy,
-    filters: [
-      ...(config.filter_subject ? [config.filter_subject] : []),
-      ...(config.filter_subjects ?? []),
-    ].sort(),
-    ...(config.ack_wait === undefined ? {} : { ackWaitMs: nanosToMilliseconds(config.ack_wait)! }),
-    ...(config.backoff === undefined
-      ? {}
-      : { backoffMs: config.backoff.map((delay) => nanosToMilliseconds(delay)!) }),
-    ...(config.max_deliver === undefined ? {} : { maxDeliver: config.max_deliver }),
-    ...(config.max_ack_pending === undefined ? {} : { maxAckPending: config.max_ack_pending }),
-    ...(config.metadata === undefined ? {} : { metadata: normalizedMetadata(config.metadata)! }),
-    ...(parsedSample === undefined || Number.isNaN(parsedSample)
-      ? {}
-      : { ackSamplePercent: parsedSample }),
-    ...(config.num_replicas === undefined ? {} : { replicas: config.num_replicas }),
-    ...(config.mem_storage === undefined ? {} : { memoryStorage: config.mem_storage }),
-  }
+  return normalizedConfig((spec) => spec.active(info))
 }
 
 export function inspectJetStreamProcessorConsumerState(
@@ -518,93 +607,34 @@ function same(left: unknown, right: unknown): boolean {
 
 function classifyJetStreamProcessorDrift(
   options: JetStreamProcessorAdminOptions,
-  active: JetStreamProcessorNormalizedConfig,
-  effectiveStart: JetStreamProcessorStart = options.start
+  desired: JetStreamProcessorNormalizedConfig,
+  active: JetStreamProcessorNormalizedConfig
 ): {
   readonly editable: readonly JetStreamProcessorEditableField[]
   readonly immutable: readonly JetStreamProcessorImmutableField[]
 } {
-  const desired = normalizeJetStreamProcessorDesired(options, effectiveStart)
-  const editable = editableOrder.filter((field) => {
-    if (field === 'filters') return !same(desired.filters, active.filters)
-    if (
-      field === 'ackWaitMs' &&
-      options.ackWaitMs === undefined &&
-      options.backoffMs === undefined
-    ) {
-      return false
-    }
-    if (field === 'backoffMs' && options.backoffMs === undefined) return false
-    if (field === 'maxDeliver' && options.maxDeliver === undefined) return false
-    if (field === 'maxAckPending' && options.maxAckPending === undefined) return false
-    if (
-      field === 'metadata' &&
-      options.metadata === undefined &&
-      options.consumer.mode !== 'owned'
-    ) {
-      return false
-    }
-    if (field === 'ackSamplePercent' && options.ackSamplePercent === undefined) return false
-    if (field === 'replicas' && options.replicas === undefined) return false
-    return !same(desired[field], active[field])
-  })
-  const immutable = immutableOrder.filter((field) => {
-    if (field === 'memoryStorage' && options.memoryStorage === undefined) return false
-    if (field === 'replayPolicy' && options.replayPolicy === undefined) return false
-    return !same(desired[field], active[field])
-  })
-  return { editable, immutable }
+  const drifted = fieldNames.filter(
+    (field) => fields[field].requested(options) && !same(desired[field], active[field])
+  )
+  return { editable: drifted.filter(isEditable), immutable: drifted.filter(isImmutable) }
+}
+
+function writeConsumerFields(
+  desired: JetStreamProcessorNormalizedConfig,
+  selected: readonly JetStreamProcessorField[]
+): Partial<ConsumerConfig> {
+  const config: Partial<ConsumerConfig> = {}
+  for (const field of selected) {
+    const value = desired[field]
+    if (value !== undefined) (fields[field] as ConsumerFieldSpec<unknown>).write(value, config)
+  }
+  return config
 }
 
 function jetStreamProcessorConsumerConfig(
-  options: JetStreamProcessorAdminOptions,
-  start: JetStreamProcessorStart = options.start
+  desired: JetStreamProcessorNormalizedConfig
 ): ConsumerConfig {
-  const desired = normalizeJetStreamProcessorDesired(options, start)
-  return {
-    durable_name: options.consumer.name,
-    ack_policy: AckPolicy.Explicit,
-    deliver_policy: desired.deliverPolicy as ConsumerConfig['deliver_policy'],
-    replay_policy: desired.replayPolicy as ConsumerConfig['replay_policy'],
-    ...(desired.startSequence === undefined ? {} : { opt_start_seq: desired.startSequence }),
-    ...(desired.filters.length === 1
-      ? { filter_subject: desired.filters[0]! }
-      : { filter_subjects: [...desired.filters] }),
-    ...(desired.ackWaitMs === undefined
-      ? {}
-      : { ack_wait: millisecondsToNanos(desired.ackWaitMs) }),
-    ...(desired.backoffMs === undefined
-      ? {}
-      : { backoff: desired.backoffMs.map(millisecondsToNanos) }),
-    ...(desired.maxDeliver === undefined ? {} : { max_deliver: desired.maxDeliver }),
-    ...(desired.maxAckPending === undefined ? {} : { max_ack_pending: desired.maxAckPending }),
-    ...(desired.metadata === undefined ? {} : { metadata: { ...desired.metadata } }),
-    ...(desired.ackSamplePercent === undefined
-      ? {}
-      : { sample_freq: `${desired.ackSamplePercent}%` }),
-    ...(desired.replicas === undefined ? {} : { num_replicas: desired.replicas }),
-    ...(desired.memoryStorage === undefined ? {} : { mem_storage: desired.memoryStorage }),
-  }
-}
-
-function updateConfig(
-  options: JetStreamProcessorAdminOptions,
-  drift: readonly JetStreamProcessorEditableField[]
-): Partial<ConsumerUpdateConfig> {
-  const desired = normalizeJetStreamProcessorDesired(options)
-  const config: Partial<ConsumerUpdateConfig> = {}
-  if (drift.includes('filters')) {
-    if (desired.filters.length === 1) config.filter_subject = desired.filters[0]!
-    else config.filter_subjects = [...desired.filters]
-  }
-  if (drift.includes('ackWaitMs')) config.ack_wait = millisecondsToNanos(desired.ackWaitMs!)
-  if (drift.includes('backoffMs')) config.backoff = desired.backoffMs!.map(millisecondsToNanos)
-  if (drift.includes('maxDeliver')) config.max_deliver = desired.maxDeliver!
-  if (drift.includes('maxAckPending')) config.max_ack_pending = desired.maxAckPending!
-  if (drift.includes('metadata')) config.metadata = { ...desired.metadata }
-  if (drift.includes('ackSamplePercent')) config.sample_freq = `${desired.ackSamplePercent}%`
-  if (drift.includes('replicas')) config.num_replicas = desired.replicas!
-  return config
+  return writeConsumerFields(desired, fieldNames) as ConsumerConfig
 }
 
 function isMissingConsumer(error: unknown): boolean {
@@ -644,26 +674,26 @@ function rollbackConfigAtBoundary(config: ConsumerConfig, boundary: number): Con
   }
 }
 
-function processorRecreationBoundary(info: ConsumerInfo): number {
-  const acknowledged = info.ack_floor.stream_seq
-  if (acknowledged > 0) return acknowledged
-  if (
-    info.config.deliver_policy === DeliverPolicy.StartSequence &&
-    info.config.opt_start_seq !== undefined &&
-    info.config.opt_start_seq > 0
-  ) {
-    return info.config.opt_start_seq - 1
+/** Last stream sequence a replacement consumer may skip without losing unacknowledged work. */
+export function recoveryBoundary(info: ConsumerInfo): number | undefined {
+  const acknowledged = inspectJetStreamProcessorConsumerState(info).acknowledged.stream
+  return acknowledged > 0 ? acknowledged : startBoundary(info)
+}
+
+/** Sequence just before the consumer's first eligible message, ignoring acknowledgement progress. */
+function startBoundary(info: ConsumerInfo): number | undefined {
+  const { deliver_policy: policy, opt_start_seq: startSequence } = info.config
+  if (policy === DeliverPolicy.StartSequence) {
+    return startSequence !== undefined && startSequence > 0 ? startSequence - 1 : undefined
   }
-  if (info.config.deliver_policy === DeliverPolicy.New) {
-    if (info.delivered.consumer_seq === 0 && info.num_ack_pending === 0) {
-      return info.delivered.stream_seq
-    }
-    throw new JetStreamProcessorConfigurationError(
-      'reconciliation-rejected',
-      'The unacknowledged start:new creation boundary is unavailable; refusing unsafe recreation'
-    )
+  if (policy === DeliverPolicy.New) {
+    const state = inspectJetStreamProcessorConsumerState(info)
+    // The creation tail is observable only until the first delivery.
+    return state.delivered.consumer === 0 && state.pendingAcknowledgements === 0
+      ? state.delivered.stream
+      : undefined
   }
-  return acknowledged
+  return 0
 }
 
 class ProcessorController implements JetStreamProcessorController {
@@ -673,13 +703,16 @@ class ProcessorController implements JetStreamProcessorController {
   private active: JetStreamProcessorNormalizedConfig | undefined
   private state: JetStreamProcessorConsumerStateInspection | undefined
   private lastReconciliation?: JetStreamProcessorReconciliationResult
-  private effectiveStart: JetStreamProcessorStart | undefined
+  private startAdopted = false
+  private desired: JetStreamProcessorNormalizedConfig
 
   constructor(
     private readonly runtime: NatsRuntime,
     private readonly options: JetStreamProcessorAdminOptions,
     private readonly context: JetStreamProcessorReconcileContext
-  ) {}
+  ) {
+    this.desired = normalizeJetStreamProcessorDesired(options, options.start)
+  }
 
   inspect(): JetStreamProcessorReconciliationInspection {
     return {
@@ -689,10 +722,7 @@ class ProcessorController implements JetStreamProcessorController {
         mode: this.options.consumer.mode,
         owned: this.options.consumer.mode === 'owned',
       },
-      desired: normalizeJetStreamProcessorDesired(
-        this.options,
-        this.effectiveStart ?? this.options.start
-      ),
+      desired: this.desired,
       ...(this.active === undefined ? {} : { active: this.active }),
       ...(this.state === undefined ? {} : { state: this.state }),
       ...(this.lastReconciliation === undefined
@@ -815,10 +845,24 @@ class ProcessorController implements JetStreamProcessorController {
   }
 
   private async read(consumers: ConsumerAPI): Promise<ConsumerInfo> {
-    const info = await consumers.info(this.options.stream, this.options.consumer.name)
+    let info: ConsumerInfo
+    try {
+      info = await consumers.info(this.options.stream, this.options.consumer.name)
+    } catch (error) {
+      if (isMissingConsumer(error)) {
+        this.active = undefined
+        this.state = undefined
+      }
+      throw error
+    }
     this.active = normalizeJetStreamProcessorActive(info)
     this.state = inspectJetStreamProcessorConsumerState(info)
     return info
+  }
+
+  private adoptStart(start: JetStreamProcessorStart): void {
+    this.startAdopted = true
+    this.desired = normalizeJetStreamProcessorDesired(this.options, start)
   }
 
   private isOwned(info: ConsumerInfo): boolean {
@@ -859,12 +903,12 @@ class ProcessorController implements JetStreamProcessorController {
       }
       const boundary = this.options.consumer.mode === 'owned' ? this.context.resumeAfter : undefined
       const deliveryBoundary = boundary === undefined ? undefined : deliverySequenceAfter(boundary)
-      const start = boundary === undefined ? this.options.start : ({ after: boundary } as const)
-      await consumers.add(
-        this.options.stream,
-        jetStreamProcessorConsumerConfig(this.options, start)
-      )
-      if (boundary !== undefined) this.effectiveStart = start
+      const desired =
+        boundary === undefined
+          ? this.desired
+          : normalizeJetStreamProcessorDesired(this.options, { after: boundary })
+      await consumers.add(this.options.stream, jetStreamProcessorConsumerConfig(desired))
+      if (boundary !== undefined) this.adoptStart({ after: boundary })
       const afterInfo = await this.read(consumers)
       return {
         status: 'created',
@@ -881,21 +925,16 @@ class ProcessorController implements JetStreamProcessorController {
       return this.rejected(policy, 'ownership', [], [], before)
     }
     if (
-      this.effectiveStart === undefined &&
+      !this.startAdopted &&
       this.options.consumer.mode === 'owned' &&
       this.options.start === 'new' &&
-      before.deliverPolicy === DeliverPolicy.StartSequence &&
-      before.startSequence !== undefined &&
-      before.startSequence > 0
+      before.deliverPolicy === DeliverPolicy.StartSequence
     ) {
       // Owned start:new consumers recreated by NATSail retain the explicit safe boundary.
-      this.effectiveStart = { after: before.startSequence - 1 }
+      const boundary = startBoundary(beforeInfo)
+      if (boundary !== undefined) this.adoptStart({ after: boundary })
     }
-    const drift = classifyJetStreamProcessorDrift(
-      this.options,
-      before,
-      this.effectiveStart ?? this.options.start
-    )
+    const drift = classifyJetStreamProcessorDrift(this.options, this.desired, before)
     if (drift.editable.length === 0 && drift.immutable.length === 0) {
       return {
         status: 'unchanged',
@@ -915,13 +954,21 @@ class ProcessorController implements JetStreamProcessorController {
       if (this.options.consumer.mode !== 'owned' || policy !== 'recreate-owned') {
         return this.rejected(policy, 'drift', drift.editable, drift.immutable, before)
       }
-      const boundary = processorRecreationBoundary(beforeInfo)
+      const boundary = recoveryBoundary(beforeInfo)
+      if (boundary === undefined) {
+        throw new JetStreamProcessorConfigurationError(
+          'reconciliation-rejected',
+          'The unacknowledged start:new creation boundary is unavailable; refusing unsafe recreation'
+        )
+      }
       const deliveryBoundary = deliverySequenceAfter(boundary)
       await consumers.delete(this.options.stream, this.options.consumer.name)
       try {
         await consumers.add(
           this.options.stream,
-          jetStreamProcessorConsumerConfig(this.options, { after: boundary })
+          jetStreamProcessorConsumerConfig(
+            normalizeJetStreamProcessorDesired(this.options, { after: boundary })
+          )
         )
       } catch (error) {
         let rollbackInfo: ConsumerInfo
@@ -938,10 +985,10 @@ class ProcessorController implements JetStreamProcessorController {
         }
         this.active = normalizeJetStreamProcessorActive(rollbackInfo)
         this.state = inspectJetStreamProcessorConsumerState(rollbackInfo)
-        this.effectiveStart = { after: boundary }
+        this.adoptStart({ after: boundary })
         throw error
       }
-      this.effectiveStart = { after: boundary }
+      this.adoptStart({ after: boundary })
       const afterInfo = await this.read(consumers)
       return {
         status: 'recreated',
@@ -957,13 +1004,13 @@ class ProcessorController implements JetStreamProcessorController {
     await consumers.update(
       this.options.stream,
       this.options.consumer.name,
-      updateConfig(this.options, drift.editable)
+      writeConsumerFields(this.desired, drift.editable)
     )
     const afterInfo = await this.read(consumers)
     const remaining = classifyJetStreamProcessorDrift(
       this.options,
-      normalizeJetStreamProcessorActive(afterInfo),
-      this.effectiveStart ?? this.options.start
+      this.desired,
+      normalizeJetStreamProcessorActive(afterInfo)
     )
     if (remaining.editable.length > 0 || remaining.immutable.length > 0) {
       throw new JetStreamProcessorConfigurationError(

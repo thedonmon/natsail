@@ -1,0 +1,18 @@
+---
+'@natsail/jetstream': minor
+---
+
+Drive processor consumer administration from one table of consumer fields and one recovery boundary rule.
+
+Breaking:
+
+- `JetStreamProcessorReconciliationError` no longer picks a code from the first drifted field. The codes `ack-policy`, `push-consumer`, `filter-mismatch`, `start-mismatch`, `ack-wait-mismatch`, `max-deliver-mismatch`, `max-ack-pending-mismatch`, and `replay-policy-mismatch` are gone. A drift rejection now has code `reconciliation-rejected`. Read `error.result.editableDrift` and `error.result.immutableDrift` to see which fields differ.
+
+Fixes:
+
+- A processor that starts on an existing consumer with acknowledged work now records the acknowledgement floor as its recovery boundary, so recreating a deleted owned consumer does not replay work that was already acknowledged.
+- `refresh()` and `reconcile()` clear the controller's cached `active` and `state` when the consumer no longer exists, instead of showing the deleted consumer.
+
+Changes:
+
+- The controller builds its normalized desired configuration once and rebuilds it only when its effective start changes, instead of on every `inspect()`.
