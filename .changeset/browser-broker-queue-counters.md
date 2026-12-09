@@ -1,0 +1,14 @@
+---
+'@natsail/browser-broker': minor
+---
+
+Keep the SharedWorker broker's per-delivery cost linear in the number of tabs.
+
+Breaking:
+
+- `parseBrowserBrokerCommand` and `parseBrowserBrokerMessage` are no longer exported. They were protocol internals with no use outside the package. The worker and client still validate every message.
+
+Fixes:
+
+- The worker no longer recounts every queued item across all tabs on each delivery, batch, and acknowledgement. It keeps running per-tab and total counters instead, and does no queue telemetry work when no telemetry sink is set. With 500 tabs on one source, a delivery went from about 4.7 ms to about 0.36 ms.
+- The client now fails its leases with `invalid-state` instead of `invalid-command` when the worker sends a message with a malformed field, such as a bad cursor or batch item. `invalid-command` stays reserved for commands the tab sent.

@@ -8,13 +8,17 @@ import {
   createTabLocalBrokerConnector,
   NATS_BROWSER_BROKER_PROTOCOL,
   NATS_BROWSER_BROKER_PROTOCOL_VERSION,
-  parseBrowserBrokerCommand,
-  parseBrowserBrokerMessage,
+  type BrowserBrokerBatchMessage,
+  type BrowserBrokerCommand,
   type BrowserBrokerCredentialSnapshot,
   type BrowserBrokerCursor,
   type BrowserBrokerDelivery,
+  type BrowserBrokerErrorCode,
+  type BrowserBrokerMessage,
+  type BrowserBrokerResult,
   type BrowserBrokerSourceContext,
   type BrowserBrokerSourceFactory,
+  type BrowserBrokerStateMessage,
   type BrowserBrokerWorkerHost,
 } from '@natsail/browser-broker'
 import type { NatsailTelemetryEvent, SubscriptionLease } from '@natsail/core'
@@ -107,79 +111,635 @@ async function closeAll(
   await Promise.all(sessions.map((registry) => registry.close()))
 }
 
-describe('@natsail/browser-broker', () => {
-  it('validates protocol version and every command shape', () => {
-    expect(() =>
-      parseBrowserBrokerCommand({
-        protocol: NATS_BROWSER_BROKER_PROTOCOL,
-        version: 2,
-        type: 'stats',
-        requestId: 1,
-      })
-    ).toThrow(expect.objectContaining({ code: 'protocol-version' }))
+const protocolEnvelope = {
+  protocol: NATS_BROWSER_BROKER_PROTOCOL,
+  version: NATS_BROWSER_BROKER_PROTOCOL_VERSION,
+}
 
-    expect(() =>
-      parseBrowserBrokerCommand({
-        protocol: NATS_BROWSER_BROKER_PROTOCOL,
-        version: NATS_BROWSER_BROKER_PROTOCOL_VERSION,
-        type: 'ack',
-        requestId: 1,
-        subscriptionId: 'source-1',
-        batchId: 0,
-      })
-    ).toThrow(expect.objectContaining({ code: 'invalid-command' }))
+function credentialBuffer(revision = 1): ArrayBuffer {
+  return encoder.encode(`credential-${revision}`).slice().buffer
+}
 
-    expect(() =>
-      parseBrowserBrokerCommand({
-        protocol: NATS_BROWSER_BROKER_PROTOCOL,
-        version: NATS_BROWSER_BROKER_PROTOCOL_VERSION,
-        type: 'attach',
-        requestId: 1,
-        subscriptionId: 'source-1',
-        source: descriptor,
-      })
-    ).toThrow(expect.objectContaining({ code: 'invalid-command' }))
+const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
 
-    expect(
-      parseBrowserBrokerCommand({
-        protocol: NATS_BROWSER_BROKER_PROTOCOL,
-        version: NATS_BROWSER_BROKER_PROTOCOL_VERSION,
+function keyedSource() {
+  const live = new Map<
+    string,
+    {
+      readonly accept: (delivery: BrowserBrokerDelivery) => Promise<void>
+      readonly fail: (error: Error) => void
+    }
+  >()
+  const factory: BrowserBrokerSourceFactory = (context) => (accept) => {
+    let resolveClosed!: () => void
+    let rejectClosed!: (error: Error) => void
+    const closed = new Promise<void>((resolve, reject) => {
+      resolveClosed = resolve
+      rejectClosed = reject
+    })
+    live.set(context.descriptor.key, { accept, fail: rejectClosed })
+    return { ready: Promise.resolve(), closed, close: async () => resolveClosed() }
+  }
+  return {
+    factory,
+    emit: (key: string, data: Uint8Array, activeCursor: BrowserBrokerCursor) =>
+      live.get(key)?.accept({ data, cursor: activeCursor }) ?? Promise.resolve(),
+    fail: (key: string) => live.get(key)?.fail(new Error('upstream failed')),
+  }
+}
+
+interface FakeTab {
+  readonly port: MessagePort
+  readonly results: BrowserBrokerResult[]
+  readonly states: BrowserBrokerStateMessage[]
+  /** Batches received and not yet acknowledged, by subscription. */
+  readonly batches: Map<string, BrowserBrokerBatchMessage[]>
+  /** When set, the worker's next post to this tab throws, as a closed port does. */
+  broken: boolean
+  post(data: unknown): void
+  send(command: Record<string, unknown>): Promise<BrowserBrokerResult>
+  hello(): Promise<BrowserBrokerResult>
+  attach(subscriptionId: string, key: string): Promise<BrowserBrokerResult>
+}
+
+// A tab speaking the raw protocol to a real worker host through a synchronous fake port.
+function fakeTab(host: BrowserBrokerWorkerHost): FakeTab {
+  let nextRequestId = 1
+  const waiting = new Map<number, (result: BrowserBrokerResult) => void>()
+  const tab: FakeTab = {
+    results: [],
+    states: [],
+    batches: new Map(),
+    broken: false,
+    port: {
+      onmessage: null,
+      onmessageerror: null,
+      start: () => undefined,
+      close: () => undefined,
+      postMessage: (message: BrowserBrokerMessage) => {
+        if (tab.broken) throw new Error('The tab port is closed')
+        if (message.type === 'result') {
+          tab.results.push(message)
+          waiting.get(message.requestId)?.(message)
+          waiting.delete(message.requestId)
+        } else if (message.type === 'batch') {
+          const pending = tab.batches.get(message.subscriptionId) ?? []
+          tab.batches.set(message.subscriptionId, [...pending, message])
+        } else {
+          tab.states.push(message)
+          if (message.state === 'resume-required') tab.batches.delete(message.subscriptionId)
+        }
+      },
+    } as unknown as MessagePort,
+    post: (data) => tab.port.onmessage!.call(tab.port, { data } as MessageEvent),
+    send: (command) => {
+      const requestId = nextRequestId++
+      return new Promise((resolve) => {
+        waiting.set(requestId, resolve)
+        tab.post({ ...protocolEnvelope, requestId, ...command })
+      })
+    },
+    hello: () =>
+      tab.send({
         type: 'hello',
-        requestId: 1,
         identity,
         credentialRevision: 1,
-        credentials: new ArrayBuffer(0),
-      })
-    ).toMatchObject({ type: 'hello', identity })
+        credentials: credentialBuffer(),
+      }),
+    attach: (subscriptionId, key) =>
+      tab.send({
+        type: 'attach',
+        subscriptionId,
+        source: { key, contract: 'events:v1' },
+        reattach: false,
+      }),
+  }
+  host.connect(tab.port)
+  return tab
+}
 
-    const result = {
-      protocol: NATS_BROWSER_BROKER_PROTOCOL,
-      version: NATS_BROWSER_BROKER_PROTOCOL_VERSION,
-      type: 'result',
-      requestId: 1,
+// Acknowledges every batch until the worker has nothing left to send, counting what it held.
+async function drainQueues(tabs: readonly FakeTab[]) {
+  let queuedItems = 0
+  let queuedBytes = 0
+  for (const tab of tabs) {
+    for (const subscriptionId of [...tab.batches.keys()]) {
+      const next = () => tab.batches.get(subscriptionId)?.shift()
+      for (let batch = next(); batch; batch = next()) {
+        queuedItems += batch.items.length
+        for (const item of batch.items) queuedBytes += item.data.byteLength
+        const result = await tab.send({
+          type: 'ack',
+          subscriptionId,
+          batchId: batch.batchId,
+          cursor: batch.items.at(-1)!.cursor,
+        })
+        expect(result).toMatchObject({ ok: true })
+      }
     }
-    expect(() =>
-      parseBrowserBrokerMessage({
-        ...result,
+  }
+  return { queuedItems, queuedBytes }
+}
+
+function seededRandom(seed: number): () => number {
+  let state = seed >>> 0
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0
+    let value = Math.imul(state ^ (state >>> 15), 1 | state)
+    value ^= value + Math.imul(value ^ (value >>> 7), 61 | value)
+    return ((value ^ (value >>> 14)) >>> 0) / 4_294_967_296
+  }
+}
+
+interface QueueScenarioCoverage {
+  resumeRequired: number
+  sourceErrors: number
+  closedMidFlush: number
+  detachedWithQueue: number
+  reconnects: number
+}
+
+async function runQueueScenario(seed: number, coverage: QueueScenarioCoverage): Promise<void> {
+  const random = seededRandom(seed)
+  const pick = <T>(values: readonly T[]): T => values[Math.floor(random() * values.length)]!
+  const maxTabQueueItems = 6
+  let now = 0
+  const source = keyedSource()
+  const sessions = createSessionRegistry()
+  const host = createBrowserBrokerWorker({
+    sessions,
+    createSource: source.factory,
+    sweepIntervalMs: 0,
+    clientTimeoutMs: 1_000,
+    maxTabQueueItems,
+    maxTabQueueBytes: 160,
+    maxBatchItems: 2,
+    maxBatchBytes: 64,
+    maxRetainedItems: 4,
+    telemetryClock: { now: () => now },
+    ...(seed % 2 === 0 ? { telemetry: { record: () => undefined } } : {}),
+  })
+  interface ModelTab {
+    readonly tab: FakeTab
+    readonly subscriptions: Map<string, string>
+    readonly acked: Map<string, BrowserBrokerCursor>
+  }
+  let tabs: ModelTab[] = []
+  const sequences = new Map<string, number>()
+  let nextSubscription = 1
+  const live = () => tabs.filter((model) => !model.tab.broken)
+  const lagged = (model: ModelTab, subscriptionId: string) =>
+    model.tab.states.some(
+      (state) => state.subscriptionId === subscriptionId && state.state === 'resume-required'
+    )
+
+  const openTab = async (): Promise<ModelTab> => {
+    const model: ModelTab = { tab: fakeTab(host), subscriptions: new Map(), acked: new Map() }
+    expect(await model.tab.hello()).toMatchObject({ ok: true })
+    tabs.push(model)
+    return model
+  }
+  const attach = async (
+    model: ModelTab,
+    key: string,
+    subscriptionId = `subscription-${nextSubscription++}`,
+    reattach = false
+  ) => {
+    const resumeAfter = model.acked.get(subscriptionId)
+    const result = await model.tab.send({
+      type: 'attach',
+      subscriptionId,
+      source: { key, contract: 'events:v1' },
+      reattach,
+      ...(resumeAfter === undefined ? {} : { resumeAfter }),
+    })
+    expect(result).toMatchObject({ ok: true })
+    model.subscriptions.set(subscriptionId, key)
+  }
+  const emit = async (key: string, size: number) => {
+    const sequence = (sequences.get(key) ?? 0) + 1
+    sequences.set(key, sequence)
+    await source.emit(key, new Uint8Array(size).fill(sequence % 256), {
+      stream: key,
+      sequence,
+    })
+    await settle()
+  }
+  const checkpoint = async () => {
+    now += 5_000
+    for (const model of live()) {
+      expect(await model.tab.send({ type: 'heartbeat' })).toMatchObject({ ok: true })
+    }
+    await settle()
+    await host.sweepIdleClients()
+    tabs = live()
+    expect(host.inspect().tabCount).toBe(tabs.length)
+    const counted = host.inspect()
+    const recount = await drainQueues(tabs.map((model) => model.tab))
+    expect({ queuedItems: counted.queuedItems, queuedBytes: counted.queuedBytes }).toEqual(recount)
+    expect(host.inspect()).toMatchObject({ queuedItems: 0, queuedBytes: 0 })
+  }
+
+  for (let step = 0; step < 60; step += 1) {
+    const roll = random()
+    if (live().length === 0 || roll < 0.1) {
+      await attach(await openTab(), pick(['alpha', 'beta']))
+    } else {
+      const model = pick(live())
+      const subscriptionIds = [...model.subscriptions.keys()]
+      if (roll < 0.42) {
+        await emit(pick(['alpha', 'beta']), random() < 0.08 ? 80 : 1 + Math.floor(random() * 40))
+      } else if (roll < 0.6) {
+        const subscriptionId = [...model.tab.batches.keys()].find(
+          (id) => (model.tab.batches.get(id)?.length ?? 0) > 0
+        )
+        const batch = subscriptionId && model.tab.batches.get(subscriptionId)!.shift()
+        if (subscriptionId && batch) {
+          const ackCursor = batch.items.at(-1)!.cursor!
+          const result = await model.tab.send({
+            type: 'ack',
+            subscriptionId,
+            batchId: batch.batchId,
+            cursor: ackCursor,
+          })
+          expect(result).toMatchObject({ ok: true })
+          model.acked.set(subscriptionId, ackCursor)
+        }
+      } else if (roll < 0.68) {
+        const missing = ['alpha', 'beta'].filter(
+          (key) => ![...model.subscriptions.values()].includes(key)
+        )
+        if (missing.length > 0) await attach(model, pick(missing))
+      } else if (roll < 0.76) {
+        if (subscriptionIds.length > 0) {
+          const subscriptionId = pick(subscriptionIds)
+          if ((model.tab.batches.get(subscriptionId)?.length ?? 0) > 0) {
+            coverage.detachedWithQueue += 1
+          }
+          const result = await model.tab.send({ type: 'detach', subscriptionId })
+          expect(result).toMatchObject({ ok: true })
+          model.subscriptions.delete(subscriptionId)
+          model.tab.batches.delete(subscriptionId)
+        }
+      } else if (roll < 0.8) {
+        expect(await model.tab.send({ type: 'close' })).toMatchObject({ ok: true })
+        tabs = tabs.filter((candidate) => candidate !== model)
+      } else if (roll < 0.86) {
+        const before = host.inspect().tabCount
+        model.tab.broken = true
+        if (subscriptionIds.length > 0) {
+          await emit(model.subscriptions.get(pick(subscriptionIds))!, 8)
+        }
+        if (host.inspect().tabCount < before) coverage.closedMidFlush += 1
+      } else if (roll < 0.9) {
+        source.fail(pick(['alpha', 'beta']))
+        await settle()
+      } else if (roll < 0.94) {
+        if (subscriptionIds.length > 0) {
+          const result = await model.tab.send({
+            type: 'restart',
+            subscriptionId: pick(subscriptionIds),
+          })
+          expect(result).toMatchObject({ ok: true })
+        }
+      } else {
+        // Reconnect: the old port goes silent and a new port reattaches from acknowledged cursors.
+        model.tab.broken = true
+        const replacement = await openTab()
+        for (const [subscriptionId, key] of model.subscriptions) {
+          if (lagged(model, subscriptionId)) continue
+          const acked = model.acked.get(subscriptionId)
+          if (acked) replacement.acked.set(subscriptionId, acked)
+          await attach(replacement, key, subscriptionId, true)
+        }
+        coverage.reconnects += 1
+      }
+    }
+    if (step % 10 === 9) await checkpoint()
+  }
+  await checkpoint()
+  for (const model of tabs) {
+    for (const state of model.tab.states) {
+      if (state.state === 'resume-required') coverage.resumeRequired += 1
+      if (state.state === 'error') coverage.sourceErrors += 1
+    }
+  }
+
+  // Each tab's own counter decides lag: exactly maxTabQueueItems unacknowledged items fit.
+  if (tabs.length === 0) await openTab()
+  for (const model of tabs) await attach(model, 'gamma', `gamma-${tabs.indexOf(model)}`)
+  for (let index = 0; index < maxTabQueueItems; index += 1) await emit('gamma', 1)
+  expect(tabs.filter((model) => lagged(model, `gamma-${tabs.indexOf(model)}`))).toEqual([])
+  await emit('gamma', 1)
+  expect(tabs.filter((model) => lagged(model, `gamma-${tabs.indexOf(model)}`))).toEqual(tabs)
+
+  await host.close()
+  await sessions.close()
+}
+
+// A worker that accepts every command and lets the test post arbitrary messages back.
+function fakeWorkerPort() {
+  const commands: BrowserBrokerCommand[] = []
+  let port: MessagePort | undefined
+  return {
+    commands,
+    connect: () => {
+      const channel = new MessageChannel()
+      port = channel.port1
+      port.onmessage = (event: MessageEvent<BrowserBrokerCommand>) => {
+        const command = event.data
+        commands.push(command)
+        const result =
+          command.type === 'stats'
+            ? {
+                tabCount: 1,
+                activeConnectionCount: 0,
+                physicalSourceCount: 0,
+                subscriptionCount: 0,
+                queuedItems: 0,
+                queuedBytes: 0,
+              }
+            : undefined
+        port!.postMessage({
+          ...protocolEnvelope,
+          type: 'result',
+          requestId: command.requestId,
+          ok: true,
+          ...(result === undefined ? {} : { result }),
+        })
+      }
+      return channel.port2
+    },
+    post: (message: unknown) => port!.postMessage(message),
+    close: () => port?.close(),
+  }
+}
+
+describe('@natsail/browser-broker', () => {
+  it('answers malformed commands with exact error codes and keeps serving every tab', async () => {
+    const source = keyedSource()
+    const sessions = createSessionRegistry()
+    const host = createBrowserBrokerWorker({
+      sessions,
+      createSource: source.factory,
+      sweepIntervalMs: 0,
+    })
+    const tab = fakeTab(host)
+    const bystander = fakeTab(host)
+    expect(await bystander.hello()).toMatchObject({ ok: true })
+    expect(await bystander.attach('subscription-1', 'alpha')).toMatchObject({ ok: true })
+
+    expect(await tab.attach('subscription-1', 'alpha')).toMatchObject({
+      ok: false,
+      error: { code: 'not-connected' },
+    })
+    expect(await tab.hello()).toMatchObject({ ok: true })
+
+    const attach = {
+      type: 'attach',
+      subscriptionId: 'subscription-2',
+      source: { key: 'alpha', contract: 'events:v1' },
+      reattach: false,
+    }
+    const cases: Array<[string, Record<string, unknown>, BrowserBrokerErrorCode]> = [
+      ['unsupported version', { version: 2, type: 'stats' }, 'protocol-version'],
+      ['unknown protocol', { protocol: 'other-protocol', type: 'stats' }, 'invalid-command'],
+      ['unknown command type', { type: 'subscribe' }, 'invalid-command'],
+      ['ack without a batch id', { type: 'ack', subscriptionId: 'subscription-1' }, 'invalid-command'],
+      [
+        'ack with batch id 0',
+        { type: 'ack', subscriptionId: 'subscription-1', batchId: 0 },
+        'invalid-command',
+      ],
+      [
+        'ack with a string cursor sequence',
+        {
+          type: 'ack',
+          subscriptionId: 'subscription-1',
+          batchId: 1,
+          cursor: { stream: 'alpha', sequence: '1' },
+        },
+        'invalid-command',
+      ],
+      ['attach without reattach', { ...attach, reattach: undefined }, 'invalid-command'],
+      ['attach with an array source', { ...attach, source: [] }, 'invalid-command'],
+      [
+        'attach with an empty source key',
+        { ...attach, source: { key: '', contract: 'events:v1' } },
+        'invalid-command',
+      ],
+      [
+        'attach with an unsafe resume sequence',
+        { ...attach, resumeAfter: { stream: 'alpha', sequence: 2 ** 53 } },
+        'invalid-command',
+      ],
+      [
+        'attach with an empty cursor epoch',
+        { ...attach, resumeAfter: { stream: 'alpha', sequence: 1, epoch: '' } },
+        'invalid-command',
+      ],
+      ['detach with a numeric subscription id', { type: 'detach', subscriptionId: 7 }, 'invalid-command'],
+      [
+        'publish with typed-array data',
+        { type: 'publish', operation: 'send', data: new Uint8Array(1) },
+        'invalid-command',
+      ],
+      ['request without an operation', { type: 'request', data: new ArrayBuffer(0) }, 'invalid-command'],
+      [
+        'refresh with a negative revision',
+        { type: 'refresh-credentials', credentialRevision: -1, credentials: credentialBuffer() },
+        'invalid-command',
+      ],
+      [
+        'refresh with an unsafe revision',
+        {
+          type: 'refresh-credentials',
+          credentialRevision: Number.MAX_SAFE_INTEGER + 1,
+          credentials: credentialBuffer(),
+        },
+        'invalid-command',
+      ],
+      [
+        'hello with string credentials',
+        { type: 'hello', identity, credentialRevision: 1, credentials: 'credential-1' },
+        'invalid-command',
+      ],
+      [
+        'a second hello',
+        { type: 'hello', identity, credentialRevision: 1, credentials: credentialBuffer() },
+        'invalid-state',
+      ],
+    ]
+    for (const [name, command, code] of cases) {
+      expect(await tab.send(command), name).toMatchObject({ ok: false, error: { code } })
+    }
+
+    // Without a usable requestId the worker cannot address a reply, so it drops the command.
+    const answered = tab.results.length
+    for (const data of [
+      null,
+      'stats',
+      [],
+      { ...protocolEnvelope, type: 'stats' },
+      { ...protocolEnvelope, type: 'stats', requestId: 0 },
+      { ...protocolEnvelope, type: 'stats', requestId: '9' },
+      { ...protocolEnvelope, type: 'stats', requestId: 1.5 },
+      { ...protocolEnvelope, type: 'stats', requestId: 2 ** 53 },
+    ]) {
+      tab.post(data)
+    }
+    expect(await tab.send({ type: 'stats' })).toMatchObject({
+      ok: true,
+      result: { tabCount: 2, subscriptionCount: 1 },
+    })
+    expect(tab.results.slice(answered)).toHaveLength(1)
+
+    expect(await tab.attach('subscription-1', 'alpha')).toMatchObject({ ok: true })
+    await source.emit('alpha', encoder.encode('still-served'), cursor(1))
+    for (const receiver of [tab, bystander]) {
+      const [batch] = receiver.batches.get('subscription-1')!
+      expect(decoder.decode(batch!.items[0]!.data)).toBe('still-served')
+    }
+    expect(await drainQueues([tab, bystander])).toEqual({ queuedItems: 2, queuedBytes: 24 })
+
+    await host.close()
+    await sessions.close()
+  })
+
+  it.each([
+    [
+      'an unsupported protocol version',
+      { ...protocolEnvelope, version: 2, type: 'state', subscriptionId: 'x', state: 'live' },
+      'protocol-version',
+    ],
+    ['a non-object message', 'garbage', 'invalid-state'],
+    [
+      'a batch without items',
+      { ...protocolEnvelope, type: 'batch', subscriptionId: 'subscription-1', batchId: 1, items: [] },
+      'invalid-state',
+    ],
+    [
+      'a batch item with typed-array data',
+      {
+        ...protocolEnvelope,
+        type: 'batch',
+        subscriptionId: 'subscription-1',
+        batchId: 1,
+        items: [{ data: new Uint8Array(1) }],
+      },
+      'invalid-state',
+    ],
+    [
+      'a batch with batch id 0',
+      {
+        ...protocolEnvelope,
+        type: 'batch',
+        subscriptionId: 'subscription-1',
+        batchId: 0,
+        items: [{ data: new ArrayBuffer(1) }],
+      },
+      'invalid-state',
+    ],
+    [
+      'an unknown source state',
+      { ...protocolEnvelope, type: 'state', subscriptionId: 'subscription-1', state: 'paused' },
+      'invalid-state',
+    ],
+    [
+      'a state with a negative cursor sequence',
+      {
+        ...protocolEnvelope,
+        type: 'state',
+        subscriptionId: 'subscription-1',
+        state: 'live',
+        cursor: { stream: 'alpha', sequence: -1 },
+      },
+      'invalid-state',
+    ],
+    [
+      'a successful result carrying an error',
+      {
+        ...protocolEnvelope,
+        type: 'result',
+        requestId: 999,
         ok: true,
         error: { code: 'unavailable', message: 'contradiction' },
-      })
-    ).toThrow(expect.objectContaining({ code: 'invalid-state' }))
-    expect(() => parseBrowserBrokerMessage({ ...result, ok: false })).toThrow(
-      expect.objectContaining({ code: 'invalid-state' })
-    )
-    expect(() =>
-      parseBrowserBrokerMessage({
-        ...result,
+      },
+      'invalid-state',
+    ],
+    [
+      'a failed result with an unknown code',
+      {
+        ...protocolEnvelope,
+        type: 'result',
+        requestId: 999,
         ok: false,
-        result: 'contradiction',
-        error: { code: 'unavailable', message: 'failed' },
-      })
-    ).toThrow(expect.objectContaining({ code: 'invalid-state' }))
-    expect(parseBrowserBrokerMessage({ ...result, ok: true, result: 'accepted' })).toMatchObject({
-      ok: true,
-      result: 'accepted',
+        error: { code: 'teapot', message: 'unknown' },
+      },
+      'invalid-state',
+    ],
+  ])('fails every lease on %s from the worker and stays usable', async (_name, message, code) => {
+    const worker = fakeWorkerPort()
+    const client = await createBrowserBrokerClient({
+      identity,
+      credentials,
+      connect: worker.connect,
+      heartbeatIntervalMs: 0,
     })
+    const first = client.createSource(descriptor)(async () => undefined)
+    const second = client.createSource({ key: 'other', contract: 'events:v1' })(
+      async () => undefined
+    )
+    await Promise.all([first.ready, second.ready])
+
+    worker.post(message)
+
+    await expect(first.closed).rejects.toMatchObject({ code })
+    await expect(second.closed).rejects.toMatchObject({ code })
+    await vi.waitFor(() =>
+      expect(
+        worker.commands.flatMap((command) =>
+          command.type === 'detach' ? [command.subscriptionId] : []
+        )
+      ).toEqual([first.subscriptionId, second.subscriptionId])
+    )
+
+    await expect(client.stats()).resolves.toMatchObject({ tabCount: 1 })
+    const values: string[] = []
+    const replacement = client.createSource(descriptor)(async (delivery) => {
+      values.push(decoder.decode(delivery.data))
+    })
+    await replacement.ready
+    worker.post({
+      ...protocolEnvelope,
+      type: 'batch',
+      subscriptionId: replacement.subscriptionId,
+      batchId: 1,
+      items: [{ data: encoder.encode('after').slice().buffer, cursor: cursor(1) }],
+    })
+    await vi.waitFor(() => expect(values).toEqual(['after']))
+    await vi.waitFor(() =>
+      expect(worker.commands).toContainEqual(
+        expect.objectContaining({ type: 'ack', subscriptionId: replacement.subscriptionId })
+      )
+    )
+
+    await client.close()
+    worker.close()
+  })
+
+  it('keeps queue counters exact through lag, detach, tab loss, source errors, and reconnects', async () => {
+    const coverage: QueueScenarioCoverage = {
+      resumeRequired: 0,
+      sourceErrors: 0,
+      closedMidFlush: 0,
+      detachedWithQueue: 0,
+      reconnects: 0,
+    }
+    for (let seed = 1; seed <= 12; seed += 1) await runQueueScenario(seed, coverage)
+    for (const [path, count] of Object.entries(coverage)) {
+      expect(count, path).toBeGreaterThan(0)
+    }
   })
 
   it('shares one physical SessionSource for two tabs and reference-counts final teardown', async () => {

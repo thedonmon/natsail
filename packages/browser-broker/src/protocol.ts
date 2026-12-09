@@ -388,6 +388,18 @@ export function parseBrowserBrokerCommand(value: unknown): BrowserBrokerCommand 
 
 /** Strictly validates one worker-to-tab protocol-v1 message. */
 export function parseBrowserBrokerMessage(value: unknown): BrowserBrokerMessage {
+  try {
+    return parseWorkerMessage(value)
+  } catch (error) {
+    // The shared field validators report invalid-command, which names a bad tab command.
+    if (error instanceof BrowserBrokerError && error.code === 'invalid-command') {
+      throw new BrowserBrokerError('invalid-state', error.message)
+    }
+    throw error
+  }
+}
+
+function parseWorkerMessage(value: unknown): BrowserBrokerMessage {
   const candidate = record(value)
   assertEnvelope(candidate)
   switch (candidate.type) {
