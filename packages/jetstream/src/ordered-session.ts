@@ -1287,7 +1287,7 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease, JetStreamProcess
   private readySettled = false
   private ownedConsumerDeleted = false
   /** When the consumer this attempt opened was created, so cleanup never deletes a replacement. */
-  private consumerCreated?: string
+  private consumerCreated: string | undefined
   private phase: JetStreamProcessorPhase = 'connecting'
   private error?: unknown
   private statusFailure?: Error
@@ -1399,6 +1399,7 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease, JetStreamProcess
     this.recoveryBoundary = after
     this.retryGap = false
     this.controller.applyResetState(after, info)
+    this.consumerCreated = info.created
     this.consumerState = inspectJetStreamProcessorConsumerState(info)
     this.notify()
   }
@@ -1457,6 +1458,7 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease, JetStreamProcess
         if (reconciliation.status === 'rejected') {
           throw new JetStreamProcessorReconciliationError(reconciliation)
         }
+        this.consumerCreated = this.controller.activeConsumerCreated()
         const managed = this.controller.inspect()
         if (managed.state !== undefined) this.consumerState = managed.state
         this.consumer = await client.consumers.get(this.options.stream, this.options.consumer.name)
@@ -1723,14 +1725,23 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease, JetStreamProcess
     })
   }
 
-  async deleteOwnedConsumer(): Promise<void> {
+  /** @internal Creation time of the consumer this attempt reconciled or opened. */
+  openedConsumerCreated(): string | undefined {
+    return this.consumerCreated
+  }
+
+  /**
+   * Deletes the consumer instance created at `created`, by default the one this attempt
+   * opened. Another controller can replace it under the same durable name, with the same
+   * ownership marker, while this lease is open; that replacement is kept.
+   */
+  async deleteOwnedConsumer(created = this.consumerCreated): Promise<void> {
     if (this.options.consumer.mode !== 'owned' || this.ownedConsumerDeleted) {
       return
     }
-    // Re-read the consumer immediately before deletion. Another controller can replace it
-    // under the same durable name, with the same ownership marker, while this lease is open.
-    if (this.consumerCreated === undefined) await this.controller.delete()
-    else await this.controller.deleteInstance(this.consumerCreated)
+    // An attempt that never reconciled a consumer has nothing of its own to delete.
+    if (created === undefined) return
+    await this.controller.deleteInstance(created)
     this.ownedConsumerDeleted = true
   }
 
@@ -1986,6 +1997,8 @@ class RecoveringJetStreamProcessor<T>
 {
   private readonly initialInspection: JetStreamProcessorReconciliationInspection
   private resetBoundary: number | undefined
+  /** The consumer the latest attempt that reconciled one opened, kept across failed attempts. */
+  private openedCreated: string | undefined
   private readonly unregisterReset: () => void
 
   constructor(
@@ -2038,6 +2051,7 @@ class RecoveringJetStreamProcessor<T>
   }
 
   protected openAttempt(): JetStreamProcessor<T> {
+    this.openedCreated = this.retained?.openedConsumerCreated() ?? this.openedCreated
     const resumeAfter = this.resetBoundary ?? this.retained?.recoveryResumeAfter()
     this.resetBoundary = undefined
     return new JetStreamProcessor(this.runtime, this.options, this.handler, false, resumeAfter)
@@ -2047,7 +2061,9 @@ class RecoveringJetStreamProcessor<T>
     this.unregisterReset()
     if (this.options.consumer.mode !== 'owned' || this.abandoned) return failure
     try {
-      await this.retained?.deleteOwnedConsumer()
+      await this.retained?.deleteOwnedConsumer(
+        this.retained.openedConsumerCreated() ?? this.openedCreated
+      )
       return failure
     } catch (cleanupError) {
       return combineOperationFailures(failure, cleanupError)
@@ -2224,14 +2240,17 @@ class RecoveringJetStreamSession<T>
 
   inspect(): JetStreamLeaseInspection {
     const inner = (this.active ?? this.retained)?.inspect()
+    const phase = this.phase(inner)
+    // A terminal attempt failure reports its error before the supervisor settles.
+    const error = this.error ?? (phase === 'error' ? inner?.error : undefined)
     return {
       initialPending: inner?.initialPending ?? 0,
       initialDelivered: inner?.initialDelivered ?? 0,
       remaining: inner?.remaining ?? 0,
       ...(inner?.cursor === undefined ? {} : { cursor: inner.cursor }),
-      phase: this.phase(inner),
+      phase,
       restarts: this.restarts,
-      ...(this.error === undefined ? {} : { error: this.error }),
+      ...(error === undefined ? {} : { error }),
     }
   }
 
