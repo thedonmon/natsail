@@ -896,7 +896,10 @@ function validPauseDelay(afterMs: number): number {
 
 /** True once the page has stayed hidden for `afterMs`; false again as soon as it is visible. */
 function useHiddenFor(afterMs: number | undefined): boolean {
-  const [hidden, setHidden] = useState(false)
+  // With no delay, a hook mounted on a hidden page starts released instead of acquiring once.
+  const [hidden, setHidden] = useState(
+    () => afterMs === 0 && typeof document !== 'undefined' && document.visibilityState === 'hidden'
+  )
 
   useEffect(() => {
     if (afterMs === undefined || typeof document === 'undefined') {

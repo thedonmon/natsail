@@ -154,3 +154,16 @@ it('lets a hook release sooner than the provider default', async () => {
   await view.unmount()
 })
 
+
+it('never opens the session when it mounts on a hidden page with no delay', async () => {
+  const chat = leaseSource()
+  setPageVisibility('hidden')
+  await renderInProvider(createElement(Probe, { label: 'a', source: chat.source }), {
+    pauseWhenHidden: { afterMs: 0 },
+  })
+  await advance(0)
+
+  expect(chat.counts.starts).toBe(0)
+  await changeVisibility('visible')
+  expect(chat.counts.starts).toBe(1)
+})
