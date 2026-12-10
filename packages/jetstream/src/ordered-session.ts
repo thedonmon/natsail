@@ -1838,6 +1838,11 @@ abstract class RecoveringLease<A extends RecoveryAttempt> {
 
   protected attemptReady(_attempt: A): void {}
 
+  /** Whether a failed attempt asked to be replaced at once, outside the retry budget. */
+  protected replacesImmediately(_error: unknown): boolean {
+    return false
+  }
+
   /** Subclasses call this last in their constructor. */
   protected start(): void {
     void this.supervise()
@@ -1884,7 +1889,11 @@ abstract class RecoveringLease<A extends RecoveryAttempt> {
           const context: JetStreamRecoveryContext = { attempt, maxAttempts, error }
           let delayMs: number | undefined
           try {
-            if (attempt < maxAttempts && this.shouldRetry(context)) {
+            if (this.replacesImmediately(error)) {
+              // The replacement is the same attempt started over, so it uses no retry or delay.
+              attempt -= 1
+              delayMs = 0
+            } else if (attempt < maxAttempts && this.shouldRetry(context)) {
               delayMs = this.retryDelay(context)
             }
           } catch (callbackError) {
@@ -2083,11 +2092,12 @@ function recoverJetStream<T>(
   runtime: NatsRuntime,
   options: JetStreamSubscriptionOptions<T>,
   recovery: JetStreamSessionRecoveryOptions,
-  open: () => JetStreamSubscription<T>
+  open: () => JetStreamSubscription<T>,
+  rebuilding: () => boolean = () => false
 ): JetStreamLease<T> {
   validateSubscriptionOptions(options)
   return runtime[NATS_RUNTIME_ADAPTER].manage(
-    () => new RecoveringJetStreamSession(runtime, options, recovery, open),
+    () => new RecoveringJetStreamSession(runtime, options, recovery, open, rebuilding),
     consumerAllocation(options, 32)
   )
 }
@@ -2194,7 +2204,8 @@ class RecoveringJetStreamSession<T>
     runtime: NatsRuntime,
     options: JetStreamSubscriptionOptions<T>,
     recovery: JetStreamSessionRecoveryOptions,
-    private readonly open: () => JetStreamSubscription<T>
+    private readonly open: () => JetStreamSubscription<T>,
+    private readonly rebuilding: () => boolean
   ) {
     super(runtime, options.signal, recovery, {
       retryingCode: 'session-retrying',
@@ -2230,6 +2241,10 @@ class RecoveringJetStreamSession<T>
 
   protected openAttempt(): JetStreamSubscription<T> {
     return this.open()
+  }
+
+  protected replacesImmediately(): boolean {
+    return this.rebuilding()
   }
 
   protected attemptReady(attempt: JetStreamSubscription<T>): void {
@@ -2411,7 +2426,8 @@ export interface BatchReducingSessionConfig<
   readonly workBudget: NatsailWorkBudget | undefined
   /**
    * Maps an attempt failure before recovery decides whether to retry it. Calling `rebuild`
-   * makes the next attempt replay from `subscriptionOptions.start` into fresh state.
+   * replaces the attempt at once, without using a recovery attempt or delay, with one that
+   * replays from `subscriptionOptions.start` into fresh state.
    */
   readonly transformError?: (error: unknown, rebuild: () => void) => unknown
   readonly initialState: () => State
@@ -2503,6 +2519,9 @@ export function openBatchReducingSession<
       // A live batch can still be applying; publish its state, not a state it then changes.
       await activeBatcher?.settled()
       if (generation !== rebuilds) return
+      // Close, a terminal failure, or another reconnect can land while hydration waits.
+      const leasePhase = lease.inspect().phase
+      if (leasePhase === 'closed' || leasePhase === 'error') return
       hydrated = true
       replayDelivered = result.delivered
       // A live batch can commit while catch-up waits on the replaying snapshot.
@@ -2510,7 +2529,7 @@ export function openBatchReducingSession<
         cursor = result.cursor
       }
       if (config.onCatchUp) state = config.onCatchUp(state)
-      await publish('live')
+      await publish(leasePhase === 'live' ? 'live' : 'reconnecting')
     })())
 
   const open = () => {
@@ -2571,7 +2590,14 @@ export function openBatchReducingSession<
     if (rebuilding) void subscription.caughtUp.then(hydrate).catch(() => undefined)
     return subscription
   }
-  const lease = recoverJetStream(runtime, effectiveOptions, config.recovery, open)
+  // A rebuild replaces the failed attempt at once without using a recovery attempt.
+  const lease = recoverJetStream(
+    runtime,
+    effectiveOptions,
+    config.recovery,
+    open,
+    () => rebuildRequested
+  )
   // Publish only once validation and the runtime reservation succeeded.
   void publish('replaying')
 
