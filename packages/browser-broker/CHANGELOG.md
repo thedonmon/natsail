@@ -1,5 +1,12 @@
 # @natsail/browser-broker
 
+## 0.3.1
+
+### Patch Changes
+
+- Updated dependencies [70367d1]
+  - @natsail/session@0.8.0
+
 ## 0.3.0
 
 ### Minor Changes

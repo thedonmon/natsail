@@ -1,5 +1,15 @@
 # @natsail/react
 
+## 0.10.1
+
+### Patch Changes
+
+- 70367d1: Hooks pass a definition's `retain: false` to the registry, and a kept value in the `resuming` phase shows as a value.
+- Updated dependencies [70367d1]
+- Updated dependencies [70367d1]
+  - @natsail/jetstream@0.13.0
+  - @natsail/session@0.8.0
+
 ## 0.10.0
 
 ### Minor Changes

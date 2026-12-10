@@ -1,5 +1,18 @@
 # @natsail/rxjs
 
+## 0.8.0
+
+### Minor Changes
+
+- 70367d1: `observeNatsJetStreamState()` drops `liveBatchMs` in favor of `batchPolicy` (16ms by default; `{ maxItems: 1 }` emits every state), and skips states that change only replay progress. New `observeNatsJetStreamReplayProgress()` emits `{ delivered, remaining }` while a session builds state.
+
+### Patch Changes
+
+- Updated dependencies [70367d1]
+- Updated dependencies [70367d1]
+  - @natsail/jetstream@0.13.0
+  - @natsail/session@0.8.0
+
 ## 0.7.3
 
 ### Patch Changes
