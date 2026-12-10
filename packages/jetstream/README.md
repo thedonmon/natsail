@@ -187,36 +187,30 @@ Add a safety net for deliveries that never reach the handler's last attempt, suc
 
 ## Watching a KV bucket
 
-A KV bucket is a stream named `KV_<bucket>` with subjects `$KV.<bucket>.<key>` and a `KV-Operation` header (`PUT`, `DEL`, or `PURGE`). A reducing session over that stream replays the current entries, goes live, and gives React, RxJS, and Effect the same shared map, with no extra package:
+A KV bucket is a stream named `KV_<bucket>` with subjects `$KV.<bucket>.<key>`. Use `defineKvSession()` (or `createKvSessionSource()`) to watch a bucket as one shared `ReadonlyMap<string, T>` without adding `@nats-io/kv` to your bundle:
 
 ```ts
-const settings = defineReducingJetStreamSession(
-  runtime,
-  'kv:settings',
-  {
-    stream: 'KV_settings',
-    filter: '$KV.settings.>',
-    start: 'all',
-    decode: (message): KvChange => ({
-      key: message.subject.slice('$KV.settings.'.length),
-      operation: message.headers?.get('KV-Operation') || 'PUT',
-      value: new TextDecoder().decode(message.data),
-    }),
-  },
-  {
-    scope: 'kv-map:v1',
-    initial: () => new Map<string, string>(),
-    reduce: (state, { value: change }) => {
-      const next = new Map(state)
-      if (change.operation === 'PUT') next.set(change.key, change.value)
-      else next.delete(change.key)
-      return next
-    },
-  }
-)
+import { natsCodecs } from '@natsail/core'
+import { defineKvSession } from '@natsail/jetstream'
+
+const settings = defineKvSession(runtime, 'kv:settings', {
+  bucket: 'settings',
+  keys: 'app.>', // optional; defaults to '>'
+  codec: natsCodecs.json<SettingValue>(),
+  recovery: { delayMs: 500 },
+})
 ```
 
-`start: 'all'` yields the last value per key only for buckets with the default `history: 1`. Buckets with more history replay every revision, and the reducer keeps the last. This assumes the default codecs and stream name: a bucket opened with a key or value codec (such as `Base64KeyCodec()`), a custom `streamName`, or a mirror needs the same decoding and prefix here. Write with `@nats-io/kv` as usual. `tests/integration/jetstream-kv.test.ts` covers put, delete, and purge.
+Each `KvSessionSnapshot<T>` extends `JetStreamStateSnapshot<ReadonlyMap<string, T>>` and adds `entries`, the same map as `data`.
+
+- **Hydration:** the session opens its ordered consumer with `start: 'last-per-subject'`, so a bucket with `history > 1` replays only the latest entry per key. The `replaying` snapshot carries an empty map. Replay folds into a private map that is published once at catch-up, after any live batch that was already applying has finished.
+- **Live batches:** after catch-up, a live batch copies the published map at most once, on its first change, so a map is never changed after it is published. A batch with no effective change, such as deleting a missing key, keeps the same map and still advances `cursor`. The map is typed `ReadonlyMap`; do not change it. `liveBatchMs` defaults to 16 and must be positive.
+- **Deletes and expiry:** `KV-Operation` `DEL` or `PURGE`, or a `Nats-Marker-Reason` header (per-key TTL markers have no `KV-Operation`), removes the key without calling `codec.decode()`.
+- **Keys:** `keys` takes one pattern or a list. Patterns in a list must not overlap, because the server rejects overlapping consumer filters; use one pattern that covers both.
+- **Recovery:** package recovery keeps the published map and resumes after the last committed batch, or replays `last-per-subject` again if no batch committed. If retention removed revisions behind that cursor, which is normal on a busy bucket, the session replays `last-per-subject` into a new map and publishes it once that replay catches up.
+- **Failures:** a missing `KV_<bucket>` stream fails at once with `JetStreamKvBucketNotFoundError` (`code: 'kv-bucket-not-found'`, `bucket`). A codec decode error is a terminal `JetStreamDecodeError` whose `cause` is the codec error; decode defensively in a custom codec to skip malformed entries instead.
+
+This assumes default KV stream naming and raw keys. A bucket with a key codec (such as `Base64KeyCodec()`), a custom `streamName`, or a mirror needs custom decoding with `defineReducingJetStreamSession()`. Write to the bucket with `@nats-io/kv` as usual.
 
 ## License
 

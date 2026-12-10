@@ -2,6 +2,7 @@ import {
   DeliverPolicy,
   jetstream,
   jetstreamManager,
+  JetStreamApiError,
   type Consumer,
   type ConsumerInfo,
   type ConsumerMessages,
@@ -28,6 +29,7 @@ import {
   type NatsailTelemetryAttributes,
   type NatsailTelemetryReporter,
   type NatsailWorkBudget,
+  type NatsailWorkController,
   type NatsRuntime,
   type NatsRuntimeDiagnostic,
   type NatsHandlerContext,
@@ -58,9 +60,11 @@ import {
   type JetStreamProcessorReconciliationInspection,
   type JetStreamProcessorReconciliationResult,
   type JetStreamProcessorResetTarget,
+  type JetStreamProcessorStart,
 } from './processor-admin.js'
 
-export type JetStreamStart = import('./processor-admin.js').JetStreamProcessorStart
+/** `last-per-subject` replays only the newest message on each matching subject. */
+export type JetStreamStart = JetStreamProcessorStart | 'last-per-subject'
 
 type MsgHdrs = NonNullable<JsMsg['headers']>
 
@@ -425,6 +429,10 @@ function orderedOptions<T>(
     return { ...base, deliver_policy: DeliverPolicy.New }
   }
 
+  if (start === 'last-per-subject') {
+    return { ...base, deliver_policy: DeliverPolicy.LastPerSubject }
+  }
+
   return {
     ...base,
     deliver_policy: DeliverPolicy.StartSequence,
@@ -554,6 +562,12 @@ function markApplicationDeliveryFailure(error: unknown): never {
   const wrapped = new Error(`JetStream delivery handler failed: ${String(error)}`)
   applicationDeliveryFailures.add(wrapped)
   throw wrapped
+}
+
+/** @internal Makes package recovery stop on `error` instead of retrying it. */
+export function terminalRecoveryError<E extends object>(error: E): E {
+  applicationDeliveryFailures.add(error)
+  return error
 }
 
 function combineOperationFailures(primary: unknown, cleanup: unknown): unknown {
@@ -810,7 +824,9 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
     private readonly handler: JetStreamHandler<T>,
     private readonly batchControl?: JetStreamBatchHandlerControl,
     /** Fails the attempt once the server confirms its consumer is gone, instead of waiting for heartbeats. */
-    private readonly recovered = false
+    private readonly recovered = false,
+    /** Maps the attempt's failure before it rejects `ready`, `caughtUp`, and `closed`. */
+    private readonly transformError?: (error: unknown) => unknown
   ) {
     this.telemetry = runtime[NATS_RUNTIME_ADAPTER].telemetry
     this.replayStartedAt = this.telemetry.enabled ? this.telemetry.now() : 0
@@ -1112,7 +1128,8 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
         throw messageError
       }
       if (this.statusFailure) throw this.statusFailure
-    } catch (error) {
+    } catch (rawError) {
+      const error = this.transformError ? this.transformError(rawError) : rawError
       failure = { error }
       this.batchControl?.cancel()
       await this.batchControl?.settled()
@@ -1755,6 +1772,8 @@ function isTerminalRecoveryError(error: unknown): boolean {
     error instanceof JetStreamCatchUpCancelledError ||
     error instanceof JetStreamProcessorConfigurationError ||
     error instanceof TypeError ||
+    // Overlapping consumer filter subjects are a configuration error the server never accepts.
+    (error instanceof JetStreamApiError && error.code === 10_138) ||
     (((typeof error === 'object' && error !== null) || typeof error === 'function') &&
       applicationDeliveryFailures.has(error as object))
   )
@@ -2129,9 +2148,9 @@ function validateProcessorOptions<T>(options: JetStreamProcessorOptions<T>): voi
 }
 
 function validateStart(start: JetStreamStart): void {
-  if (start === 'all' || start === 'new') return
+  if (start === 'all' || start === 'new' || start === 'last-per-subject') return
   if (typeof start !== 'object' || start === null) {
-    throw new TypeError('JetStream start must be all, new, or an after sequence')
+    throw new TypeError('JetStream start must be all, new, last-per-subject, or an after sequence')
   }
   if (
     !Number.isSafeInteger(start.after) ||
@@ -2144,7 +2163,8 @@ function validateStart(start: JetStreamStart): void {
   }
 }
 
-function validateBufferOptions(options: JetStreamBufferOptions): void {
+/** @internal */
+export function validateBufferOptions(options: JetStreamBufferOptions): void {
   if (
     options.maxBufferedMessages !== undefined &&
     (!Number.isSafeInteger(options.maxBufferedMessages) || options.maxBufferedMessages < 1)
@@ -2225,7 +2245,8 @@ class RecoveringJetStreamSession<T>
   }
 }
 
-function validateRecovery(options: JetStreamSessionRecoveryOptions): void {
+/** @internal */
+export function validateRecovery(options: JetStreamSessionRecoveryOptions): void {
   if (options.scope !== undefined && options.scope.length === 0) {
     throw new TypeError('JetStream recovery scope must not be empty')
   }
@@ -2244,7 +2265,8 @@ function validateRecovery(options: JetStreamSessionRecoveryOptions): void {
   }
 }
 
-function sessionContract<T>(options: JetStreamSessionSourceOptions<T>): string {
+/** @internal */
+export function sessionContract<T>(options: JetStreamSessionSourceOptions<T>): string {
   if (
     options.recovery &&
     (typeof options.recovery.delayMs === 'function' || options.recovery.shouldRetry) &&
@@ -2340,9 +2362,11 @@ export interface JetStreamStateReducer<Value, State> {
   readonly reduce: SessionReducer<JetStreamDelivery<Value>, State>
 }
 
-function reducingBatchPolicy<T>(
-  options: ReducingJetStreamSessionOptions<T>
-): Readonly<NatsailBatchPolicy<JetStreamDelivery<T>>> {
+/** @internal */
+export function reducingBatchPolicy<T>(options: {
+  readonly batchPolicy?: NatsailBatchPolicy<JetStreamDelivery<T>>
+  readonly liveBatchMs?: number
+}): Readonly<NatsailBatchPolicy<JetStreamDelivery<T>>> {
   if (
     options.liveBatchMs !== undefined &&
     (!Number.isFinite(options.liveBatchMs) || options.liveBatchMs < 0)
@@ -2357,6 +2381,234 @@ function reducingBatchPolicy<T>(
       ? {}
       : { maxWaitMs: options.liveBatchMs ?? configuredMaxWaitMs ?? 16 }),
   })
+}
+
+/** @internal Registry contract fields shared by batch-reducing sessions. */
+export function reducingBatchContractSuffix<T>(
+  batchPolicy: Readonly<NatsailBatchPolicy<JetStreamDelivery<T>>>,
+  workBudget: NatsailWorkBudget | undefined
+): string {
+  const batchContract = {
+    maxItems: batchPolicy.maxItems ?? null,
+    maxBytes: batchPolicy.maxBytes ?? null,
+    maxWaitMs: batchPolicy.maxWaitMs ?? null,
+  }
+  const workContract = workBudget ? { yieldAfterMs: workBudget.yieldAfterMs } : null
+  return `batch:${JSON.stringify(batchContract)}|work:${JSON.stringify(workContract)}`
+}
+
+/** @internal */
+export interface BatchReducingSessionConfig<
+  Value,
+  State,
+  Snapshot extends JetStreamStateSnapshot<State>,
+> {
+  readonly runtime: NatsRuntime
+  readonly subscriptionOptions: JetStreamSubscriptionOptions<Value>
+  readonly recovery: JetStreamSessionRecoveryOptions
+  readonly batchPolicy: Readonly<NatsailBatchPolicy<JetStreamDelivery<Value>>>
+  readonly scheduler: NatsailScheduler | undefined
+  readonly workBudget: NatsailWorkBudget | undefined
+  /**
+   * Maps an attempt failure before recovery decides whether to retry it. Calling `rebuild`
+   * makes the next attempt replay from `subscriptionOptions.start` into fresh state.
+   */
+  readonly transformError?: (error: unknown, rebuild: () => void) => unknown
+  readonly initialState: () => State
+  readonly applyBatch: (
+    state: State,
+    deliveries: readonly JetStreamDelivery<Value>[],
+    work: NatsailWorkController | undefined
+  ) => State | Promise<State>
+  /** Runs each time replay catches up, before that state is published. */
+  readonly onCatchUp?: (state: State) => State
+  readonly buildSnapshot: (base: JetStreamStateSnapshot<State>) => Snapshot
+}
+
+/**
+ * @internal Hosts a session that folds replay silently, publishes once at catch-up, and then
+ * publishes each live batch. It keeps the in-memory checkpoint, batcher, work budget, and
+ * package recovery for reducing and KV sessions.
+ */
+export function openBatchReducingSession<
+  Value,
+  State,
+  Snapshot extends JetStreamStateSnapshot<State>,
+>(
+  config: BatchReducingSessionConfig<Value, State, Snapshot>,
+  accept: (value: Snapshot) => Promise<void>
+): JetStreamLease<Value> {
+  const { runtime, batchPolicy } = config
+  // Create the memory checkpoint with each logical source lease. It survives
+  // package-owned retries, but a registry restart rebuilds state from replay.
+  // Saves coalesce per batch; every attempt flushes its applied cursor before it ends.
+  const withCheckpoint = (): JetStreamSubscriptionOptions<Value> => ({
+    ...config.subscriptionOptions,
+    resume: {
+      key: 'logical-session',
+      store: createMemoryCheckpointStore(),
+      coalesce: { maxItems: batchPolicy.maxItems! },
+    },
+  })
+  let effectiveOptions = withCheckpoint()
+  let state = config.initialState()
+  let hydrated = false
+  let hydrating: Promise<void> | undefined
+  let rebuildRequested = false
+  let rebuilds = 0
+  let cursor: StreamCursor | undefined
+  let replayDelivered = 0
+  let restarts = 0
+  let publishedPhase: JetStreamStatePhase = 'replaying'
+  let pending = Promise.resolve()
+  const work =
+    config.workBudget === undefined
+      ? undefined
+      : createNatsailWorkController(
+          config.workBudget,
+          runtime[NATS_RUNTIME_ADAPTER].telemetry,
+          'jetstream'
+        )
+
+  const snapshot = (phase: JetStreamStatePhase): JetStreamStateSnapshot<State> => ({
+    phase,
+    data: state,
+    ...(cursor === undefined ? {} : { cursor }),
+    restarts,
+    replay: {
+      delivered: replayDelivered,
+      ...(phase === 'live' ? { remaining: 0 } : {}),
+    },
+  })
+  const publish = (phase: JetStreamStatePhase) => {
+    publishedPhase = phase
+    const value = config.buildSnapshot(snapshot(phase))
+    const update = pending.then(() => accept(value))
+    pending = update.catch(() => undefined)
+    return update
+  }
+
+  const transformError =
+    config.transformError &&
+    ((error: unknown) =>
+      config.transformError!(error, () => {
+        rebuildRequested = true
+      }))
+
+  let activeBatcher: NatsailBatcher<JetStreamDelivery<Value>> | undefined
+  const hydrate = (result: JetStreamCatchUp) =>
+    (hydrating ??= (async () => {
+      const generation = rebuilds
+      await pending
+      // A live batch can still be applying; publish its state, not a state it then changes.
+      await activeBatcher?.settled()
+      if (generation !== rebuilds) return
+      hydrated = true
+      replayDelivered = result.delivered
+      // A live batch can commit while catch-up waits on the replaying snapshot.
+      if (result.cursor && (!cursor || result.cursor.sequence > cursor.sequence)) {
+        cursor = result.cursor
+      }
+      if (config.onCatchUp) state = config.onCatchUp(state)
+      await publish('live')
+    })())
+
+  const open = () => {
+    const rebuilding = rebuildRequested || (rebuilds > 0 && !hydrated)
+    if (rebuildRequested) {
+      // A fresh checkpoint store makes the next attempt replay from the configured start.
+      rebuildRequested = false
+      rebuilds += 1
+      effectiveOptions = withCheckpoint()
+      state = config.initialState()
+      hydrated = false
+      hydrating = undefined
+      cursor = undefined
+      replayDelivered = 0
+    }
+    const batcher: NatsailBatcher<JetStreamDelivery<Value>> = createNatsailBatcher(
+      batchPolicy,
+      async (deliveries) => {
+        state = await config.applyBatch(state, deliveries, work)
+        cursor = deliveries.at(-1)?.cursor ?? cursor
+        if (!hydrated) replayDelivered += deliveries.length
+        if (hydrated) {
+          const leasePhase = lease.inspect().phase
+          await publish(
+            leasePhase === 'connecting' ||
+              leasePhase === 'replaying' ||
+              leasePhase === 'reconnecting'
+              ? 'reconnecting'
+              : 'live'
+          )
+        }
+      },
+      {
+        scheduler: config.scheduler ?? natsailDefaultScheduler,
+        telemetry: runtime[NATS_RUNTIME_ADAPTER].telemetry,
+        source: 'jetstream',
+      }
+    )
+    activeBatcher = batcher
+    const handle = (delivery: JetStreamDelivery<Value>) => batcher.add(delivery)
+    const control: JetStreamBatchHandlerControl = {
+      flush: () => batcher.flush(),
+      backpressure: () => batcher.backpressure(),
+      pendingItems: () => batcher.pendingItems(),
+      barrier: (commit) => batcher.barrier(commit),
+      settled: () => batcher.settled(),
+      cancel: () => batcher.cancel(),
+    }
+    const subscription = new JetStreamSubscription(
+      runtime,
+      effectiveOptions,
+      handle,
+      control,
+      true,
+      transformError
+    )
+    // The lease's own catch-up settles once, so a rebuild hydrates from its attempt.
+    if (rebuilding) void subscription.caughtUp.then(hydrate).catch(() => undefined)
+    return subscription
+  }
+  const lease = recoverJetStream(runtime, effectiveOptions, config.recovery, open)
+  // Publish only once validation and the runtime reservation succeeded.
+  void publish('replaying')
+
+  const unsubscribe = lease.subscribe(() => {
+    const inspection = lease.inspect()
+    const phase = inspection.phase
+    restarts = inspection.restarts
+    if (!hydrated) return
+    if (
+      (phase === 'connecting' || phase === 'replaying' || phase === 'reconnecting') &&
+      publishedPhase !== 'reconnecting'
+    ) {
+      void publish('reconnecting')
+    } else if (phase === 'live' && publishedPhase === 'reconnecting') {
+      void publish('live')
+    }
+  })
+
+  const caughtUp = lease.caughtUp.then(async (result) => {
+    await hydrate(result)
+    return result
+  })
+  const ready = caughtUp.then(() => undefined)
+  void ready.catch(() => undefined)
+  void lease.closed.finally(unsubscribe).catch(() => undefined)
+
+  return {
+    ready,
+    caughtUp,
+    closed: lease.closed,
+    close: () => {
+      activeBatcher?.cancel()
+      return lease.close()
+    },
+    inspect: () => lease.inspect(),
+    subscribe: (listener) => lease.subscribe(listener),
+  } satisfies JetStreamLease<Value>
 }
 
 /**
@@ -2376,154 +2628,38 @@ export function createReducingJetStreamSessionSource<Value, State>(
   }
   if (options.recovery) validateRecovery(options.recovery)
   const batchPolicy = reducingBatchPolicy(options)
+  const {
+    batchPolicy: _batchPolicy,
+    liveBatchMs: _liveBatchMs,
+    scheduler,
+    workBudget,
+    recovery = {},
+    ...subscriptionOptions
+  } = options
 
-  return (accept) => {
-    // Create the memory checkpoint with each logical source lease. It survives
-    // package-owned retries, but a registry restart rebuilds state from replay.
-    // Saves coalesce per batch; every attempt flushes its applied cursor before it ends.
-    const {
-      batchPolicy: _batchPolicy,
-      liveBatchMs: _liveBatchMs,
-      scheduler: _scheduler,
-      workBudget: _workBudget,
-      recovery = {},
-      ...subscriptionOptions
-    } = options
-    const effectiveOptions: JetStreamSubscriptionOptions<Value> = {
-      ...subscriptionOptions,
-      resume: {
-        key: 'logical-session',
-        store: createMemoryCheckpointStore(),
-        coalesce: { maxItems: batchPolicy.maxItems! },
-      },
-    }
-    let state = reducer.initial()
-    let hydrated = false
-    let cursor: StreamCursor | undefined
-    let replayDelivered = 0
-    let restarts = 0
-    let publishedPhase: JetStreamStatePhase = 'replaying'
-    let pending = Promise.resolve()
-    const work =
-      options.workBudget === undefined
-        ? undefined
-        : createNatsailWorkController(
-            options.workBudget,
-            runtime[NATS_RUNTIME_ADAPTER].telemetry,
-            'jetstream'
-          )
-
-    const snapshot = (phase: JetStreamStatePhase): JetStreamStateSnapshot<State> => ({
-      phase,
-      data: state,
-      ...(cursor === undefined ? {} : { cursor }),
-      restarts,
-      replay: {
-        delivered: replayDelivered,
-        ...(phase === 'live' ? { remaining: 0 } : {}),
-      },
-    })
-    const publish = (phase: JetStreamStatePhase) => {
-      publishedPhase = phase
-      const value = snapshot(phase)
-      const update = pending.then(() => accept(value))
-      pending = update.catch(() => undefined)
-      return update
-    }
-
-    let activeBatcher: NatsailBatcher<JetStreamDelivery<Value>> | undefined
-    const open = () => {
-      const batcher: NatsailBatcher<JetStreamDelivery<Value>> = createNatsailBatcher(
+  return (accept) =>
+    openBatchReducingSession(
+      {
+        runtime,
+        subscriptionOptions,
+        recovery,
         batchPolicy,
-        async (deliveries) => {
+        scheduler,
+        workBudget,
+        initialState: () => reducer.initial(),
+        applyBatch: async (state, deliveries, work) => {
           work?.reset()
           let nextState = state
-          let nextCursor = cursor
-          let nextReplayDelivered = replayDelivered
           for (const delivery of deliveries) {
             nextState = await reducer.reduce(nextState, delivery)
             await work?.checkpoint()
-            nextCursor = delivery.cursor
-            if (!hydrated) nextReplayDelivered += 1
           }
-          state = nextState
-          cursor = nextCursor
-          replayDelivered = nextReplayDelivered
-          if (hydrated) {
-            const leasePhase = lease.inspect().phase
-            await publish(
-              leasePhase === 'connecting' ||
-                leasePhase === 'replaying' ||
-                leasePhase === 'reconnecting'
-                ? 'reconnecting'
-                : 'live'
-            )
-          }
+          return nextState
         },
-        {
-          scheduler: options.scheduler ?? natsailDefaultScheduler,
-          telemetry: runtime[NATS_RUNTIME_ADAPTER].telemetry,
-          source: 'jetstream',
-        }
-      )
-      activeBatcher = batcher
-      const handle = (delivery: JetStreamDelivery<Value>) => batcher.add(delivery)
-      const control: JetStreamBatchHandlerControl = {
-        flush: () => batcher.flush(),
-        backpressure: () => batcher.backpressure(),
-        pendingItems: () => batcher.pendingItems(),
-        barrier: (commit) => batcher.barrier(commit),
-        settled: () => batcher.settled(),
-        cancel: () => batcher.cancel(),
-      }
-      return new JetStreamSubscription(runtime, effectiveOptions, handle, control, true)
-    }
-    const lease = recoverJetStream(runtime, effectiveOptions, recovery, open)
-    // Publish only once validation and the runtime reservation succeeded.
-    void publish('replaying')
-
-    const unsubscribe = lease.subscribe(() => {
-      const inspection = lease.inspect()
-      const phase = inspection.phase
-      restarts = inspection.restarts
-      if (!hydrated) return
-      if (
-        (phase === 'connecting' || phase === 'replaying' || phase === 'reconnecting') &&
-        publishedPhase !== 'reconnecting'
-      ) {
-        void publish('reconnecting')
-      } else if (phase === 'live' && publishedPhase === 'reconnecting') {
-        void publish('live')
-      }
-    })
-
-    const caughtUp = lease.caughtUp.then(async (result) => {
-      await pending
-      hydrated = true
-      replayDelivered = result.delivered
-      // A live batch can commit while catch-up waits on the replaying snapshot.
-      if (result.cursor && (!cursor || result.cursor.sequence > cursor.sequence)) {
-        cursor = result.cursor
-      }
-      await publish('live')
-      return result
-    })
-    const ready = caughtUp.then(() => undefined)
-    void ready.catch(() => undefined)
-    void lease.closed.finally(unsubscribe).catch(() => undefined)
-
-    return {
-      ready,
-      caughtUp,
-      closed: lease.closed,
-      close: () => {
-        activeBatcher?.cancel()
-        return lease.close()
+        buildSnapshot: (base) => base,
       },
-      inspect: () => lease.inspect(),
-      subscribe: (listener) => lease.subscribe(listener),
-    } satisfies JetStreamLease<Value>
-  }
+      accept
+    )
 }
 
 /** Defines one atomic replay/live reduced state shared by every local projection. */
@@ -2534,16 +2670,9 @@ export function defineReducingJetStreamSession<Value, State>(
   reducer: JetStreamStateReducer<Value, State>
 ): SessionDefinition<JetStreamStateSnapshot<State>> {
   const effectiveOptions = { ...options, recovery: options.recovery ?? {} }
-  const resolvedBatchPolicy = reducingBatchPolicy(options)
-  const batchContract = {
-    maxItems: resolvedBatchPolicy.maxItems ?? null,
-    maxBytes: resolvedBatchPolicy.maxBytes ?? null,
-    maxWaitMs: resolvedBatchPolicy.maxWaitMs ?? null,
-  }
-  const workContract = options.workBudget ? { yieldAfterMs: options.workBudget.yieldAfterMs } : null
   return defineSession({
     key,
-    contract: `${sessionContract(effectiveOptions)}|reducer:${reducer.scope}|batch:${JSON.stringify(batchContract)}|work:${JSON.stringify(workContract)}`,
+    contract: `${sessionContract(effectiveOptions)}|reducer:${reducer.scope}|${reducingBatchContractSuffix(reducingBatchPolicy(options), options.workBudget)}`,
     source: createReducingJetStreamSessionSource(runtime, effectiveOptions, reducer),
   })
 }

@@ -72,3 +72,11 @@ export {
   type ReducingJetStreamSessionOptions,
   type StreamCursor,
 } from './ordered-session.js'
+
+export {
+  createKvSessionSource,
+  defineKvSession,
+  JetStreamKvBucketNotFoundError,
+  type KvSessionOptions,
+  type KvSessionSnapshot,
+} from './kv-session.js'
