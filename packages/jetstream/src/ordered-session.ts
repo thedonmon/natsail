@@ -1277,8 +1277,8 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease, JetStreamProcess
 
   private readonly readyState = deferred<void>()
   private readonly closedState = deferred<void>()
-  private consumer?: Consumer
-  private messages?: ConsumerMessages
+  private consumer: Consumer | undefined
+  private messages: ConsumerMessages | undefined
   private closeRequested = false
   /** Aborted by close() and abort() so a queued startup turn stops waiting. */
   private readonly stopRequested = new AbortController()
@@ -1639,6 +1639,9 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease, JetStreamProcess
       unregisterReset()
       this.options.signal?.removeEventListener('abort', abort)
       if (this.messages) await this.messages.close().catch(() => undefined)
+      // A stopped iterator keeps its buffered messages, and recovery can keep this attempt.
+      this.messages = undefined
+      this.consumer = undefined
       if (this.deleteOwnedOnClose && !this.abandoned) {
         try {
           await this.deleteOwnedConsumer()
@@ -2066,6 +2069,7 @@ class RecoveringJetStreamProcessor<T>
     try {
       const owner =
         this.retained?.openedConsumerCreated() === undefined ? this.owner : this.retained
+      this.owner = undefined
       await owner?.deleteOwnedConsumer()
       return failure
     } catch (cleanupError) {
