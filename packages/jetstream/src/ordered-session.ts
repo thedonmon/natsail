@@ -1286,6 +1286,8 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease, JetStreamProcess
   private settled = false
   private readySettled = false
   private ownedConsumerDeleted = false
+  /** When the consumer this attempt opened was created, so cleanup never deletes a replacement. */
+  private consumerCreated?: string
   private phase: JetStreamProcessorPhase = 'connecting'
   private error?: unknown
   private statusFailure?: Error
@@ -1459,6 +1461,7 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease, JetStreamProcess
         if (managed.state !== undefined) this.consumerState = managed.state
         this.consumer = await client.consumers.get(this.options.stream, this.options.consumer.name)
         consumerInfo = await this.consumer.info()
+        this.consumerCreated = consumerInfo.created
       } finally {
         release()
       }
@@ -1724,9 +1727,10 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease, JetStreamProcess
     if (this.options.consumer.mode !== 'owned' || this.ownedConsumerDeleted) {
       return
     }
-    // Re-read the metadata ownership marker immediately before deletion. A consumer
-    // can be externally replaced under the same durable name while a lease is open.
-    await this.controller.delete()
+    // Re-read the consumer immediately before deletion. Another controller can replace it
+    // under the same durable name, with the same ownership marker, while this lease is open.
+    if (this.consumerCreated === undefined) await this.controller.delete()
+    else await this.controller.deleteInstance(this.consumerCreated)
     this.ownedConsumerDeleted = true
   }
 

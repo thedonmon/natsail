@@ -54,7 +54,7 @@ Consumer ownership has three modes:
 
 - `bind` attaches to an administrator-managed consumer and never mutates it.
 - `ensure` creates or reuses a retained consumer and may update editable settings.
-- `owned` creates a durable consumer that the lease deletes when it closes and may safely recreate it.
+- `owned` creates a durable consumer that the lease deletes when it closes and may safely recreate it. The lease deletes only the consumer it opened. A replacement that another controller created under the same name, even with the same ownership marker, is left in place.
 
 `createJetStreamProcessorController()` exposes cached inspection plus authoritative refresh, reconciliation, pause, resume, owned consumer reset, and ownership-guarded delete. Operations are serialized. Reconciliation results distinguish unchanged, created, updated, recreated, and rejected outcomes and report normalized desired/active configuration plus editable and immutable drift. When processor startup is rejected, the `JetStreamProcessorReconciliationError` carries that rejected result as `error.result`. Pause, resume, reset, and delete return explicit `paused`, `resumed`, `reset`, or `deleted` status objects. `error`, `update-editable`, and `recreate-owned` policies cannot grant ownership that the consumer mode does not have.
 
