@@ -390,6 +390,18 @@ describe('Core NATS subject templates', () => {
 
       // @ts-expect-error an interpolated segment must not hide a partial-token parameter
       defineSubject(`${prefix}.{roomId}x`, natsCodecs.text)
+
+      const wildcardUnion = 'chat.lobby.msg' as 'chat.*.msg' | 'chat.lobby.msg'
+      // @ts-expect-error one member of a union template has a literal wildcard
+      defineSubject(wildcardUnion, natsCodecs.text).publish({}, 'hi')
+
+      const partialUnion = 'chat.{id}' as 'chat.{id}' | 'chat.{id}x'
+      // @ts-expect-error one member of a union template has a partial-token parameter
+      defineSubject(partialUnion, natsCodecs.text)
+
+      const duplicateUnion = 'chat.{id}' as 'chat.{id}' | 'chat.{id}.{id}'
+      // @ts-expect-error one member of a union template repeats a parameter
+      defineSubject(duplicateUnion, natsCodecs.text)
     }
     void typeChecks
   })
