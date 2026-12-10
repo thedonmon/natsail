@@ -1,5 +1,12 @@
 # @natsail/effect
 
+## 0.8.3
+
+### Patch Changes
+
+- Updated dependencies [92cd13b]
+  - @natsail/jetstream@0.12.0
+
 ## 0.8.2
 
 ### Patch Changes
