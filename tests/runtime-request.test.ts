@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { createNatsRuntime, natsCodecs, NatsRuntimeRequestAbortedError } from '@natsail/core'
+import {
+  createNatsRuntime,
+  natsCodecs,
+  NatsRuntimeRequestAbortedError,
+  requestMany,
+} from '@natsail/core'
 
 describe('runtime request pre-connect validation', () => {
   it('does not connect when request or requestMany is already aborted', async () => {
@@ -20,7 +25,7 @@ describe('runtime request pre-connect validation', () => {
       code: 'request-aborted',
     })
 
-    const iterable = runtime.requestMany({
+    const iterable = requestMany(runtime, {
       subject: 'operations.cancelled',
       maxResponses: 5,
       signal: controller.signal,
@@ -136,8 +141,8 @@ describe('runtime request pre-connect validation', () => {
       const connect = vi.fn()
       const runtime = createNatsRuntime({ connect })
 
-      expect(() => runtime.requestMany(options as never)).toThrow(errorType)
-      expect(() => runtime.requestMany(options as never)).toThrow(message)
+      expect(() => requestMany(runtime, options as never)).toThrow(errorType)
+      expect(() => requestMany(runtime, options as never)).toThrow(message)
       expect(connect).not.toHaveBeenCalled()
       await runtime.close()
     }
@@ -158,11 +163,11 @@ describe('runtime request pre-connect validation', () => {
       } as never)
     ).rejects.toThrow('exactly one codec or decode function')
 
-    expect(() => runtime.requestMany({ subject: 'ops.missing', maxResponses: 2 } as never)).toThrow(
+    expect(() => requestMany(runtime, { subject: 'ops.missing', maxResponses: 2 } as never)).toThrow(
       'exactly one codec or decode function'
     )
     expect(() =>
-      runtime.requestMany({
+      requestMany(runtime, {
         subject: 'ops.ambiguous',
         maxResponses: 2,
         codec: natsCodecs.text,
