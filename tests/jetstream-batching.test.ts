@@ -1,7 +1,7 @@
 import type { Consumer, ConsumerMessages, JsMsg } from '@nats-io/jetstream'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { natsCodecs } from '@natsail/core'
+import { natsCodecs, NatsRuntimeLimitError } from '@natsail/core'
 import {
   createReducingJetStreamSessionSource,
   defineReducingJetStreamSession,
@@ -499,6 +499,30 @@ describe('defineReducingJetStreamSession', () => {
         reducer
       )
     ).toThrow('cannot resume')
+  })
+
+  it.each([
+    { recovery: { maxAttempts: 0 }, error: RangeError },
+    { recovery: { delayMs: -1 }, error: RangeError },
+    { recovery: { scope: '' }, error: TypeError },
+  ])('rejects recovery $recovery when the source is created', ({ recovery, error }) => {
+    const active = fakeConnectionRuntime()
+    expect(() =>
+      createReducingJetStreamSessionSource(active, { ...streamOptions, recovery }, reducer)
+    ).toThrow(error)
+  })
+
+  it('publishes no state when the runtime refuses the consumer reservation', async () => {
+    const active = fakeConnectionRuntime({ limits: { maxJetStreamConsumers: 0 } })
+    const accept = vi.fn(async () => undefined)
+    const source = createReducingJetStreamSessionSource(active, streamOptions, reducer)
+
+    expect(() => source(accept)).toThrow(NatsRuntimeLimitError)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(accept).not.toHaveBeenCalled()
+    expect(active.inspect()).toMatchObject({ activeResources: 0, usedJetStreamConsumers: 0 })
+    await active.close()
   })
 
   it('rejects caughtUp when the lease closes before replay catches up', async () => {

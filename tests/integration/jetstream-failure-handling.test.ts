@@ -7,7 +7,12 @@ import {
 } from '@nats-io/jetstream'
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { createNatsRuntime, natsCodecs, type NatsPayloadCodec } from '@natsail/core'
+import {
+  createNatsRuntime,
+  natsCodecs,
+  type NatsPayloadCodec,
+  type NatsRuntimeEvent,
+} from '@natsail/core'
 import {
   consumeJetStream,
   createReducingJetStreamSessionSource,
@@ -208,6 +213,72 @@ describe('JetStream failure handling and delivery headers', () => {
       expect(consumerCreates).toHaveLength(1)
       expect(latest?.restarts ?? 0).toBe(0)
     })
+  })
+
+  describe('throwing lease listeners', () => {
+    it.each(['ordered', 'processor'] as const)(
+      'settle a closing %s lease, release its reservation, and report the listener',
+      async (kind) => {
+        const { client, manager, runtime, stream, subject, consumer } = await fixture(
+          `listener-${kind}`
+        )
+        const events: NatsRuntimeEvent[] = []
+        void (async () => {
+          for await (const event of runtime.events) events.push(event)
+        })()
+        await client.publish(subject, 'one')
+        const received: string[] = []
+        const lease =
+          kind === 'ordered'
+            ? consumeJetStream(
+                runtime,
+                { stream, filter: subject, start: 'all', codec: natsCodecs.text },
+                ({ value }) => {
+                  received.push(value)
+                }
+              )
+            : processJetStream(
+                runtime,
+                {
+                  stream,
+                  consumer: { mode: 'owned', name: consumer },
+                  filter: subject,
+                  start: 'all',
+                  codec: natsCodecs.text,
+                },
+                ({ value }) => {
+                  received.push(value)
+                }
+              )
+        lease.subscribe(() => {
+          if (lease.inspect().phase === 'closed') throw new TypeError('listener bug')
+        })
+        await lease.ready
+        await expect.poll(() => received).toEqual(['one'])
+
+        void lease.close()
+        const outcome = await Promise.race([
+          lease.closed.then(
+            () => 'closed',
+            (error: unknown) => error
+          ),
+          new Promise((resolve) => setTimeout(() => resolve('still open'), 2_000)),
+        ])
+
+        expect(outcome).toBe('closed')
+        await expect
+          .poll(() => runtime.inspect())
+          .toMatchObject({ activeResources: 0, usedJetStreamConsumers: 0 })
+        await expect
+          .poll(() =>
+            events.filter((event) => event.type === 'diagnostic' && event.code === 'listener-failed')
+          )
+          .toHaveLength(1)
+        const consumers: string[] = []
+        for await (const info of manager.consumers.list(stream)) consumers.push(info.name)
+        expect(consumers).toEqual([])
+      }
+    )
   })
 
   describe('delivery headers', () => {

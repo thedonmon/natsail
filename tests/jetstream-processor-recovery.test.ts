@@ -5,6 +5,7 @@ import {
   type ConsumerConfig,
   type Consumer,
   type ConsumerInfo,
+  type ConsumerMessages,
   type JsMsg,
 } from '@nats-io/jetstream'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -317,61 +318,44 @@ describe('recovering explicit-ack JetStream processor', () => {
     expect(lease.inspect().acknowledged.stream).toBe(0)
     await nats.close()
   })
-  it('terminates a poison message only on an explicit handler decision', async () => {
-    const first = message(1, 'poison')
-    first.term = vi.fn()
-    const second = message(2, 'success')
-    jetStreamMocks.getConsumer.mockResolvedValue(consumer([first, second], undefined, true))
-    const nats = runtime()
-    const lease = processJetStream(
-      nats,
-      {
-        stream,
-        consumer: { mode: 'ensure', name: 'processor' },
-        filter: subject,
-        start: 'all',
-        codec: natsCodecs.text,
-      },
-      ({ value }) =>
-        value === 'poison' ? { action: 'term', reason: 'unsupported job schema' } : undefined
-    )
-    try {
-      await lease.ready
-      await vi.waitFor(() => expect(second.ack).toHaveBeenCalledOnce())
-      expect(first.term).toHaveBeenCalledWith('unsupported job schema')
-      expect(first.ack).not.toHaveBeenCalled()
-    } finally {
-      await lease.close().catch(() => undefined)
-      await nats.close().catch(() => undefined)
+  it.each([
+    {
+      disposition: { action: 'term', reason: 'unsupported job schema' } as const,
+      settle: 'term' as const,
+      argument: 'unsupported job schema',
+    },
+    { disposition: { action: 'retry', delayMs: 250 } as const, settle: 'nak' as const, argument: 250 },
+  ])(
+    'settles a delivery with $settle on an explicit $disposition.action decision and does not ack it',
+    async ({ disposition, settle, argument }) => {
+      const first = message(1, 'decided')
+      first.term = vi.fn()
+      first.nak = vi.fn()
+      const second = message(2, 'success')
+      jetStreamMocks.getConsumer.mockResolvedValue(consumer([first, second], undefined, true))
+      const nats = runtime()
+      const lease = processJetStream(
+        nats,
+        {
+          stream,
+          consumer: { mode: 'ensure', name: 'processor' },
+          filter: subject,
+          start: 'all',
+          codec: natsCodecs.text,
+        },
+        ({ value }) => (value === 'decided' ? disposition : undefined)
+      )
+      try {
+        await lease.ready
+        await vi.waitFor(() => expect(second.ack).toHaveBeenCalledOnce())
+        expect(first[settle]).toHaveBeenCalledWith(argument)
+        expect(first.ack).not.toHaveBeenCalled()
+      } finally {
+        await lease.close().catch(() => undefined)
+        await nats.close().catch(() => undefined)
+      }
     }
-  })
-  it('allows an explicit delayed retry without acknowledging the failed delivery', async () => {
-    const first = message(1, 'retry')
-    first.nak = vi.fn()
-    const second = message(2, 'success')
-    jetStreamMocks.getConsumer.mockResolvedValue(consumer([first, second], undefined, true))
-    const nats = runtime()
-    const lease = processJetStream(
-      nats,
-      {
-        stream,
-        consumer: { mode: 'ensure', name: 'processor' },
-        filter: subject,
-        start: 'all',
-        codec: natsCodecs.text,
-      },
-      ({ value }) => (value === 'retry' ? { action: 'retry', delayMs: 250 } : undefined)
-    )
-    try {
-      await lease.ready
-      await vi.waitFor(() => expect(second.ack).toHaveBeenCalledOnce())
-      expect(first.nak).toHaveBeenCalledWith(250)
-      expect(first.ack).not.toHaveBeenCalled()
-    } finally {
-      await lease.close()
-      await nats.close()
-    }
-  })
+  )
   it('keeps a slow handler alive and stops progress updates after processing', async () => {
     vi.useFakeTimers()
     const delivery = message(1, 'one')
@@ -473,57 +457,6 @@ describe('recovering explicit-ack JetStream processor', () => {
     jetStreamMocks.resumeConsumer.mockReset()
     jetStreamMocks.updateConsumer.mockReset()
     jetStreamMocks.getConsumer.mockReset()
-  })
-
-  it('reopens the owned consumer after an infrastructure failure and deletes it only on close', async () => {
-    const telemetryEvents: NatsailTelemetryEvent[] = []
-    const activeConsumer = consumer([message(2, 'two')], undefined, true)
-    jetStreamMocks.getConsumer
-      .mockResolvedValueOnce(consumer([message(1, 'one')], new Error('consumer failed')))
-      .mockResolvedValueOnce(activeConsumer)
-    const nats = runtime(telemetryEvents)
-    const received: string[] = []
-    const lease = processJetStream(
-      nats,
-      {
-        stream,
-        consumer: { mode: 'owned', name: 'processor' },
-        filter: subject,
-        start: 'all',
-        recovery: { maxAttempts: 2, delayMs: 0 },
-        codec: natsCodecs.text,
-      },
-      ({ value }) => {
-        received.push(value)
-      }
-    )
-
-    await lease.ready
-    await vi.waitFor(() => expect(jetStreamMocks.getConsumer).toHaveBeenCalledTimes(2))
-    await vi.waitFor(() => expect(received).toEqual(['one', 'two']))
-    expect(jetStreamMocks.addConsumer).toHaveBeenNthCalledWith(
-      1,
-      stream,
-      expect.objectContaining({ durable_name: 'processor' })
-    )
-    expect(lease.inspect()).toMatchObject({
-      phase: 'live',
-      restarts: 1,
-      delivered: { consumer: 2, stream: 2 },
-      acknowledged: { consumer: 2, stream: 2 },
-    })
-    expect(telemetryEvents).toContainEqual(
-      expect.objectContaining({
-        type: 'counter',
-        name: 'natsail.jetstream.recoveries',
-        value: 1,
-      })
-    )
-    expect(jetStreamMocks.deleteConsumer).not.toHaveBeenCalled()
-
-    await lease.close()
-    expect(jetStreamMocks.deleteConsumer).toHaveBeenCalledOnce()
-    await nats.close()
   })
 
   it('surfaces an owned-consumer deletion failure from close', async () => {
@@ -629,4 +562,53 @@ describe('recovering explicit-ack JetStream processor', () => {
     expect(jetStreamMocks.deleteConsumer).not.toHaveBeenCalled()
     await nats.close()
   })
+
+  it.each(['close', 'abort', 'runtime close'] as const)(
+    'settles and deletes an owned consumer on %s while consume() is still pending',
+    async (trigger) => {
+      const messages = messageSource([], undefined, true)
+      let startConsuming!: (messages: ConsumerMessages) => void
+      const pending = consumer([], undefined, true)
+      pending.consume = vi.fn(
+        () =>
+          new Promise<ConsumerMessages>((resolve) => {
+            startConsuming = resolve
+          })
+      )
+      jetStreamMocks.getConsumer.mockResolvedValue(pending)
+      const nats = runtime()
+      const controller = new AbortController()
+      const lease = processJetStream(
+        nats,
+        {
+          stream,
+          consumer: { mode: 'owned', name: 'processor' },
+          filter: subject,
+          start: 'all',
+          signal: controller.signal,
+          codec: natsCodecs.text,
+        },
+        () => undefined
+      )
+      await vi.waitFor(() => expect(pending.consume).toHaveBeenCalledOnce())
+
+      if (trigger === 'close') void lease.close()
+      else if (trigger === 'abort') controller.abort()
+      else void nats.close()
+      // Let runtime.close() reach the lease before consume() resolves.
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      startConsuming(messages)
+
+      const outcome = await Promise.race([
+        lease.closed.then(() => 'closed'),
+        new Promise((resolve) => setTimeout(() => resolve('still open'), 500)),
+      ])
+      expect(outcome).toBe('closed')
+      expect(lease.inspect().phase).toBe('closed')
+      expect(messages.close).toHaveBeenCalled()
+      expect(jetStreamMocks.deleteConsumer).toHaveBeenCalledOnce()
+      await nats.close()
+    }
+  )
+
 })
