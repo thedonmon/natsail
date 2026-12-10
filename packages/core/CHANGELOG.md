@@ -29,6 +29,9 @@
   - `@natsail/rxjs` uses the shared core batch window and coalescing rule. Its behavior does not change.
 
 - 18eb356: Add bounded Core NATS subscriptions (`maxPending` with a required `overflow: 'close' | 'drop-oldest'`, `CoreSubscriptionLease.inspect()`, and `NatsSubscriptionOverflowError`) integrated with `limits.maxBufferedMessages`, diagnostics, and telemetry, and avoid per-message promise and context allocations on synchronous Core decode and handler loops.
+
+  Breaking: `CoreSubscriptionLease` now requires `inspect()`. Code that implements the lease itself, such as a test mock of `runtime.subscribe()`, must add it.
+
 - 3e3ad1d: Add `requestMany(runtime, options)` (`CoreRequestManyOptions<T>`, `CoreRequestManyBaseOptions<T>`) for scatter-gather requests over Core NATS with `maxResponses`, `timeoutMs`, `stallMs`, `until`, `AbortSignal` and `runtime.close()` cancellation (`NatsRuntimeRequestAbortedError.code = 'request-aborted'`), fail-on-no-responders semantics, and `natsail.core.request.responses` telemetry. It is a standalone function, so runtime-only bundles do not include it. Each returned iterable sends one request and throws `NatsRequestManyReuseError` on a second iteration, and `runtime.close()` stops an abandoned iterator without waiting for the shutdown timeout.
 - c479b8c: Add typed subject templates (`defineSubject`, `wildcard`, and `NatsSubjectTemplateError`) to `@natsail/core` for type-safe parameter binding, payload codec pairing, and explicit subscribe-only wildcard matching. Templates must have a literal type, and duplicate parameters, partial-token parameters, and concrete `subject()`/`publish()` calls on literal wildcard templates are compile errors.
 - 4dc8c67: Give the telemetry reporter counter, gauge and duration methods and make JetStream deliveries cheaper to measure.
