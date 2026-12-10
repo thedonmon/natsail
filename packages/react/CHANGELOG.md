@@ -1,5 +1,13 @@
 # @natsail/react
 
+## 0.9.1
+
+### Patch Changes
+
+- Updated dependencies [9f95491]
+- Updated dependencies [c632cf7]
+  - @natsail/jetstream@0.11.0
+
 ## 0.9.0
 
 ### Minor Changes
