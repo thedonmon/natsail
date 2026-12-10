@@ -2,6 +2,7 @@ import type { Msg, NatsConnection, Status, Subscription } from '@nats-io/nats-co
 import { describe, expect, it, vi } from 'vitest'
 
 import {
+  createNatsailTelemetryReporter,
   createNatsRuntime,
   NATS_RUNTIME_ADAPTER,
   natsCodecs,
@@ -315,5 +316,157 @@ describe('NATSail telemetry', () => {
     )
     expect(JSON.stringify(events)).not.toContain('secret-session-key')
     await registry.close()
+  })
+})
+
+describe('NATSail telemetry reporter', () => {
+  it('does nothing and never reads the clock without a sink', () => {
+    const now = vi.fn(() => 5)
+    const reporter = createNatsailTelemetryReporter({ clock: { now } })
+
+    reporter.counter('natsail.jetstream.deliveries', 1, { source: 'jetstream' })
+    reporter.gauge('natsail.jetstream.replay.remaining', 3)
+    reporter.duration('natsail.jetstream.handler.duration', 1)
+
+    expect(reporter.enabled).toBe(false)
+    expect(now).not.toHaveBeenCalled()
+  })
+
+  it('stamps events from the clock and measures durations from it', () => {
+    const clock = { value: 10 }
+    const events: NatsailTelemetryEvent[] = []
+    const reporter = createNatsailTelemetryReporter({
+      sink: { record: (event) => events.push(event) },
+      clock: { now: () => clock.value },
+    })
+
+    const startedAt = reporter.now()
+    clock.value = 14
+    reporter.counter('natsail.jetstream.deliveries', 2)
+    reporter.gauge('natsail.jetstream.replay.remaining', 7, { source: 'jetstream' })
+    reporter.duration('natsail.jetstream.handler.duration', startedAt)
+    reporter.duration('natsail.jetstream.handler.duration', 20)
+    reporter.duration('natsail.jetstream.handler.duration', Number.NEGATIVE_INFINITY)
+
+    expect(events).toEqual([
+      { type: 'counter', name: 'natsail.jetstream.deliveries', value: 2, at: 14 },
+      {
+        type: 'gauge',
+        name: 'natsail.jetstream.replay.remaining',
+        value: 7,
+        at: 14,
+        attributes: { source: 'jetstream' },
+      },
+      { type: 'duration', name: 'natsail.jetstream.handler.duration', durationMs: 4, at: 14 },
+      { type: 'duration', name: 'natsail.jetstream.handler.duration', durationMs: 0, at: 14 },
+      { type: 'duration', name: 'natsail.jetstream.handler.duration', durationMs: 0, at: 14 },
+    ])
+  })
+
+  it.each([
+    ['throws', () => {
+      throw new Error('clock unavailable')
+    }],
+    ['returns NaN', () => Number.NaN],
+    ['returns Infinity', () => Number.POSITIVE_INFINITY],
+  ])('reads a clock that %s as 0', (_label, now) => {
+    const events: NatsailTelemetryEvent[] = []
+    const reporter = createNatsailTelemetryReporter({
+      sink: { record: (event) => events.push(event) },
+      clock: { now },
+    })
+
+    expect(reporter.now()).toBe(0)
+    reporter.counter('natsail.jetstream.deliveries', 1)
+    reporter.duration('natsail.jetstream.handler.duration', 5)
+    reporter.duration('natsail.jetstream.handler.duration', Number.NaN)
+
+    expect(events.map((event) => event.at)).toEqual([0, 0, 0])
+    expect(events.flatMap((event) => (event.type === 'duration' ? [event.durationMs] : []))).toEqual(
+      [0, 0]
+    )
+  })
+
+  it('isolates a throwing sink from every measurement', () => {
+    const reporter = createNatsailTelemetryReporter({
+      sink: {
+        record: () => {
+          throw new Error('telemetry backend unavailable')
+        },
+      },
+    })
+
+    expect(() => {
+      reporter.counter('natsail.jetstream.deliveries', 1, { source: 'jetstream' })
+      reporter.gauge('natsail.jetstream.replay.remaining', 1)
+      reporter.duration('natsail.jetstream.handler.duration', 0)
+    }).not.toThrow()
+  })
+
+  it('merges reporter attributes per reporter, with event keys winning', () => {
+    const shared = Object.freeze({ outcome: 'success', source: 'jetstream' })
+    const events: NatsailTelemetryEvent[] = []
+    const sink = { record: (event: NatsailTelemetryEvent) => events.push(event) }
+    const orders = createNatsailTelemetryReporter({
+      sink,
+      attributes: { service: 'orders', outcome: 'caller-value' },
+    })
+    const billing = createNatsailTelemetryReporter({ sink, attributes: { service: 'billing' } })
+    const unattributed = createNatsailTelemetryReporter({ sink })
+
+    orders.counter('natsail.jetstream.deliveries', 1, shared)
+    billing.counter('natsail.jetstream.deliveries', 1, shared)
+    orders.counter('natsail.jetstream.deliveries', 1, shared)
+    orders.counter('natsail.jetstream.deliveries', 1)
+    unattributed.counter('natsail.jetstream.deliveries', 1, shared)
+
+    expect(events.map((event) => event.attributes)).toEqual([
+      { service: 'orders', outcome: 'success', source: 'jetstream' },
+      { service: 'billing', outcome: 'success', source: 'jetstream' },
+      { service: 'orders', outcome: 'success', source: 'jetstream' },
+      { service: 'orders', outcome: 'caller-value' },
+      { outcome: 'success', source: 'jetstream' },
+    ])
+    // Repeated merges of one frozen object reuse a single result per reporter.
+    expect(events[2]!.attributes).toBe(events[0]!.attributes)
+    expect(events[1]!.attributes).not.toBe(events[0]!.attributes)
+    expect(events[4]!.attributes).toBe(shared)
+  })
+
+  it('keeps a sink that mutates attributes from changing later events or caller objects', () => {
+    const received: Array<Record<string, unknown>> = []
+    const sink = {
+      record: (event: NatsailTelemetryEvent) => {
+        const attributes = event.attributes as Record<string, unknown> | undefined
+        if (attributes) Reflect.set(attributes, 'source', 'mutated-by-sink')
+        received.push({ ...attributes })
+      },
+    }
+    const withBase = createNatsailTelemetryReporter({ sink, attributes: { service: 'orders' } })
+    const withoutBase = createNatsailTelemetryReporter({ sink })
+    const frozen = Object.freeze({ source: 'jetstream' })
+    const reused = { source: 'session' }
+
+    withBase.counter('natsail.jetstream.deliveries', 1, frozen)
+    withBase.counter('natsail.jetstream.deliveries', 1, frozen)
+    withBase.counter('natsail.jetstream.deliveries', 1)
+    withBase.counter('natsail.jetstream.deliveries', 1)
+    withoutBase.counter('natsail.session.references', 1, reused)
+    withoutBase.counter('natsail.session.references', 1, reused)
+    withBase.counter('natsail.session.references', 1, reused)
+    reused.source = 'caller-update'
+    withBase.counter('natsail.session.references', 1, reused)
+
+    expect(received).toEqual([
+      { service: 'orders', source: 'jetstream' },
+      { service: 'orders', source: 'jetstream' },
+      { service: 'orders' },
+      { service: 'orders' },
+      { source: 'session' },
+      { source: 'session' },
+      { service: 'orders', source: 'session' },
+      { service: 'orders', source: 'caller-update' },
+    ])
+    expect(frozen).toEqual({ source: 'jetstream' })
   })
 })

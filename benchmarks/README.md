@@ -18,6 +18,17 @@ The JSON schema is identified by `schemaVersion`. Every RxJS and Effect result r
 
 This is a local synthetic adapter-path comparison, not a NATS server-throughput claim or a representative hardware baseline. Use the RxJS and Effect browser labs for end-to-end retained replay, adapter batching, telemetry, and rendering measurements.
 
+## Telemetry overhead
+
+`benchmarks/telemetry-overhead.mjs` measures the ordered JetStream delivery path that sessions use, with no telemetry sink, a no-op sink, a counting sink, and a counting sink with runtime attributes. It runs the built `consumeJetStream` against in-memory messages in place of a server, so the numbers show NATSail's own per-delivery cost, and reports the median nanoseconds per delivery for replayed and live messages.
+
+```sh
+pnpm --silent --filter @natsail/jetstream... build
+node benchmarks/telemetry-overhead.mjs --messages=200000 --iterations=7
+```
+
+The no-sink result is the baseline. The gap to the sink results is what telemetry costs per delivery.
+
 ## Browser broker fan-out
 
 `benchmarks/browser-broker-fanout.mjs` measures the SharedWorker host's per-delivery cost as the tab count grows. It drives a real `createBrowserBrokerWorker` host through fake MessagePorts: one physical source, every tab subscribed to it, and every batch acknowledged as soon as it is posted. It reports nanoseconds per delivery and per tab delivery.

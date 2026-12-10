@@ -6,12 +6,12 @@ import { build } from 'vite'
 
 // Gzipped NATSail code, including workspace dependencies but excluding host libraries/transports.
 const budgets = {
-  '@natsail/core': 8_670,
+  '@natsail/core': 8_762,
   '@natsail/checkpoints': 1_600,
   '@natsail/session': 4_000,
   '@natsail/jetstream': 18_000,
   '@natsail/react': 18_500,
-  '@natsail/rxjs': 8_900,
+  '@natsail/rxjs': 8_995,
   '@natsail/effect': 20_000,
   '@natsail/browser-broker': 12_000,
   '@natsail/opentelemetry': 600,
@@ -69,7 +69,7 @@ export async function verifyConsumerBundles(consumerRoot) {
   const runtime = await bundle(
     'core/runtime-only',
     "export { createNatsRuntime } from '@natsail/core'\n",
-    7_100
+    7_175
   )
   assert(
     !runtime.outputs.some(

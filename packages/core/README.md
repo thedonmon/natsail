@@ -90,6 +90,8 @@ const runtime = createNatsRuntime({
 
 The runtime reports connection attempts and recovery, publish/request duration and outcome, resource allocations, current reservations, configured limits, and slow-consumer signals. JetStream and Effect add their measurements through the same reporter.
 
+Adapter packages measure through `runtime[NATS_RUNTIME_ADAPTER].telemetry`, or through their own `createNatsailTelemetryReporter({ sink, clock, attributes })`. The reporter has `counter(name, value, attributes?)`, `gauge(name, value, attributes?)`, and `duration(name, startedAt, attributes?)`, where `startedAt` comes from `now()`. Without a sink these do nothing and never read the clock. Each event takes `at` from the clock, and a clock that throws or returns a non-finite value reads as 0. Sinks receive frozen attribute objects. Pass frozen constants on hot paths so the reporter merges each one with its own attributes only once.
+
 Caller attributes must be primitive and low-cardinality. NATSail's internal attributes win on key collisions. Default events never contain subjects, payloads, credentials, session/checkpoint keys, stream names, or consumer names. Measurements do not enter `runtime.events`.
 
 The sink runs inline. Enqueue work and avoid blocking I/O. Sink exceptions are ignored, but NATSail cannot preempt a blocking callback. Tests and deterministic hosts can supply `telemetryClock: { now }`.

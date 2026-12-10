@@ -25,9 +25,6 @@ import {
   type NatsailScheduler,
   type NatsPayloadCodec,
   type NatsailTelemetryAttributes,
-  type NatsailTelemetryCounterName,
-  type NatsailTelemetryDurationName,
-  type NatsailTelemetryGaugeName,
   type NatsailTelemetryReporter,
   type NatsailWorkBudget,
   type NatsRuntime,
@@ -589,54 +586,48 @@ function combineOperationFailures(primary: unknown, cleanup: unknown): unknown {
     : new AggregateError([primary, cleanup], 'JetStream operation and cleanup both failed')
 }
 
-function recordCounter(
-  telemetry: NatsailTelemetryReporter,
-  name: NatsailTelemetryCounterName,
-  value: number,
-  attributes?: NatsailTelemetryAttributes
-): void {
-  if (!telemetry.enabled) return
-  telemetry.record({
-    type: 'counter',
-    name,
-    value,
-    at: telemetry.now(),
-    ...(attributes === undefined ? {} : { attributes }),
-  })
-}
+type TelemetryOutcome = 'success' | 'failure'
 
-function recordGauge(
-  telemetry: NatsailTelemetryReporter,
-  name: NatsailTelemetryGaugeName,
-  value: number,
-  attributes?: NatsailTelemetryAttributes
-): void {
-  if (!telemetry.enabled) return
-  telemetry.record({
-    type: 'gauge',
-    name,
-    value,
-    at: telemetry.now(),
-    ...(attributes === undefined ? {} : { attributes }),
-  })
-}
+const outcomes = <A>(build: (outcome: TelemetryOutcome) => A) => ({
+  success: build('success'),
+  failure: build('failure'),
+})
+// Indexed by `redelivered ? 1 : 0`.
+const byRedelivery = (attributes: NatsailTelemetryAttributes) =>
+  [
+    Object.freeze({ ...attributes, redelivered: false }),
+    Object.freeze({ ...attributes, redelivered: true }),
+  ] as const
+const withOutcome = (attributes: NatsailTelemetryAttributes) =>
+  outcomes((outcome) => Object.freeze({ ...attributes, outcome }))
+const withOutcomeAndRedelivery = (attributes: NatsailTelemetryAttributes) =>
+  outcomes((outcome) => byRedelivery({ ...attributes, outcome }))
 
-function recordDuration(
-  telemetry: NatsailTelemetryReporter,
-  name: NatsailTelemetryDurationName,
-  startedAt: number,
-  attributes?: NatsailTelemetryAttributes
-): void {
-  if (!telemetry.enabled) return
-  const at = telemetry.now()
-  telemetry.record({
-    type: 'duration',
-    name,
-    durationMs: Math.max(0, at - startedAt),
-    at,
-    ...(attributes === undefined ? {} : { attributes }),
-  })
+const jetStreamAttributes = Object.freeze({ source: 'jetstream' })
+const orderedDeliveryAttributes = {
+  initial: byRedelivery({ delivery: 'initial', source: 'jetstream' }),
+  live: byRedelivery({ delivery: 'live', source: 'jetstream' }),
 }
+const orderedHandlerAttributes = {
+  initial: withOutcome({ delivery: 'initial', operation: 'ordered-handler', source: 'jetstream' }),
+  live: withOutcome({ delivery: 'live', operation: 'ordered-handler', source: 'jetstream' }),
+}
+const checkpointAttributes = {
+  load: withOutcome({ operation: 'load', source: 'jetstream' }),
+  save: withOutcome({ operation: 'save', source: 'jetstream' }),
+}
+const processorDeliveryAttributes = byRedelivery(jetStreamAttributes)
+const processorHandlerAttributes = withOutcomeAndRedelivery({
+  operation: 'processor-handler',
+  source: 'jetstream',
+})
+const acknowledgementAttributes = {
+  ack: withOutcomeAndRedelivery({ operation: 'ack', source: 'jetstream' }),
+  nak: withOutcomeAndRedelivery({ operation: 'nak', source: 'jetstream' }),
+  term: withOutcomeAndRedelivery({ operation: 'term', source: 'jetstream' }),
+}
+// The replay.remaining gauge is sampled on phase changes and every 100th replayed delivery.
+const replayGaugeInterval = 100
 
 async function measureCheckpoint<T>(
   telemetry: NatsailTelemetryReporter,
@@ -646,18 +637,18 @@ async function measureCheckpoint<T>(
   const startedAt = telemetry.enabled ? telemetry.now() : 0
   try {
     const result = await run()
-    recordDuration(telemetry, 'natsail.checkpoint.operation.duration', startedAt, {
-      operation,
-      outcome: 'success',
-      source: 'jetstream',
-    })
+    telemetry.duration(
+      'natsail.checkpoint.operation.duration',
+      startedAt,
+      checkpointAttributes[operation].success
+    )
     return result
   } catch (error) {
-    recordDuration(telemetry, 'natsail.checkpoint.operation.duration', startedAt, {
-      operation,
-      outcome: 'failure',
-      source: 'jetstream',
-    })
+    telemetry.duration(
+      'natsail.checkpoint.operation.duration',
+      startedAt,
+      checkpointAttributes[operation].failure
+    )
     throw error
   }
 }
@@ -667,7 +658,7 @@ function reportConsumerBufferSignal(
   notification: ConsumerNotification
 ): void {
   if (notification.type !== 'discard' && notification.type !== 'exceeded_limits') return
-  recordCounter(telemetry, 'natsail.buffer.signals', 1, {
+  telemetry.counter('natsail.buffer.signals', 1, {
     source: 'jetstream',
     signal: notification.type === 'discard' ? 'discard' : 'limits-exceeded',
   })
@@ -818,6 +809,7 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
   private initialPending = 0
   private initialDelivered = 0
   private remaining = 0
+  private reportedRemaining: number | undefined
   private cursor?: StreamCursor
   private error?: unknown
   private readonly telemetry: NatsailTelemetryReporter
@@ -946,9 +938,7 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
       const consumerInfo = await this.consumer.info()
       this.initialPending = consumerInfo.num_pending
       this.remaining = consumerInfo.num_pending
-      recordGauge(this.telemetry, 'natsail.jetstream.replay.remaining', this.remaining, {
-        source: 'jetstream',
-      })
+      this.reportRemaining()
       this.setPhase(this.initialPending === 0 ? 'live' : 'replaying')
       const startingCursor =
         committedSequence === undefined
@@ -991,11 +981,11 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
         const sequence = message.info.streamSequence
         const replay = assignedInitial < this.initialPending ? 'initial' : 'live'
         if (replay === 'initial') assignedInitial += 1
-        recordCounter(this.telemetry, 'natsail.jetstream.deliveries', 1, {
-          delivery: replay,
-          redelivered: message.redelivered,
-          source: 'jetstream',
-        })
+        this.telemetry.counter(
+          'natsail.jetstream.deliveries',
+          1,
+          orderedDeliveryAttributes[replay][message.redelivered ? 1 : 0]
+        )
         const duplicate = committedSequence !== undefined && sequence <= committedSequence
         if (duplicate && committedSequence !== undefined) {
           const policy = this.options.duplicateDeliveryPolicy ?? 'drop'
@@ -1037,20 +1027,18 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
           try {
             await this.handler(delivery)
           } catch (error) {
-            recordDuration(this.telemetry, 'natsail.jetstream.handler.duration', handlerStartedAt, {
-              delivery: replay,
-              operation: 'ordered-handler',
-              outcome: 'failure',
-              source: 'jetstream',
-            })
+            this.telemetry.duration(
+              'natsail.jetstream.handler.duration',
+              handlerStartedAt,
+              orderedHandlerAttributes[replay].failure
+            )
             markApplicationDeliveryFailure(error)
           }
-          recordDuration(this.telemetry, 'natsail.jetstream.handler.duration', handlerStartedAt, {
-            delivery: replay,
-            operation: 'ordered-handler',
-            outcome: 'success',
-            source: 'jetstream',
-          })
+          this.telemetry.duration(
+            'natsail.jetstream.handler.duration',
+            handlerStartedAt,
+            orderedHandlerAttributes[replay].success
+          )
         }
 
         const commitDelivery = async (handled?: Promise<void>) => {
@@ -1165,9 +1153,9 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
     if (this.remaining === 0) return
     this.initialDelivered += 1
     this.remaining -= 1
-    recordGauge(this.telemetry, 'natsail.jetstream.replay.remaining', this.remaining, {
-      source: 'jetstream',
-    })
+    if (this.remaining === 0 || this.initialDelivered % replayGaugeInterval === 0) {
+      this.reportRemaining()
+    }
     this.notify()
     if (this.remaining === 0) {
       this.setPhase('live')
@@ -1178,7 +1166,7 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
   private resolveCaughtUp(cursor?: StreamCursor): void {
     if (this.caughtUpSettled) return
     this.caughtUpSettled = true
-    recordDuration(this.telemetry, 'natsail.jetstream.replay.duration', this.replayStartedAt, {
+    this.telemetry.duration('natsail.jetstream.replay.duration', this.replayStartedAt, {
       outcome: 'success',
       source: 'jetstream',
     })
@@ -1191,7 +1179,7 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
   private rejectCaughtUp(error: unknown): void {
     if (this.caughtUpSettled) return
     this.caughtUpSettled = true
-    recordDuration(this.telemetry, 'natsail.jetstream.replay.duration', this.replayStartedAt, {
+    this.telemetry.duration('natsail.jetstream.replay.duration', this.replayStartedAt, {
       outcome: 'failure',
       source: 'jetstream',
     })
@@ -1201,7 +1189,14 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
   private setPhase(phase: JetStreamLeasePhase): void {
     if (this.phase === phase) return
     this.phase = phase
+    if (this.reportedRemaining !== undefined) this.reportRemaining()
     this.notify()
+  }
+
+  private reportRemaining(): void {
+    if (this.remaining === this.reportedRemaining) return
+    this.reportedRemaining = this.remaining
+    this.telemetry.gauge('natsail.jetstream.replay.remaining', this.remaining, jetStreamAttributes)
   }
 
   private notify(): void {
@@ -1379,10 +1374,12 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease {
           redeliveries: this.consumerState.redeliveries + (message.redelivered ? 1 : 0),
         }
         this.notify()
-        recordCounter(this.telemetry, 'natsail.jetstream.deliveries', 1, {
-          redelivered: message.redelivered,
-          source: 'jetstream',
-        })
+        const redelivered = message.redelivered ? 1 : 0
+        this.telemetry.counter(
+          'natsail.jetstream.deliveries',
+          1,
+          processorDeliveryAttributes[redelivered]
+        )
         const handlerStartedAt = this.telemetry.enabled ? this.telemetry.now() : 0
         const stopHeartbeat = startProcessorHeartbeat(
           message,
@@ -1397,23 +1394,21 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease {
         } catch (error) {
           this.handlerFailure = error
           this.notify()
-          recordDuration(this.telemetry, 'natsail.jetstream.handler.duration', handlerStartedAt, {
-            operation: 'processor-handler',
-            outcome: 'failure',
-            redelivered: message.redelivered,
-            source: 'jetstream',
-          })
+          this.telemetry.duration(
+            'natsail.jetstream.handler.duration',
+            handlerStartedAt,
+            processorHandlerAttributes.failure[redelivered]
+          )
           if (this.cancellation.signal.aborted) throw this.cancellation.signal.reason
           markApplicationDeliveryFailure(error)
         } finally {
           stopHeartbeat()
         }
-        recordDuration(this.telemetry, 'natsail.jetstream.handler.duration', handlerStartedAt, {
-          operation: 'processor-handler',
-          outcome: 'success',
-          redelivered: message.redelivered,
-          source: 'jetstream',
-        })
+        this.telemetry.duration(
+          'natsail.jetstream.handler.duration',
+          handlerStartedAt,
+          processorHandlerAttributes.success[redelivered]
+        )
         const operation =
           disposition?.action === 'retry' ? 'nak' : disposition?.action === 'term' ? 'term' : 'ack'
         try {
@@ -1437,19 +1432,17 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease {
           }
           if (!this.retryGap) this.setRecoveryBoundary(message.info.streamSequence)
           this.notify()
-          recordCounter(this.telemetry, 'natsail.jetstream.acknowledgements', 1, {
-            operation,
-            outcome: 'success',
-            redelivered: message.redelivered,
-            source: 'jetstream',
-          })
+          this.telemetry.counter(
+            'natsail.jetstream.acknowledgements',
+            1,
+            acknowledgementAttributes[operation].success[redelivered]
+          )
         } catch (error) {
-          recordCounter(this.telemetry, 'natsail.jetstream.acknowledgements', 1, {
-            operation,
-            outcome: 'failure',
-            redelivered: message.redelivered,
-            source: 'jetstream',
-          })
+          this.telemetry.counter(
+            'natsail.jetstream.acknowledgements',
+            1,
+            acknowledgementAttributes[operation].failure[redelivered]
+          )
           throw error
         }
       }
@@ -1728,11 +1721,10 @@ abstract class RecoveringLease<A extends RecoveryAttempt> {
           if (delayMs === undefined) throw error
 
           this.restarts += 1
-          recordCounter(
-            this.runtime[NATS_RUNTIME_ADAPTER].telemetry,
+          this.runtime[NATS_RUNTIME_ADAPTER].telemetry.counter(
             'natsail.jetstream.recoveries',
             1,
-            { source: 'jetstream' }
+            jetStreamAttributes
           )
           this.error = error
           this.state = 'reconnecting'
