@@ -38,6 +38,11 @@ import {
 } from '@natsail/core'
 import { defineSession, type SessionDefinition, type SessionReducer } from '@natsail/session'
 import {
+  brokeredJetStreamTransport,
+  validateBrokeredJetStreamTransport,
+  type BrokeredJetStreamTransport,
+} from './brokered-session.js'
+import {
   acknowledgeProcessorMessage,
   startProcessorHeartbeat,
   validateProgressInterval,
@@ -188,6 +193,7 @@ export type JetStreamSessionSourceOptions<T> = JetStreamSubscriptionOptions<T> &
 /** Reducers rebuild state from replay; persisted cursors require a future paired state store. */
 export type ReducingJetStreamSessionOptions<T> = JetStreamSubscriptionOptions<T> & {
   readonly resume?: never
+  readonly transport?: never
   recovery?: JetStreamSessionRecoveryOptions
   /** Shared delivery bounds used by batch-capable materializers and adapters. */
   batchPolicy?: NatsailBatchPolicy<JetStreamDelivery<T>>
@@ -198,6 +204,32 @@ export type ReducingJetStreamSessionOptions<T> = JetStreamSubscriptionOptions<T>
   /** Cooperative serial reducer time slice. */
   workBudget?: NatsailWorkBudget
 }
+
+/** Reads a broker-created push consumer instead of opening an ordered consumer. */
+export interface BrokeredJetStreamSubscriptionOptions<T> {
+  transport: BrokeredJetStreamTransport
+  codec: NatsPayloadCodec<T>
+  signal?: AbortSignal
+  /** The broker chooses the stream, filter, and start; it starts after the session's cursor. */
+  readonly stream?: never
+  readonly filter?: never
+  readonly start?: never
+  readonly decode?: never
+  readonly resume?: never
+}
+
+export interface BrokeredJetStreamSessionSourceOptions<
+  T,
+> extends BrokeredJetStreamSubscriptionOptions<T> {
+  /** Reopens a consumer after the last delivered sequence. Defaults to unlimited attempts. */
+  recovery?: JetStreamSessionRecoveryOptions
+}
+
+export type BrokeredReducingJetStreamSessionOptions<T> = BrokeredJetStreamSessionSourceOptions<T> &
+  Pick<
+    ReducingJetStreamSessionOptions<T>,
+    'batchPolicy' | 'liveBatchMs' | 'scheduler' | 'workBudget'
+  >
 
 export type JetStreamStatePhase = 'replaying' | 'live' | 'reconnecting'
 
@@ -297,6 +329,48 @@ export class JetStreamDecodeError extends Error {
       { cause }
     )
   }
+}
+
+/** @internal A message from the consumer behind one subscription attempt. */
+export interface JetStreamFeedMessage {
+  readonly subject: string
+  readonly data: Uint8Array
+  readonly headers?: MsgHdrs | undefined
+  readonly redelivered: boolean
+  readonly info: {
+    readonly stream: string
+    readonly streamSequence: number
+    /** Messages still pending for the consumer after this one. */
+    readonly pending: number
+  }
+}
+
+/** @internal The opened consumer of one subscription attempt. */
+export interface JetStreamFeed {
+  /** Messages the consumer held when it opened; they form the initial replay. */
+  readonly pending: number
+  /** The stream the consumer reads, when known before its first delivery. */
+  readonly stream: string | undefined
+  readonly messages: AsyncIterable<JetStreamFeedMessage>
+  /** Stops delivery, which ends iteration. */
+  close(): Promise<void>
+  /** Resolves after iteration ends, with the failure that ended it, if any. */
+  closed(): Promise<unknown>
+  /** Releases the consumer once iteration has ended. Never rejects. */
+  release(): Promise<void>
+}
+
+/** @internal How a subscription attempt reaches its consumer: an ordered pull consumer or a broker. */
+export interface JetStreamTransport {
+  /**
+   * Prepares a read of the stream identity that checkpoints check, before the checkpoint loads.
+   * Resolves undefined when the client cannot read stream info.
+   */
+  streamReader(): Promise<
+    (() => Promise<{ readonly created: string; readonly firstSequence: number }>) | undefined
+  >
+  /** Opens a consumer after `start`. `signal` aborts when the attempt closes first. */
+  open(start: JetStreamStart, signal: AbortSignal): Promise<JetStreamFeed>
 }
 
 export type JetStreamHandler<T> = (delivery: JetStreamDelivery<T>) => void | Promise<void>
@@ -407,9 +481,10 @@ function validateJetStreamDecoder<T>(
 
 function decodeJetStreamPayload<T>(
   options: { codec?: NatsPayloadCodec<T>; decode?: (message: JsMsg) => T },
-  message: JsMsg
+  message: JetStreamFeedMessage
 ): T {
-  return options.codec ? options.codec.decode(message.data) : options.decode!(message)
+  // Only ordered transports accept `decode`, and they deliver a JsMsg.
+  return options.codec ? options.codec.decode(message.data) : options.decode!(message as JsMsg)
 }
 
 function orderedOptions<T>(
@@ -790,6 +865,142 @@ interface JetStreamBatchHandlerControl {
   cancel(): void
 }
 
+/** Opens one ordered pull consumer per attempt and deletes it when the attempt ends. */
+function orderedTransport<T>(
+  runtime: NatsRuntime,
+  options: JetStreamSubscriptionOptions<T>,
+  /** Fails the attempt once the server confirms its consumer is gone, instead of waiting for heartbeats. */
+  recovered: boolean
+): JetStreamTransport {
+  return {
+    async streamReader() {
+      const manager = await jetstreamManager(await runtime.connection())
+      return async () => {
+        const info = await manager.streams.info(options.stream)
+        return { created: info.created, firstSequence: info.state.first_seq }
+      }
+    },
+    async open(start) {
+      const client = jetstream(await runtime.connection())
+      const consumer = await client.consumers.get(options.stream, orderedOptions(options, start))
+      try {
+        const { num_pending: pending } = await consumer.info()
+        const consumeOptions =
+          options.maxBufferedBytes === undefined
+            ? { max_messages: options.maxBufferedMessages ?? 32 }
+            : { max_bytes: options.maxBufferedBytes }
+        // Like processors, recovering leases detect a stalled pull within seconds.
+        const messages = await consumer.consume(
+          recovered ? { ...consumeOptions, idle_heartbeat: 5_000 } : consumeOptions
+        )
+        return new OrderedFeed(runtime, options, consumer, messages, pending, recovered)
+      } catch (error) {
+        await consumer.delete().catch(() => undefined)
+        throw error
+      }
+    },
+  }
+}
+
+class OrderedFeed implements JetStreamFeed {
+  readonly messages: AsyncIterable<JsMsg>
+  readonly stream: string
+  private iterated = false
+  private closeRequested = false
+  private statusFailure?: Error
+  private consumerResets = 0
+  private confirmingLoss = false
+
+  constructor(
+    runtime: NatsRuntime,
+    private readonly options: JetStreamConsumerDiagnosticOptions,
+    private readonly consumer: Consumer,
+    private readonly consumerMessages: ConsumerMessages,
+    readonly pending: number,
+    recovered: boolean
+  ) {
+    this.stream = options.stream
+    this.messages = {
+      [Symbol.asyncIterator]: () => {
+        this.iterated = true
+        return consumerMessages[Symbol.asyncIterator]()
+      },
+    }
+    void observeConsumerStatus(
+      runtime,
+      consumerMessages,
+      options,
+      undefined,
+      recovered ? (notification) => this.watchConsumer(notification) : undefined
+    )
+  }
+
+  async close(): Promise<void> {
+    this.closeRequested = true
+    await this.stop()
+  }
+
+  async closed(): Promise<unknown> {
+    return (await this.consumerMessages.closed()) ?? this.statusFailure
+  }
+
+  async release(): Promise<void> {
+    await this.stop().catch(() => undefined)
+    await this.consumer.delete().catch(() => undefined)
+  }
+
+  private async stop(): Promise<void> {
+    if (this.iterated) await this.consumerMessages.close()
+    else await closeUnstartedMessages(this.consumerMessages)
+  }
+
+  private watchConsumer(notification: ConsumerNotification): void {
+    if (notification.type === 'reset' || notification.type === 'ordered_consumer_recreated') {
+      this.consumerResets += 1
+    }
+    if (
+      (notification.type === 'consumer_deleted' || notification.type === 'no_responders') &&
+      !this.confirmingLoss
+    ) {
+      this.confirmingLoss = true
+      void this.confirmConsumerLoss()
+        .catch(() => undefined)
+        .finally(() => {
+          this.confirmingLoss = false
+        })
+    }
+  }
+
+  /**
+   * A 503 also follows leader moves and brief outages, so fail the attempt only
+   * when the server confirms the consumer is gone and the client is not
+   * already recreating it; a racing client reset would otherwise be orphaned.
+   */
+  private async confirmConsumerLoss() {
+    const resets = this.consumerResets
+    const { name } = await this.consumer.info(true)
+    try {
+      await this.consumer.info()
+      return
+    } catch (error) {
+      const missing = (error as { name?: unknown } | null)?.name
+      if (missing !== 'ConsumerNotFoundError' && missing !== 'StreamNotFoundError') return
+    }
+    if (this.closeRequested || resets !== this.consumerResets) return
+    if ((await this.consumer.info(true)).name !== name) return
+    this.statusFailure = new Error(
+      `The ordered JetStream consumer on ${this.options.stream} was deleted`
+    )
+    await this.consumerMessages.close().catch(() => undefined)
+  }
+}
+
+/**
+ * A brokered client cannot read stream info, so the in-memory checkpoint that carries its
+ * cursor across recovery attempts uses this fixed epoch. Its deliveries carry no epoch.
+ */
+const UNREAD_STREAM_EPOCH = 'unread'
+
 class JetStreamSubscription<T> implements JetStreamLease<T> {
   readonly ready: Promise<void>
   readonly closed: Promise<void>
@@ -799,8 +1010,8 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
   private readonly closedState = deferred<void>()
   private readonly caughtUpState = deferred<JetStreamCatchUp>()
   private readonly listeners = new Set<() => void>()
-  private consumer?: Consumer
-  private messages?: ConsumerMessages
+  private readonly opening = new AbortController()
+  private feed?: JetStreamFeed
   private closeRequested = false
   private readySettled = false
   private caughtUpSettled = false
@@ -814,17 +1025,13 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
   private readonly telemetry: NatsailTelemetryReporter
   private readonly replayStartedAt: number
   private batchSettlement = Promise.resolve()
-  private statusFailure?: Error
-  private consumerResets = 0
-  private confirmingLoss = false
 
   constructor(
     private readonly runtime: NatsRuntime,
     private readonly options: JetStreamSubscriptionOptions<T>,
     private readonly handler: JetStreamHandler<T>,
+    private readonly transport: JetStreamTransport,
     private readonly batchControl?: JetStreamBatchHandlerControl,
-    /** Fails the attempt once the server confirms its consumer is gone, instead of waiting for heartbeats. */
-    private readonly recovered = false,
     /** Maps the attempt's failure before it rejects `ready`, `caughtUp`, and `closed`. */
     private readonly transformError?: (error: unknown) => unknown
   ) {
@@ -835,7 +1042,7 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
     this.caughtUp = this.caughtUpState.promise
     void this.closed.catch(() => undefined)
     void this.caughtUp.catch(() => undefined)
-    void this.start(runtime)
+    void this.start()
   }
 
   inspect(): JetStreamLeaseInspection {
@@ -858,10 +1065,11 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
   async close(): Promise<void> {
     if (!this.closeRequested) {
       this.closeRequested = true
+      this.opening.abort(new JetStreamCatchUpCancelledError())
       this.batchControl?.cancel()
       if (!this.caughtUpSettled) this.rejectCaughtUp(new JetStreamCatchUpCancelledError())
-      if (this.messages) {
-        await this.messages.close()
+      if (this.feed) {
+        await this.feed.close()
       }
       await this.batchControl?.settled()
       await this.batchSettlement
@@ -870,30 +1078,30 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
     return this.closed
   }
 
-  private async start(runtime: NatsRuntime): Promise<void> {
+  private async start(): Promise<void> {
     let abort: (() => void) | undefined
     let checkpoints: CheckpointWriter | undefined
     let failure: { error: unknown } | undefined
 
     try {
-      const connection = await runtime.connection()
-      const client = jetstream(connection)
       let checkpoint: StreamCheckpoint | undefined
       let streamEpoch: string | undefined
+      let checkpointEpoch: string | undefined
       let streamScope: string | undefined
       if (this.options.resume) {
-        const manager = await jetstreamManager(connection)
-        const [storedCheckpoint, streamInfo] = await Promise.all([
+        const readStream = await this.transport.streamReader()
+        const [storedCheckpoint, stream] = await Promise.all([
           measureCheckpoint(this.telemetry, 'load', () =>
             this.options.resume!.store.load(this.options.resume!.key)
           ),
-          manager.streams.info(this.options.stream),
+          readStream?.(),
         ])
         checkpoint = storedCheckpoint
-        streamEpoch = streamInfo.created
+        streamEpoch = stream?.created
+        checkpointEpoch = streamEpoch ?? UNREAD_STREAM_EPOCH
         streamScope = checkpointScope(this.options)
         checkpoints = new CheckpointWriter(this.telemetry, this.options.resume, () => {
-          void this.messages?.close().catch(() => undefined)
+          void this.feed?.close().catch(() => undefined)
         })
 
         if (checkpoint && checkpoint.stream !== this.options.stream) {
@@ -903,7 +1111,7 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
             { checkpointSequence: checkpoint.sequence }
           )
         }
-        if (checkpoint && checkpoint.epoch !== streamEpoch) {
+        if (checkpoint && checkpoint.epoch !== checkpointEpoch) {
           throw new JetStreamResumeError(
             'checkpoint-epoch-mismatch',
             `Checkpoint epoch does not match stream ${this.options.stream}`,
@@ -918,16 +1126,17 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
           )
         }
         if (
+          stream &&
           checkpoint &&
-          checkpoint.sequence + 1 < streamInfo.state.first_seq &&
+          checkpoint.sequence + 1 < stream.firstSequence &&
           this.options.resume.retentionGapPolicy !== 'continue'
         ) {
           throw new JetStreamResumeError(
             'retention-gap',
-            `Checkpoint ${checkpoint.sequence} is older than the first available stream sequence ${streamInfo.state.first_seq}`,
+            `Checkpoint ${checkpoint.sequence} is older than the first available stream sequence ${stream.firstSequence}`,
             {
               checkpointSequence: checkpoint.sequence,
-              firstAvailableSequence: streamInfo.state.first_seq,
+              firstAvailableSequence: stream.firstSequence,
             }
           )
         }
@@ -936,21 +1145,18 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
       const start = checkpoint ? { after: checkpoint.sequence } : this.options.start
       let committedSequence =
         checkpoint?.sequence ?? (typeof start === 'object' ? start.after : undefined)
-      this.consumer = await client.consumers.get(
-        this.options.stream,
-        orderedOptions(this.options, start)
-      )
+      this.feed = await this.transport.open(start, this.opening.signal)
 
-      const consumerInfo = await this.consumer.info()
-      this.initialPending = consumerInfo.num_pending
-      this.remaining = consumerInfo.num_pending
+      this.initialPending = this.feed.pending
+      this.remaining = this.feed.pending
       this.reportRemaining()
       this.setPhase(this.initialPending === 0 ? 'live' : 'replaying')
+      const feedStream = this.feed.stream
       const startingCursor =
-        committedSequence === undefined
+        committedSequence === undefined || feedStream === undefined
           ? undefined
           : {
-              stream: this.options.stream,
+              stream: feedStream,
               ...(streamEpoch === undefined ? {} : { epoch: streamEpoch }),
               sequence: committedSequence,
             }
@@ -961,30 +1167,6 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
         return
       }
 
-      const consumeOptions =
-        this.options.maxBufferedBytes === undefined
-          ? { max_messages: this.options.maxBufferedMessages ?? 32 }
-          : { max_bytes: this.options.maxBufferedBytes }
-      // Like processors, recovering leases detect a stalled pull within seconds.
-      this.messages = await this.consumer.consume(
-        this.recovered ? { ...consumeOptions, idle_heartbeat: 5_000 } : consumeOptions
-      )
-      if (this.closeRequested || this.options.signal?.aborted) {
-        if (!this.caughtUpSettled) this.rejectCaughtUp(new JetStreamCatchUpCancelledError())
-        this.resolveReady()
-        return
-      }
-      const consumer = this.consumer
-      const messages = this.messages
-      void observeConsumerStatus(
-        runtime,
-        messages,
-        this.options,
-        undefined,
-        this.recovered
-          ? (notification) => this.watchConsumer(consumer, messages, notification)
-          : undefined
-      )
       abort = () => {
         void this.close().catch(() => undefined)
       }
@@ -996,7 +1178,7 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
       let pendingApplications = Promise.resolve()
       let lastApplication = Promise.resolve()
       let applicationFailure: unknown
-      for await (const message of this.messages) {
+      for await (const message of this.feed.messages) {
         const sequence = message.info.streamSequence
         const replay = assignedInitial < this.initialPending ? 'initial' : 'live'
         if (replay === 'initial') assignedInitial += 1
@@ -1062,10 +1244,10 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
 
         const commitDelivery = async (handled?: Promise<void>) => {
           await handled
-          if (!duplicate && checkpoints && streamEpoch) {
+          if (!duplicate && checkpoints && checkpointEpoch) {
             checkpoint = {
               stream: this.options.stream,
-              epoch: streamEpoch,
+              epoch: checkpointEpoch,
               sequence: cursor.sequence,
               ...(streamScope === undefined ? {} : { scope: streamScope }),
             }
@@ -1085,7 +1267,7 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
           lastApplication = application
           pendingApplications = application.catch((error) => {
             applicationFailure ??= error
-            void this.messages?.close().catch(() => undefined)
+            void this.feed?.close().catch(() => undefined)
           })
           this.batchSettlement = pendingApplications
           if (replay === 'initial' && assignedInitial === this.initialPending) {
@@ -1123,11 +1305,10 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
       }
       await checkpoints?.flush()
 
-      const messageError = await this.messages.closed()
-      if (messageError) {
-        throw messageError
+      const feedFailure = await this.feed.closed()
+      if (feedFailure) {
+        throw feedFailure
       }
-      if (this.statusFailure) throw this.statusFailure
     } catch (rawError) {
       const error = this.transformError ? this.transformError(rawError) : rawError
       failure = { error }
@@ -1148,12 +1329,7 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
         this.options.signal?.removeEventListener('abort', abort)
       }
 
-      if (this.messages) {
-        await this.messages.close().catch(() => undefined)
-      }
-      if (this.consumer) {
-        await this.consumer.delete().catch(() => undefined)
-      }
+      await this.feed?.release()
       if (failure === undefined) {
         this.setPhase('closed')
         this.closedState.resolve()
@@ -1168,50 +1344,6 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
       this.readySettled = true
       this.readyState.resolve()
     }
-  }
-
-  private watchConsumer(
-    consumer: Consumer,
-    messages: ConsumerMessages,
-    notification: ConsumerNotification
-  ): void {
-    if (notification.type === 'reset' || notification.type === 'ordered_consumer_recreated') {
-      this.consumerResets += 1
-    }
-    if (
-      (notification.type === 'consumer_deleted' || notification.type === 'no_responders') &&
-      !this.confirmingLoss
-    ) {
-      this.confirmingLoss = true
-      void this.confirmConsumerLoss(consumer, messages)
-        .catch(() => undefined)
-        .finally(() => {
-          this.confirmingLoss = false
-        })
-    }
-  }
-
-  /**
-   * A 503 also follows leader moves and brief outages, so fail the attempt only
-   * when the server confirms the consumer is gone and the client is not
-   * already recreating it; a racing client reset would otherwise be orphaned.
-   */
-  private async confirmConsumerLoss(consumer: Consumer, messages: ConsumerMessages) {
-    const resets = this.consumerResets
-    const { name } = await consumer.info(true)
-    try {
-      await consumer.info()
-      return
-    } catch (error) {
-      const missing = (error as { name?: unknown } | null)?.name
-      if (missing !== 'ConsumerNotFoundError' && missing !== 'StreamNotFoundError') return
-    }
-    if (this.closeRequested || resets !== this.consumerResets) return
-    if ((await consumer.info(true)).name !== name) return
-    this.statusFailure = new Error(
-      `The ordered JetStream consumer on ${this.options.stream} was deleted`
-    )
-    await messages.close().catch(() => undefined)
   }
 
   private advanceInitialReplay(cursor?: StreamCursor): void {
@@ -2109,7 +2241,13 @@ export function consumeJetStream<T>(
 ): JetStreamLease<T> {
   validateSubscriptionOptions(options)
   return runtime[NATS_RUNTIME_ADAPTER].manage(
-    () => new JetStreamSubscription(runtime, options, handler),
+    () =>
+      new JetStreamSubscription(
+        runtime,
+        options,
+        handler,
+        orderedTransport(runtime, options, false)
+      ),
     consumerAllocation(options, 32)
   )
 }
@@ -2336,15 +2474,7 @@ export function validateRecovery(options: JetStreamSessionRecoveryOptions): void
 
 /** @internal */
 export function sessionContract<T>(options: JetStreamSessionSourceOptions<T>): string {
-  if (
-    options.recovery &&
-    (typeof options.recovery.delayMs === 'function' || options.recovery.shouldRetry) &&
-    !options.recovery.scope
-  ) {
-    throw new TypeError(
-      'A validated JetStream session with custom recovery functions requires a recovery scope'
-    )
-  }
+  const recovery = recoveryContract(options.recovery)
   const filters = typeof options.filter === 'string' ? [options.filter] : [...options.filter]
   const start =
     typeof options.start === 'object' ? { after: options.start.after } : { mode: options.start }
@@ -2366,15 +2496,22 @@ export function sessionContract<T>(options: JetStreamSessionSourceOptions<T>): s
           maxWaitMs: options.resume.coalesce.maxWaitMs ?? null,
         }
       : null,
-    recovery: options.recovery
-      ? {
-          scope: options.recovery.scope ?? null,
-          maxAttempts: options.recovery.maxAttempts ?? 'infinite',
-          delayMs:
-            typeof options.recovery.delayMs === 'number' ? options.recovery.delayMs : 'custom',
-        }
-      : null,
+    recovery,
   })
+}
+
+function recoveryContract(recovery: JetStreamSessionRecoveryOptions | undefined) {
+  if (!recovery) return null
+  if ((typeof recovery.delayMs === 'function' || recovery.shouldRetry) && !recovery.scope) {
+    throw new TypeError(
+      'A validated JetStream session with custom recovery functions requires a recovery scope'
+    )
+  }
+  return {
+    scope: recovery.scope ?? null,
+    maxAttempts: recovery.maxAttempts ?? 'infinite',
+    delayMs: typeof recovery.delayMs === 'number' ? recovery.delayMs : 'custom',
+  }
 }
 
 /**
@@ -2406,7 +2543,13 @@ export function createJetStreamSessionSource<T>(
           runtime,
           effectiveOptions,
           recovery,
-          () => new JetStreamSubscription(runtime, effectiveOptions, accept, undefined, true)
+          () =>
+            new JetStreamSubscription(
+              runtime,
+              effectiveOptions,
+              accept,
+              orderedTransport(runtime, effectiveOptions, true)
+            )
         )
       : consumeJetStream(runtime, effectiveOptions, accept)
 }
@@ -2483,6 +2626,8 @@ export interface BatchReducingSessionConfig<
 > {
   readonly runtime: NatsRuntime
   readonly subscriptionOptions: JetStreamSubscriptionOptions<Value>
+  /** Reaches each attempt's consumer. Defaults to an ordered pull consumer. */
+  readonly transport?: JetStreamTransport
   readonly recovery: JetStreamSessionRecoveryOptions
   readonly batchPolicy: Readonly<NatsailBatchPolicy<JetStreamDelivery<Value>>>
   readonly scheduler: NatsailScheduler | undefined
@@ -2701,8 +2846,8 @@ export function openBatchReducingSession<
       runtime,
       effectiveOptions,
       handle,
+      config.transport ?? orderedTransport(runtime, effectiveOptions, true),
       control,
-      true,
       transformError
     )
     // The lease's own catch-up settles once, so a rebuild hydrates from its attempt.
@@ -2766,34 +2911,41 @@ export function openBatchReducingSession<
 /**
  * Builds initial state silently, publishes it once when replay catches up, and
  * then publishes every serially reduced live state through the shared session.
+ * A brokered `transport` replaces `stream`, `filter`, and `start`.
  */
 export function createReducingJetStreamSessionSource<Value, State>(
   runtime: NatsRuntime,
-  options: ReducingJetStreamSessionOptions<Value>,
+  options: ReducingJetStreamSessionOptions<Value> | BrokeredReducingJetStreamSessionOptions<Value>,
   reducer: JetStreamStateReducer<Value, State>
 ): (accept: (value: JetStreamStateSnapshot<State>) => Promise<void>) => JetStreamLease<Value> {
   if (reducer.scope.length === 0) throw new TypeError('JetStream reducer scope must not be empty')
-  if (options.resume) {
+  if ('resume' in options && options.resume) {
     throw new TypeError(
       'A reducing JetStream session cannot resume an event cursor without restoring matching materialized state'
     )
   }
   if (options.recovery) validateRecovery(options.recovery)
   const batchPolicy = reducingBatchPolicy(options)
+  const brokered = options.transport
+  if (brokered) validateBrokeredJetStreamTransport(brokered)
   const {
     batchPolicy: _batchPolicy,
     liveBatchMs: _liveBatchMs,
     scheduler,
     workBudget,
     recovery = {},
-    ...subscriptionOptions
+    ...targetOptions
   } = options
+  const subscriptionOptions = isBrokered(targetOptions)
+    ? brokeredSubscriptionOptions(targetOptions, 'all')
+    : targetOptions
 
   return (accept) =>
     openBatchReducingSession(
       {
         runtime,
         subscriptionOptions,
+        ...(brokered ? { transport: brokeredJetStreamTransport(runtime, brokered) } : {}),
         recovery,
         batchPolicy,
         scheduler,
@@ -2814,17 +2966,93 @@ export function createReducingJetStreamSessionSource<Value, State>(
     )
 }
 
+function isBrokered<T extends { readonly transport?: unknown }>(
+  options: T
+): options is Extract<T, { transport: BrokeredJetStreamTransport }> {
+  return options.transport !== undefined
+}
+
 /** Defines one atomic replay/live reduced state shared by every local projection. */
 export function defineReducingJetStreamSession<Value, State>(
   runtime: NatsRuntime,
   key: string,
-  options: ReducingJetStreamSessionOptions<Value>,
+  options: ReducingJetStreamSessionOptions<Value> | BrokeredReducingJetStreamSessionOptions<Value>,
   reducer: JetStreamStateReducer<Value, State>
 ): SessionDefinition<JetStreamStateSnapshot<State>> {
   const effectiveOptions = { ...options, recovery: options.recovery ?? {} }
+  const target = isBrokered(effectiveOptions)
+    ? JSON.stringify({
+        kind: 'jetstream-brokered',
+        heartbeatMs: validateBrokeredJetStreamTransport(effectiveOptions.transport),
+        recovery: recoveryContract(effectiveOptions.recovery),
+      })
+    : sessionContract(effectiveOptions)
   return defineSession({
     key,
-    contract: `${sessionContract(effectiveOptions)}|reducer:${reducer.scope}|${reducingBatchContractSuffix(reducingBatchPolicy(options), options.workBudget)}`,
+    contract: `${target}|reducer:${reducer.scope}|${reducingBatchContractSuffix(reducingBatchPolicy(options), options.workBudget)}`,
     source: createReducingJetStreamSessionSource(runtime, effectiveOptions, reducer),
   })
+}
+
+/** Where a cursor session source starts: fresh, or after a cursor the caller already applied. */
+export type SessionSourceStart<Cursor> = 'start' | { readonly after: Cursor }
+
+/** A session source that can start after a known cursor. */
+export type CursorSessionSource<Value, Cursor> = (
+  accept: (value: Value) => Promise<void>,
+  start: SessionSourceStart<Cursor>
+) => SubscriptionLease
+
+/**
+ * A {@link CursorSessionSource} whose cursor is the stream sequence in `delivery.cursor.sequence`.
+ * `'start'` opens the broker with no `afterSequence`.
+ */
+export type BrokeredJetStreamSessionSource<T> = (
+  accept: (value: JetStreamDelivery<T>) => Promise<void>,
+  start: SessionSourceStart<number>
+) => JetStreamLease<T>
+
+/**
+ * Reads deliveries from a broker-created push consumer. Every lease recovers: a delivery gap,
+ * missed heartbeats, a reconnect, or a failed `open` closes the consumer and opens a new one
+ * after the last delivered sequence, following `recovery`.
+ */
+export function createBrokeredJetStreamSessionSource<T>(
+  runtime: NatsRuntime,
+  options: BrokeredJetStreamSessionSourceOptions<T>
+): BrokeredJetStreamSessionSource<T> {
+  validateBrokeredJetStreamTransport(options.transport)
+  const recovery = options.recovery ?? {}
+  validateRecovery(recovery)
+  return (accept, start) => {
+    const subscriptionOptions = brokeredSubscriptionOptions(
+      options,
+      start === 'start' ? 'all' : { after: start.after }
+    )
+    const transport = brokeredJetStreamTransport(runtime, options.transport)
+    return recoverJetStream(
+      runtime,
+      subscriptionOptions,
+      recovery,
+      () => new JetStreamSubscription(runtime, subscriptionOptions, accept, transport)
+    )
+  }
+}
+
+/** Names brokered sessions in diagnostics and their in-memory checkpoints. */
+const BROKERED_STREAM_LABEL = 'brokered'
+
+function brokeredSubscriptionOptions<T>(
+  options: BrokeredJetStreamSubscriptionOptions<T>,
+  start: JetStreamStart
+): JetStreamSubscriptionOptions<T> {
+  return {
+    stream: BROKERED_STREAM_LABEL,
+    filter: [],
+    start,
+    codec: options.codec,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+    // Recovery attempts reopen after the last delivered sequence.
+    resume: { key: 'logical-session', store: createMemoryCheckpointStore() },
+  }
 }

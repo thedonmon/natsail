@@ -40,6 +40,12 @@ The source scope includes normalized filters and an optional application version
 
 Memory and IndexedDB stores reject sequence regressions. A stale writer cannot replace a newer checkpoint with an older sequence.
 
+## Brokered push consumers
+
+When the client has no `$JS.API` permissions, a trusted broker creates a push consumer for it. Reducing sessions and `createBrokeredJetStreamSessionSource()` accept a `transport` with the application's `open` and `close` requests in place of `stream`, `filter`, and `start`. NATSail reads the deliver subject with a Core subscription and runs the same batching, catch-up, and recovery as an ordered reducing session.
+
+The broker must create a new `AckPolicy.None` consumer with flow control and idle heartbeats on every `open`. NATSail checks the consumer's delivery sequence on every message and on every heartbeat. A gap, a replacement consumer, two missed heartbeats, or a reconnect ends the attempt; recovery closes the old consumer and opens a new one after the last applied stream sequence, so nothing is skipped or applied twice. A late delivery from a consumer the session already closed is ignored. Flow control requests are answered once every earlier delivery has been read. A redelivery stops the session, because it means the consumer acknowledges. See [Server-brokered views](../packages/jetstream/README.md#server-brokered-views).
+
 ## Explicit-ack processing
 
 `processJetStream()` uses a named pull consumer with `AckPolicy.Explicit`. It acknowledges a message after the handler succeeds.

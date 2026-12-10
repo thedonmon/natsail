@@ -128,6 +128,8 @@ const conversationState = defineReducingJetStreamSession(
 
 React, RxJS, and Effect can attach to this definition without creating duplicate JetStream consumers.
 
+When browser users have no `$JS.API` permissions, a trusted server can create a push consumer for each user instead. Pass that broker's `open` and `close` requests as a `transport` in place of `stream` and `filter`; see [Server-brokered views](packages/jetstream/README.md#server-brokered-views).
+
 ## Choose the packages you need
 
 - [`@natsail/core`](packages/core/README.md) owns the shared connection, Core subscriptions, publish, request/reply, retries, limits, and diagnostics.

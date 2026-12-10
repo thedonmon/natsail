@@ -30,6 +30,7 @@ export {
 
 export {
   consumeJetStream,
+  createBrokeredJetStreamSessionSource,
   createJetStreamSessionSource,
   createReducingJetStreamSessionSource,
   defineJetStreamSession,
@@ -39,6 +40,10 @@ export {
   JetStreamDuplicateError,
   JetStreamResumeError,
   processJetStream,
+  type BrokeredJetStreamSessionSource,
+  type BrokeredJetStreamSessionSourceOptions,
+  type BrokeredJetStreamSubscriptionOptions,
+  type BrokeredReducingJetStreamSessionOptions,
   type JetStreamBufferOptions,
   type JetStreamCatchUp,
   type JetStreamCheckpointCoalescing,
@@ -72,6 +77,14 @@ export {
   type ReducingJetStreamSessionOptions,
   type StreamCursor,
 } from './ordered-session.js'
+
+export {
+  BrokeredJetStreamError,
+  type BrokeredJetStreamConsumer,
+  type BrokeredJetStreamErrorCode,
+  type BrokeredJetStreamOpenRequest,
+  type BrokeredJetStreamTransport,
+} from './brokered-session.js'
 
 export {
   createKvSessionSource,

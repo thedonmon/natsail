@@ -9,10 +9,10 @@ const budgets = {
   '@natsail/core': 12_000,
   '@natsail/checkpoints': 1_600,
   '@natsail/session': 5_940,
-  '@natsail/jetstream': 25_900,
-  '@natsail/react': 21_320,
-  '@natsail/rxjs': 9_810,
-  '@natsail/effect': 22_400,
+  '@natsail/jetstream': 28_830,
+  '@natsail/react': 21_610,
+  '@natsail/rxjs': 10_120,
+  '@natsail/effect': 22_690,
   '@natsail/browser-broker': 12_000,
   '@natsail/opentelemetry': 600,
 }
@@ -79,6 +79,16 @@ export async function verifyConsumerBundles(consumerRoot) {
     assert(
       !packages[name].code.includes('does not allow direct get'),
       `${name} retained loadEarlierJetStreamMessages`
+    )
+  }
+  assert(
+    packages['@natsail/jetstream'].code.includes('Nats-Consumer-Stalled'),
+    'The JetStream bundle must carry the brokered push consumer reader'
+  )
+  for (const name of ['@natsail/react', '@natsail/rxjs', '@natsail/effect']) {
+    assert(
+      !packages[name].code.includes('Nats-Consumer-Stalled'),
+      `${name} retained brokered JetStream code`
     )
   }
   const codecs = await bundle(
