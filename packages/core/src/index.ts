@@ -2365,14 +2365,21 @@ class RequestManyIterator<T> implements AsyncIterator<T, undefined>, RuntimeReso
 
   private async step(): Promise<IteratorResult<T, undefined>> {
     const { signal } = this.cancellation
-    const unlessAborted = <V>(promise: Promise<V>) =>
-      rejectWhenAborted(promise, signal, () => signal.reason)
+    const done: IteratorReturnResult<undefined> = { done: true, value: undefined }
+    // Every await races the iterator's close, so return(), abort and runtime close all wake it.
+    // After each await, an abort wins first, then any finish, so no work or value outlives it.
+    const untilClosed = <V>(promise: Promise<V>): Promise<V | undefined> => {
+      promise.catch(() => undefined)
+      return Promise.race([promise, this.closed.then(() => undefined)])
+    }
     if (signal.aborted) throw signal.reason
-    if (this.finished) return { done: true, value: undefined }
+    if (this.finished) return done
     try {
       if (this.messages === undefined) {
-        const connection = await unlessAborted(this.runtime.connection())
-        const opening = connection
+        const connection = await untilClosed(this.runtime.connection())
+        if (signal.aborted) throw signal.reason
+        if (this.finished) return done
+        const opening = connection!
           .requestMany(this.options.subject, this.options.data ?? new Uint8Array(0), {
             maxWait: this.timeoutMs,
             strategy: 'count',
@@ -2386,18 +2393,26 @@ class RequestManyIterator<T> implements AsyncIterator<T, undefined>, RuntimeReso
             if (this.finished) this.queue.stop()
             return this.queue
           })
-        this.messages = (await unlessAborted(opening))[Symbol.asyncIterator]()
+        const queue = await untilClosed(opening)
+        if (signal.aborted) throw signal.reason
+        if (this.finished) return done
+        this.messages = queue![Symbol.asyncIterator]()
       }
-      const next = await unlessAborted(this.messages.next())
-      if (next.done) {
+      const next = await untilClosed(this.messages.next())
+      if (signal.aborted) throw signal.reason
+      if (this.finished) return done
+      if (next!.done) {
         this.finish(false)
         await this.closed
-        return next
+        return done
       }
-      const message = next.value
+      const message = next!.value
       let value = decodePayload(this.options, message)
-      if (isPromiseLike(value)) value = await unlessAborted(Promise.resolve(value))
-      if (signal.aborted) throw signal.reason
+      if (isPromiseLike(value)) {
+        value = (await untilClosed(Promise.resolve(value))) as T
+        if (signal.aborted) throw signal.reason
+        if (this.finished) return done
+      }
       this.responses += 1
       if (this.options.until?.(value, message) || this.responses >= this.options.maxResponses) {
         this.finish(false)
