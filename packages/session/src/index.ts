@@ -66,10 +66,22 @@ export interface SessionInspection {
   readonly idle: boolean
 }
 
+/** A closed session the registry kept to resume. */
+export interface SessionCheckpointInspection {
+  readonly key: string
+  readonly contract: string
+  /** `Date.now()` when the session closed and was kept. */
+  readonly keptAt: number
+  readonly revision: number
+  readonly valueRevision: number
+}
+
 export interface SessionRegistryInspection {
   readonly closed: boolean
   readonly activeSessions: number
   readonly sessions: readonly SessionInspection[]
+  /** Kept sessions, oldest first. Empty unless the registry has `retain`. */
+  readonly checkpoints: readonly SessionCheckpointInspection[]
 }
 
 export type SessionRegistryEventType =
@@ -81,6 +93,15 @@ export type SessionRegistryEventType =
   | 'closed'
   /** A snapshot listener threw. Other listeners and the source are unaffected. */
   | 'listener-failed'
+  /** A resumable session closed and the registry kept its value and checkpoint. */
+  | 'checkpoint-kept'
+  /** An acquire resumed a kept session. */
+  | 'checkpoint-used'
+  /** A kept session was dropped; `reason` says why. */
+  | 'checkpoint-evicted'
+
+/** Why a kept session was dropped without being resumed. */
+export type SessionCheckpointEvictionReason = 'capacity' | 'expired' | 'contract-mismatch'
 
 /** One session's lifecycle, reference, or snapshot change. */
 export interface SessionLifecycleEvent {
@@ -94,6 +115,8 @@ export interface SessionLifecycleEvent {
   readonly valueRevision: number
   /** The session error, or the listener's error for `listener-failed`. */
   readonly error?: unknown
+  /** Set on `checkpoint-evicted`. */
+  readonly reason?: SessionCheckpointEvictionReason
 }
 
 /** A slow `events` reader lost its oldest events; `inspect()` returns current state. */
@@ -139,19 +162,35 @@ export interface SessionRegistryOptions {
   telemetryAttributes?: NatsailTelemetryAttributes
   /** Monotonic telemetry clock override, primarily for deterministic hosts and tests. */
   telemetryClock?: NatsailTelemetryClock
+  /**
+   * Keeps the last value and checkpoint of a resumable session that closes, so the next acquire
+   * of the same key and contract shows that value at once and resumes after the checkpoint.
+   * Off by default. Only validated definitions (with a contract) are kept.
+   */
+  retain?: SessionRetainOptions
+}
+
+export interface SessionRetainOptions {
+  /** Most sessions kept at once; the oldest is evicted first. Defaults to 8. */
+  readonly maxEntries?: number
+  /** How long a kept session can still be resumed. Defaults to 300000 (five minutes). */
+  readonly maxAgeMs?: number
 }
 
 type Deferred<T> = {
   promise: Promise<T>
   resolve(value: T | PromiseLike<T>): void
+  reject(reason: unknown): void
 }
 
 function deferred<T>(): Deferred<T> {
   let resolve!: Deferred<T>['resolve']
-  const promise = new Promise<T>((resolvePromise) => {
+  let reject!: Deferred<T>['reject']
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
     resolve = resolvePromise
+    reject = rejectPromise
   })
-  return { promise, resolve }
+  return { promise, resolve, reject }
 }
 
 /** Freezes a validated session identity that React and RxJS can share safely. */
@@ -198,6 +237,248 @@ export function createReducingSessionSource<Value, State>(
   }
 }
 
+/** Where a cursor source starts a lease: from its configured start, or after a cursor. */
+export type SessionSourceStart<Cursor> = 'start' | { readonly after: Cursor }
+
+/** A source whose deliveries carry cursors it can resume after. */
+export type CursorSessionSource<Value, Cursor> = (
+  accept: (value: Value) => Promise<void>,
+  start: SessionSourceStart<Cursor>
+) => SubscriptionLease
+
+/** A lease the registry can stop while keeping a checkpoint to resume from later. */
+export interface ResumableSubscriptionLease<Checkpoint> extends SubscriptionLease {
+  /**
+   * Stops delivery, applies every value already received, and closes the lease. Resolves with a
+   * checkpoint consistent with the last value the lease published, or `undefined` when the lease
+   * failed or has nothing to keep.
+   */
+  suspend(): Promise<Checkpoint | undefined>
+}
+
+/**
+ * A session source that can open after a checkpoint one of its own leases returned. It is also a
+ * plain `SessionSource`, so it works with every registry; a registry with `retain` resumes it.
+ */
+export type ResumableSessionSource<T, Checkpoint> = (
+  accept: (value: T) => Promise<void>,
+  checkpoint?: Checkpoint
+) => ResumableSubscriptionLease<Checkpoint>
+
+export interface ResumableSessionReducer<Value, State, Cursor> {
+  readonly initial: () => State
+  readonly reduce: SessionReducer<Value, State>
+  /** The cursor of one delivery. A delivery with no cursor is not applied. */
+  readonly cursor: (value: Value) => Cursor | undefined
+  /** True when a lease failed because its source can no longer continue after the cursor. */
+  readonly cursorLost: (error: unknown) => boolean
+}
+
+/** One published state: `replaying` until the source lease is ready, then `live`. */
+export interface ResumableReducedState<State, Cursor> {
+  readonly phase: 'replaying' | 'live'
+  readonly data: State
+  /** The cursor of the newest delivery folded into `data`. */
+  readonly cursor?: Cursor
+}
+
+/** A reduced state and the cursor of the newest delivery folded into it. */
+export interface ResumableReducerCheckpoint<State, Cursor> {
+  readonly state: State
+  readonly cursor: Cursor
+}
+
+type ReducedPair<State, Cursor> = { readonly state: State; readonly cursor?: Cursor }
+
+/**
+ * Folds a cursor source serially and keeps the state and its cursor as one pair. A lease opened
+ * with a checkpoint continues from its state after its cursor. If that resumed lease loses its
+ * cursor, it rebuilds once from `initial()` with `'start'`.
+ */
+export function createResumableReducingSessionSource<Value, State, Cursor>(
+  source: CursorSessionSource<Value, Cursor>,
+  reducer: ResumableSessionReducer<Value, State, Cursor>
+): ResumableSessionSource<
+  ResumableReducedState<State, Cursor>,
+  ResumableReducerCheckpoint<State, Cursor>
+> {
+  return (accept, checkpoint) => {
+    let pair: ReducedPair<State, Cursor> = checkpoint
+      ? { state: checkpoint.state, cursor: checkpoint.cursor }
+      : { state: reducer.initial() }
+    // The pair behind the newest value `accept` took.
+    let published: ReducedPair<State, Cursor> | undefined
+    // Bumped by every new attempt and by close, so stale work cannot touch the pair.
+    let generation = 0
+    let stopped = false
+    let failed = false
+    let live = false
+    let pending = Promise.resolve()
+    let inner: SubscriptionLease | undefined
+    let suspension: Promise<ResumableReducerCheckpoint<State, Cursor> | undefined> | undefined
+    // Each settles once; later resolve or reject calls are no-ops.
+    const ready = deferred<void>()
+    const closed = deferred<void>()
+    void ready.promise.catch(() => undefined)
+    void closed.promise.catch(() => undefined)
+
+    const enqueue = (task: () => Promise<void>) => {
+      const update = pending.then(task)
+      pending = update.catch(() => undefined)
+      return update
+    }
+    const drain = async () => {
+      let current: Promise<void>
+      do {
+        current = pending
+        await current
+      } while (current !== pending)
+    }
+    const fail = (error: unknown) => {
+      if (failed || stopped) return
+      failed = true
+      generation += 1
+      ready.reject(error)
+      closed.reject(error)
+      void inner?.close().catch(() => undefined)
+    }
+    const publish = async (phase: 'replaying' | 'live') => {
+      const next = pair
+      try {
+        await accept({
+          phase,
+          data: next.state,
+          ...(next.cursor === undefined ? {} : { cursor: next.cursor }),
+        })
+      } catch (error) {
+        fail(error)
+        throw error
+      }
+      published = next
+    }
+
+    const open = (start: SessionSourceStart<Cursor>) => {
+      const current = ++generation
+      const active = () => current === generation && !failed
+      live = false
+      const lease = source((value) => {
+        if (!active() || stopped) return Promise.resolve()
+        return enqueue(async () => {
+          if (!active()) return
+          // The cursor is known before the state changes, so the pair moves as one.
+          const cursor = reducer.cursor(value)
+          if (cursor === undefined) return
+          const state = await reducer.reduce(pair.state, value)
+          if (!active()) return
+          pair = { state, cursor }
+          if (live && !stopped) await publish('live')
+        })
+      }, start)
+      inner = lease
+      void enqueue(async () => {
+        if (active() && !stopped) await publish('replaying')
+      }).catch(() => undefined)
+
+      const lost = (error: unknown) => {
+        if (!active() || stopped) return
+        // Only the resumed attempt rebuilds; the rebuild opens with 'start', so it cannot loop.
+        if (start !== 'start' && reducer.cursorLost(error)) {
+          void lease.close().catch(() => undefined)
+          pair = { state: reducer.initial() }
+          try {
+            open('start')
+          } catch (openError) {
+            fail(openError)
+          }
+          return
+        }
+        fail(error)
+      }
+      lease.ready.then(() => {
+        void enqueue(async () => {
+          if (!active() || stopped) return
+          live = true
+          await publish('live')
+          ready.resolve()
+        }).catch(() => undefined)
+      }, lost)
+      lease.closed.then(() => {
+        void enqueue(async () => {
+          if (!active() || stopped) return
+          ready.resolve()
+          closed.resolve()
+        })
+      }, lost)
+    }
+
+    open(checkpoint ? { after: checkpoint.cursor } : 'start')
+
+    const finish = () => {
+      ready.resolve()
+      closed.resolve()
+    }
+    return {
+      ready: ready.promise,
+      closed: closed.promise,
+      close: async () => {
+        if (!stopped) {
+          stopped = true
+          generation += 1
+        }
+        try {
+          await inner?.close()
+        } finally {
+          finish()
+        }
+      },
+      suspend: () =>
+        (suspension ??= (async () => {
+          if (stopped) return undefined
+          stopped = true
+          try {
+            await inner?.close()
+            // Values the source handed over before the stop are folded, not dropped.
+            await drain()
+            if (failed) return undefined
+            if (published !== pair) {
+              try {
+                await publish(live ? 'live' : 'replaying')
+              } catch {
+                return undefined
+              }
+            }
+            if (published?.cursor === undefined) return undefined
+            return { state: published.state, cursor: published.cursor }
+          } finally {
+            generation += 1
+            finish()
+          }
+        })()),
+    }
+  }
+}
+
+/** What a registry keeps from a resumable session that closed. */
+interface KeptSession<T> {
+  readonly contract: string
+  readonly value: T
+  readonly checkpoint: unknown
+  readonly revision: number
+  readonly valueRevision: number
+  readonly keptAt: number
+}
+
+/** A session of the same key that is still closing; `take` claims what it kept, once closed. */
+interface PendingKeptSession<T> {
+  readonly closed: Promise<unknown>
+  take(): KeptSession<T> | undefined
+}
+
+type ResumeSource = (
+  accept: (value: unknown) => Promise<void>,
+  checkpoint?: unknown
+) => SubscriptionLease & Partial<Pick<ResumableSubscriptionLease<unknown>, 'suspend'>>
+
 class SharedSession<T> {
   private snapshot: SessionSnapshot<T> = {
     phase: 'connecting',
@@ -207,7 +488,7 @@ class SharedSession<T> {
   private readonly listeners = new Set<SessionListener>()
   private lease?: SubscriptionLease
   private currentReady: Promise<void>
-  private closePromise?: Promise<void>
+  private closePromise?: Promise<KeptSession<T> | undefined>
   private restartPromise: Promise<void> | undefined
   private references = 0
   private generation = 0
@@ -218,9 +499,24 @@ class SharedSession<T> {
     readonly contract: string | undefined,
     private readonly source: SessionSource<T>,
     private readonly events: SessionEventStream,
-    private readonly telemetry: NatsailTelemetryReporter
+    private readonly telemetry: NatsailTelemetryReporter,
+    /** A kept session to resume, or a closing session of this key that may still keep one. */
+    resume?: KeptSession<T> | PendingKeptSession<T>
   ) {
-    this.currentReady = this.start()
+    if (resume && 'take' in resume) {
+      this.currentReady = this.startAfter(resume)
+    } else {
+      if (resume) {
+        // The kept value shows at once; the phase stays non-live until the resumed source is ready.
+        this.snapshot = {
+          phase: 'connecting',
+          revision: resume.revision + 1,
+          valueRevision: resume.valueRevision,
+          value: resume.value,
+        }
+      }
+      this.currentReady = this.start(resume?.checkpoint)
+    }
     void this.currentReady.catch(() => undefined)
   }
 
@@ -262,11 +558,36 @@ class SharedSession<T> {
     return () => this.listeners.delete(listener)
   }
 
-  close(): Promise<void> {
+  /** True when closing now can keep a checkpoint: a validated, healthy, resumable lease. */
+  get keepable(): boolean {
+    return (
+      this.contract !== undefined &&
+      this.restartPromise === undefined &&
+      this.snapshot.phase !== 'error' &&
+      typeof (this.lease as ReturnType<ResumeSource> | undefined)?.suspend === 'function'
+    )
+  }
+
+  /** Closes the session; with `keep`, a keepable lease is suspended and what it kept returned. */
+  close(keep = false): Promise<KeptSession<T> | undefined> {
     this.closeRequested = true
     this.closePromise ??= (async () => {
       try {
-        await (this.lease?.close() ?? Promise.resolve())
+        const lease = this.lease as ReturnType<ResumeSource> | undefined
+        if (!keep || !this.keepable) {
+          await (lease?.close() ?? Promise.resolve())
+          return undefined
+        }
+        const checkpoint = await lease!.suspend!()
+        if (checkpoint === undefined || this.snapshot.valueRevision === 0) return undefined
+        return {
+          contract: this.contract!,
+          value: this.snapshot.value as T,
+          checkpoint,
+          revision: this.snapshot.revision,
+          valueRevision: this.snapshot.valueRevision,
+          keptAt: Date.now(),
+        }
       } finally {
         this.generation += 1
         if (this.snapshot.phase !== 'closed') {
@@ -307,10 +628,34 @@ class SharedSession<T> {
     return this.restartPromise
   }
 
-  private async start(): Promise<void> {
+  /** Waits for the closing session's kept state, shows it, then opens after its checkpoint. */
+  private async startAfter(pending: PendingKeptSession<T>): Promise<void> {
+    const generation = this.generation
+    await pending.closed
+    if (generation !== this.generation || this.closeRequested) return
+    const kept = pending.take()
+    if (kept) {
+      this.update({
+        phase: this.snapshot.phase,
+        revision: this.snapshot.revision + 1,
+        valueRevision: this.snapshot.valueRevision + 1,
+        value: kept.value,
+      })
+    }
+    return this.start(kept?.checkpoint)
+  }
+
+  private async start(checkpoint?: unknown): Promise<void> {
     const generation = ++this.generation
     try {
-      const lease = this.source(async (value) => this.accept(generation, value))
+      // A plain source never receives a checkpoint, so its call is unchanged.
+      const lease =
+        checkpoint === undefined
+          ? this.source(async (value) => this.accept(generation, value))
+          : (this.source as ResumeSource)(
+              async (value) => this.accept(generation, value as T),
+              checkpoint
+            )
       this.lease = lease
       void lease.closed.then(
         () => this.finish(generation, 'closed'),
@@ -578,6 +923,10 @@ class SessionEventStream implements AsyncIterable<SessionRegistryEvent> {
 class DefaultSessionRegistry implements SessionRegistry {
   private readonly sessions = new Map<string, SharedSession<unknown>>()
   private readonly cleanupTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  /** Kept sessions in the order they were kept. */
+  private readonly kept = new Map<string, KeptSession<unknown>>()
+  /** Sessions still suspending; settles once what they kept is in `kept`. */
+  private readonly closing = new Map<string, Promise<void>>()
   private closePromise?: Promise<void>
   private closeRequested = false
   private readonly eventStream: SessionEventStream
@@ -613,7 +962,14 @@ class DefaultSessionRegistry implements SessionRegistry {
 
     let session = this.sessions.get(key) as SharedSession<T> | undefined
     if (!session) {
-      session = new SharedSession(key, contract, source, this.eventStream, this.telemetry)
+      session = new SharedSession(
+        key,
+        contract,
+        source,
+        this.eventStream,
+        this.telemetry,
+        this.resumeFor<T>(key, contract)
+      )
       this.sessions.set(key, session as SharedSession<unknown>)
       this.recordLifecycle('opened', 'connecting')
       this.recordActiveSessions()
@@ -686,10 +1042,18 @@ class DefaultSessionRegistry implements SessionRegistry {
     const sessions = [...this.sessions.entries()].map(([key, session]) =>
       session.inspect(this.cleanupTimers.has(key))
     )
+    this.evictExpired()
     return {
       closed: this.closeRequested,
       activeSessions: sessions.length,
       sessions,
+      checkpoints: [...this.kept.entries()].map(([key, kept]) => ({
+        key,
+        contract: kept.contract,
+        keptAt: kept.keptAt,
+        revision: kept.revision,
+        valueRevision: kept.valueRevision,
+      })),
     }
   }
 
@@ -698,6 +1062,8 @@ class DefaultSessionRegistry implements SessionRegistry {
       clearTimeout(timer)
     }
     this.cleanupTimers.clear()
+    this.kept.clear()
+    this.closing.clear()
     const sessions = [...this.sessions.values()]
     this.sessions.clear()
     await Promise.allSettled(sessions.map((session) => session.close()))
@@ -710,7 +1076,7 @@ class DefaultSessionRegistry implements SessionRegistry {
     if (idleCloseMs === 0) {
       this.sessions.delete(key)
       try {
-        await session.close()
+        await this.closeIdle(key, session)
       } finally {
         this.recordActiveSessions()
       }
@@ -721,8 +1087,7 @@ class DefaultSessionRegistry implements SessionRegistry {
       this.cleanupTimers.delete(key)
       if (this.sessions.get(key) === session) {
         this.sessions.delete(key)
-        void session
-          .close()
+        void this.closeIdle(key, session)
           .finally(() => {
             this.recordActiveSessions()
           })
@@ -730,6 +1095,97 @@ class DefaultSessionRegistry implements SessionRegistry {
       }
     }, idleCloseMs)
     this.cleanupTimers.set(key, timer)
+  }
+
+  /** Closes a released session, keeping what a resumable one returns when `retain` is on. */
+  private closeIdle<T>(key: string, session: SharedSession<T>): Promise<void> {
+    if (this.options.retain === undefined || !session.keepable) {
+      return session.close().then(() => undefined)
+    }
+    const closed = session.close(true).then((kept) => {
+      if (kept && !this.closeRequested) this.keep(key, kept)
+    })
+    const settled = closed.catch(() => undefined)
+    this.closing.set(key, settled)
+    void settled.then(() => {
+      if (this.closing.get(key) === settled) this.closing.delete(key)
+    })
+    return closed
+  }
+
+  /** What a new session for this key resumes from, if anything. */
+  private resumeFor<T>(
+    key: string,
+    contract: string | undefined
+  ): KeptSession<T> | PendingKeptSession<T> | undefined {
+    if (this.options.retain === undefined) return undefined
+    const closing = this.closing.get(key)
+    // The closing session may still keep a checkpoint; open after it rather than beside it.
+    if (closing) return { closed: closing, take: () => this.take<T>(key, contract) }
+    return this.take<T>(key, contract)
+  }
+
+  private take<T>(key: string, contract: string | undefined): KeptSession<T> | undefined {
+    this.evictExpired()
+    const kept = this.kept.get(key)
+    if (!kept) return undefined
+    if (kept.contract !== contract) {
+      this.evict(key, kept, 'contract-mismatch')
+      return undefined
+    }
+    this.kept.delete(key)
+    this.reportKept('checkpoint-used', key, kept)
+    return kept as KeptSession<T>
+  }
+
+  private keep(key: string, kept: KeptSession<unknown>): void {
+    this.kept.delete(key)
+    this.kept.set(key, kept)
+    this.reportKept('checkpoint-kept', key, kept)
+    this.evictExpired()
+    const maxEntries = this.options.retain?.maxEntries ?? 8
+    for (const [oldestKey, oldest] of this.kept) {
+      if (this.kept.size <= maxEntries) break
+      this.evict(oldestKey, oldest, 'capacity')
+    }
+  }
+
+  private evictExpired(): void {
+    const maxAgeMs = this.options.retain?.maxAgeMs ?? 300_000
+    const now = Date.now()
+    for (const [key, kept] of this.kept) {
+      if (now - kept.keptAt < maxAgeMs) continue
+      this.evict(key, kept, 'expired')
+    }
+  }
+
+  private evict(
+    key: string,
+    kept: KeptSession<unknown>,
+    reason: SessionCheckpointEvictionReason
+  ): void {
+    this.kept.delete(key)
+    this.reportKept('checkpoint-evicted', key, kept, reason)
+  }
+
+  private reportKept(
+    type: 'checkpoint-kept' | 'checkpoint-used' | 'checkpoint-evicted',
+    key: string,
+    kept: KeptSession<unknown>,
+    reason?: SessionCheckpointEvictionReason
+  ): void {
+    if (!this.eventStream.observed) return
+    this.eventStream.emit({
+      type,
+      key,
+      contract: kept.contract,
+      at: Date.now(),
+      phase: 'closed',
+      references: 0,
+      revision: kept.revision,
+      valueRevision: kept.valueRevision,
+      ...(reason === undefined ? {} : { reason }),
+    })
   }
 
   private recordLifecycle(
@@ -766,6 +1222,14 @@ export function createSessionRegistry(options: SessionRegistryOptions = {}): Ses
   const capacity = options.maxBufferedEvents
   if (capacity !== undefined && (!Number.isSafeInteger(capacity) || capacity <= 0)) {
     throw new TypeError('NATSail session maxBufferedEvents must be a positive safe integer')
+  }
+  const maxEntries = options.retain?.maxEntries
+  if (maxEntries !== undefined && (!Number.isSafeInteger(maxEntries) || maxEntries <= 0)) {
+    throw new TypeError('NATSail session retain.maxEntries must be a positive safe integer')
+  }
+  const maxAgeMs = options.retain?.maxAgeMs
+  if (maxAgeMs !== undefined && !(maxAgeMs > 0)) {
+    throw new TypeError('NATSail session retain.maxAgeMs must be a positive number')
   }
   return new DefaultSessionRegistry(options)
 }
