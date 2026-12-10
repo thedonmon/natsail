@@ -81,6 +81,8 @@ describe('brokered JetStream push consumers', () => {
       sideSubjects: [] as string[],
       /** Side actions published to the open's side subject before the broker replies. */
       beforeReply: [] as BrokeredJetStreamSideAction<string>[],
+      /** Side actions published before the reply to every open. */
+      beforeEveryReply: [] as BrokeredJetStreamSideAction<string>[],
       /** Hand out a broker session handle, keeping the one the client passes back. */
       sessions: false,
       /** Consumer name by deliver subject. */
@@ -118,7 +120,7 @@ describe('brokered JetStream push consumers', () => {
       broker.opens.push(afterSequence)
       broker.handles.push(handle)
       broker.sideSubjects.push(sideSubject)
-      for (const action of broker.beforeReply.splice(0)) {
+      for (const action of [...broker.beforeReply.splice(0), ...broker.beforeEveryReply]) {
         admin.publish(sideSubject, JSON.stringify(action))
       }
       if (broker.refuse !== undefined) {
@@ -267,7 +269,7 @@ describe('brokered JetStream push consumers', () => {
 
   function deliveries(
     setup: Setup,
-    options: Partial<BrokeredJetStreamSessionSourceOptions<number>> = {},
+    options: Partial<BrokeredJetStreamSessionSourceOptions<number, string>> = {},
     start: SessionSourceStart<number> = 'start'
   ) {
     const source = createBrokeredJetStreamSessionSource(setup.runtime, {
@@ -882,6 +884,106 @@ describe('brokered JetStream push consumers', () => {
       await expect.poll(() => snapshots.at(-1)?.data).toEqual([1, 2, 3])
       expect(lease.inspect()).toMatchObject({ phase: 'live', restarts: 1 })
       expect(setup.broker.closeRequests.map(({ reason }) => reason)).toEqual(['reopen'])
+    })
+
+    it('applies what the broker sent before replying before it reports caught up', async () => {
+      const setup = await fixture('brokered-side-empty')
+      // Nothing to replay: the attempt is caught up the moment it opens.
+      setup.broker.beforeReply.push({ side: 'before-reply' })
+      const snapshots: JetStreamStateSnapshot<readonly (number | string)[]>[] = []
+      const lease = createReducingJetStreamSessionSource(
+        setup.runtime,
+        { transport: setup.transport, codec: json },
+        logReducer
+      )(async (snapshot) => {
+        snapshots.push(snapshot)
+      })
+      cleanups.unshift(() => lease.close().catch(() => undefined))
+      await lease.caughtUp
+      expect(snapshots.find(({ phase }) => phase === 'live')?.data).toEqual(['before-reply'])
+
+      setup.broker.beforeReply.push({ refuse: 'forbidden' })
+      await setup.publish(1)
+      const refused = deliveries(setup)
+      await expect(refused.lease.ready).rejects.toBeInstanceOf(BrokeredJetStreamRefusedError)
+      expect(refused.values()).toEqual([])
+    })
+
+    it('waits for an async side handler before the next delivery', async () => {
+      const setup = await fixture('brokered-side-async')
+      await setup.publish(1, 2)
+      setup.broker.beforeReply.push({ side: 'a' })
+      const order: Array<number | string> = []
+      const lease = createBrokeredJetStreamSessionSource(setup.runtime, {
+        transport: setup.transport,
+        codec: json,
+        side: async (value) => {
+          await sleep(50)
+          order.push(value)
+        },
+      })(async ({ value }) => {
+        order.push(value)
+      }, 'start')
+      cleanups.unshift(() => lease.close().catch(() => undefined))
+      await lease.caughtUp
+      await expect.poll(() => order.length).toBe(3)
+      expect(order).toEqual(['a', 1, 2])
+    })
+
+    it('follows recovery when the broker keeps losing the cursor before the rebuild catches up', async () => {
+      const setup = await fixture('brokered-side-restart-loop')
+      await setup.publish(1)
+      setup.broker.beforeEveryReply.push({ restart: true })
+      const lease = createReducingJetStreamSessionSource(
+        setup.runtime,
+        { transport: setup.transport, codec: json, recovery: { delayMs: 0, maxAttempts: 2 } },
+        logReducer
+      )(async () => undefined)
+      cleanups.unshift(() => lease.close().catch(() => undefined))
+
+      // The first restart rebuilds at once; the next ones use the two attempts, then stop.
+      await expect(lease.closed).rejects.toMatchObject({
+        cause: { name: 'JetStreamResumeError', code: 'retention-gap' },
+      })
+      expect(setup.broker.opens).toEqual([undefined, undefined, undefined])
+    })
+
+    it('ends the lease for good when a side message cannot be read', async () => {
+      const setup = await fixture('brokered-side-unreadable')
+      await setup.publish(1)
+      const unreadable = deliveries(setup)
+      await unreadable.lease.caughtUp
+      setup.admin.publish(setup.broker.sideSubjects.at(-1)!, 'not json')
+      await expect(unreadable.lease.closed).rejects.toThrow('reader')
+      expect(unreadable.lease.inspect().restarts).toBe(0)
+
+      // A side value with nothing to fold it into is a configuration error.
+      setup.broker.beforeReply.push({ side: 'unexpected' })
+      const unfolded = createReducingJetStreamSessionSource(
+        setup.runtime,
+        { transport: setup.transport, codec: json, recovery: { delayMs: 0 } },
+        { scope: 'values', initial: (): readonly number[] => [], reduce: (log, { value }) => [...log, value] }
+      )(async () => undefined)
+      cleanups.unshift(() => unfolded.close().catch(() => undefined))
+      await expect(unfolded.closed).rejects.toBeInstanceOf(TypeError)
+      expect(unfolded.inspect().restarts).toBe(0)
+    })
+
+    it('closes the broker session when the lease ends after a reopen that never opened', async () => {
+      const setup = await fixture('brokered-side-failed-reopen')
+      setup.broker.sessions = true
+      await setup.publish(1)
+      const { lease } = deliveries(setup)
+      await lease.caughtUp
+      setup.broker.rejections = 1_000
+      await setup.side({ reopen: true })
+      await expect.poll(() => setup.broker.opens.length).toBeGreaterThan(2)
+
+      await lease.close()
+      expect(setup.broker.closeRequests).toEqual([
+        { reason: 'reopen', handle: 'session-1' },
+        { reason: 'close', handle: 'session-1' },
+      ])
     })
 
     it('closes a kept session with suspend and resumes it by its handle', async () => {

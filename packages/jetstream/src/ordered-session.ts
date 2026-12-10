@@ -354,6 +354,11 @@ export interface JetStreamFeed {
   closed(): Promise<unknown>
   /** Releases the consumer once iteration has ended. Never rejects. */
   release(): Promise<void>
+  /**
+   * Runs what arrived before the consumer opened, such as a broker's side messages sent before it
+   * replied, before the attempt reports ready or caught up. Rejects to fail the attempt.
+   */
+  prepare?(): Promise<void>
 }
 
 /** @internal Receives one side value in arrival order with deliveries; `fail` ends the attempt. */
@@ -1147,6 +1152,9 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
       let committedSequence =
         checkpoint?.sequence ?? (typeof start === 'object' ? start.after : undefined)
       this.feed = await this.transport.open(start, this.opening.signal)
+      await this.feed.prepare?.()
+      // With nothing to replay, what arrived before the consumer opened is applied before catch-up.
+      if (this.feed.pending === 0) await this.batchControl?.flush()
 
       this.initialPending = this.feed.pending
       this.remaining = this.feed.pending
@@ -2575,10 +2583,17 @@ export interface JetStreamStateReducer<Value, State, Side = never> {
   readonly reduce: SessionReducer<JetStreamDelivery<Value>, State>
   /**
    * Folds a brokered transport's side value. Side values are batched and held during replay like
-   * deliveries, in arrival order with them, but never move the cursor.
+   * deliveries, in arrival order with them, but never move the cursor. Only a transport that
+   * declares side values (`BrokeredJetStreamTransport<Side>`) takes one.
    */
-  readonly reduceSide?: SessionReducer<Side, State>
+  readonly reduceSide?: [Side] extends [never] ? undefined : SessionReducer<Side, State>
 }
+
+/** A reducing session source; `checkpoint` resumes a kept session after its cursor. */
+export type ReducingJetStreamSessionSource<Value, State> = (
+  accept: (value: JetStreamStateSnapshot<State>) => Promise<void>,
+  checkpoint?: JetStreamReducerCheckpoint<State>
+) => ResumableJetStreamLease<Value, State>
 
 /** @internal */
 export function reducingBatchPolicy<T>(options: {
@@ -2829,8 +2844,13 @@ export function openBatchReducingSession<
     return update
   }
 
-  const requestRebuild = () => {
+  // Only a rebuild that follows a caught-up session replaces the attempt at once; another one
+  // before the rebuild catches up waits and counts as a recovery attempt, so it cannot loop hot.
+  let rebuildImmediately = false
+  let brokerRestartUnsettled = false
+  const requestRebuild = (immediately = true) => {
     rebuildRequested = true
+    rebuildImmediately = immediately
   }
   // A kept cursor the stream can no longer serve, or one from another stream or stream
   // incarnation, rebuilds once from the configured start. Only before the resumed session first
@@ -2839,7 +2859,8 @@ export function openBatchReducingSession<
   const transformError = (error: unknown) => {
     // The broker lost the session's cursor, so its state can only be rebuilt from the start.
     if (isBrokerRestart(error)) {
-      requestRebuild()
+      requestRebuild(!brokerRestartUnsettled)
+      brokerRestartUnsettled = true
       return new Error(`${(error as Error).message}; rebuilding from the start`, { cause: error })
     }
     if (
@@ -2854,7 +2875,7 @@ export function openBatchReducingSession<
       requestRebuild()
       return new Error(`${error.message}; rebuilding from the start`, { cause: error })
     }
-    return config.transformError ? config.transformError(error, requestRebuild) : error
+    return config.transformError ? config.transformError(error, () => requestRebuild()) : error
   }
 
   let closing = false
@@ -2878,6 +2899,7 @@ export function openBatchReducingSession<
       const phase = publishablePhase()
       if (phase === undefined) return
       hydrated = true
+      brokerRestartUnsettled = false
       replayDelivered = result.delivered
       // A live batch can commit while catch-up waits on the replaying snapshot.
       if (result.cursor && (!cursor || result.cursor.sequence > cursor.sequence)) {
@@ -2892,6 +2914,7 @@ export function openBatchReducingSession<
     if (rebuildRequested) {
       // A fresh checkpoint store makes the next attempt replay from the configured start.
       rebuildRequested = false
+      rebuildImmediately = false
       rebuilds += 1
       effectiveOptions = withCheckpoint()
       state = config.initialState()
@@ -2934,8 +2957,14 @@ export function openBatchReducingSession<
     )
     activeBatcher = batcher
     const handle = (delivery: JetStreamDelivery<Value>) => batcher.add(delivery)
+    // A batch that holds only side values has no delivery to fail, so the attempt learns of its
+    // failure from the feed, or from the next flush once the feed has ended.
+    let sideFailure: unknown
     const control: JetStreamBatchHandlerControl = {
-      flush: () => batcher.flush(),
+      flush: async () => {
+        await batcher.flush()
+        if (sideFailure !== undefined) throw sideFailure
+      },
       backpressure: () => batcher.backpressure(),
       pendingItems: () => batcher.pendingItems(),
       barrier: (commit) => batcher.barrier(commit),
@@ -2944,20 +2973,23 @@ export function openBatchReducingSession<
     }
     const transport = config.transport ?? orderedTransport(runtime, effectiveOptions, true)
     const applySide = config.applySide
-    // Side values join the attempt's batches; a batch of only side values that fails ends it.
+    const failSide = (error: unknown, fail: (error: unknown) => void) => {
+      if (error instanceof NatsailBatchCancelledError) return
+      try {
+        markApplicationDeliveryFailure(error)
+      } catch (marked) {
+        sideFailure ??= marked
+        fail(marked)
+      }
+    }
+    // Side values join the attempt's batches, and wait for room in them like deliveries do.
     const attemptTransport: JetStreamTransport = applySide
       ? {
           streamReader: () => transport.streamReader(),
           open: (start, signal) =>
             transport.open(start, signal, (value, fail) => {
-              batcher.add(new SideEntry(value)).catch((error: unknown) => {
-                if (error instanceof NatsailBatchCancelledError) return
-                try {
-                  markApplicationDeliveryFailure(error)
-                } catch (marked) {
-                  fail(marked)
-                }
-              })
+              batcher.add(new SideEntry(value)).catch((error: unknown) => failSide(error, fail))
+              return batcher.backpressure()
             }),
         }
       : transport
@@ -2979,7 +3011,7 @@ export function openBatchReducingSession<
     effectiveOptions,
     config.recovery,
     open,
-    () => rebuildRequested
+    () => rebuildRequested && rebuildImmediately
   )
   // Publish only once validation and the runtime reservation succeeded.
   void publish('replaying')
@@ -3097,10 +3129,7 @@ export function createReducingJetStreamSessionSource<Value, State, Side = never>
     | ReducingJetStreamSessionOptions<Value>
     | BrokeredReducingJetStreamSessionOptions<Value, Side>,
   reducer: JetStreamStateReducer<Value, State, Side>
-): (
-  accept: (value: JetStreamStateSnapshot<State>) => Promise<void>,
-  checkpoint?: JetStreamReducerCheckpoint<State>
-) => ResumableJetStreamLease<Value, State> {
+): ReducingJetStreamSessionSource<Value, State> {
   if (reducer.scope.length === 0) throw new TypeError('JetStream reducer scope must not be empty')
   if ('resume' in options && options.resume) {
     throw new TypeError(

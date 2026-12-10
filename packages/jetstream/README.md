@@ -358,18 +358,18 @@ The user needs to publish to `views.open.<user>`, `views.close.<user>`, and `$JS
 
 ### Side subjects and broker sessions
 
-Some brokers send a session more than the stream deliveries: live provisional updates, control messages, or backfill on other subjects. Call `listen(subject, read)` inside `open` for each of them. It subscribes at once, so call it before you send the open request; the broker may publish there before it replies. These subscriptions belong to the attempt and close with it, and `listen` throws a `TypeError` once `open` has settled.
+Some brokers send a session more than the stream deliveries: live provisional updates, control messages, or backfill on other subjects. Call `listen(subject, read)` inside `open` for each of them. It subscribes at once, so call it before you send the open request; the broker may publish there before it replies. These subscriptions belong to the attempt and close with it, and `listen` throws a `TypeError` once `open` has settled. Calling `listen` with a bad subject or `read` fails the session for good. Messages that arrive before `open` resolves are applied before the attempt reports ready or caught up, so a broker can send a session's first control or side values ahead of its reply.
 
 `read` gets `{ subject, reply, data, headers }` and returns `undefined` to ignore the message, or one action:
 
 - `{ side: value }` queues `value` with the stream deliveries, in arrival order. A reducing session folds it with `reduceSide(state, value)`; side values are batched and held during replay like deliveries, but never move the cursor. A side value reaching a session without `reduceSide` (or a source without `side`) is a terminal `TypeError`.
 - `{ refuse: reason }` ends the lease with `BrokeredJetStreamRefusedError(reason)`, without a retry.
-- `{ restart: true }` says the broker lost the session's cursor. A reducing session rebuilds from the start at once, whenever this arrives, without using a recovery attempt. A delivery-level source fails with `JetStreamResumeError('retention-gap')`.
+- `{ restart: true }` says the broker lost the session's cursor. A reducing session rebuilds from the start. The first restart after the session caught up rebuilds at once without using a recovery attempt; another one before the rebuild catches up waits `recovery.delayMs` and counts as an attempt, so a broker that keeps sending it cannot loop the session. A delivery-level source fails with `JetStreamResumeError('retention-gap')`.
 - `{ reopen: true }` ends the attempt with `BrokeredJetStreamError('reopen-requested')`, which reopens after the cursor following `recovery`.
 
 Actions take effect in arrival order, after every delivery that arrived before them. A `read` that throws ends the lease for good, as a payload the codec rejects does.
 
-A broker that keeps one session across consumers returns a `handle` from `open`. The lease keeps the newest one and passes it back as `request.handle`, so the next `open` can resume that session with a new deliver subject instead of creating one. `close` gets the handle and a `reason`: `'reopen'` when another attempt follows, `'suspend'` when a session registry with `retain` keeps the session, and `'close'` when the lease closes, aborts, or fails for good. A kept checkpoint carries the handle, and the resumed lease passes it to its first `open`.
+A broker that keeps one session across consumers returns a `handle` from `open`. The lease keeps the newest one and passes it back as `request.handle`, so the next `open` can resume that session with a new deliver subject instead of creating one. `close` gets the handle and a `reason`: `'reopen'` when another attempt follows, `'suspend'` when a session registry with `retain` keeps the session, and `'close'` when the lease closes, aborts, or fails for good. A kept checkpoint carries the handle, and the resumed lease passes it to its first `open`. If a reopen never gets a new consumer and the lease then ends, `close` is called once more for the last deliver subject, with the handle and the final reason, so the broker can end its session.
 
 ```ts
 type ViewSide = { readonly provisional: OrderEvent }

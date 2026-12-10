@@ -63,7 +63,7 @@ export interface BrokeredJetStreamOpenRequest<Side = never> {
    * publish there before it replies. The subscription belongs to this attempt and closes with it.
    * Throws a `TypeError` once `open` has settled.
    */
-  listen(subject: string, read: BrokeredJetStreamSideReader<Side>): void
+  readonly listen: (subject: string, read: BrokeredJetStreamSideReader<Side>) => void
 }
 
 export interface BrokeredJetStreamCloseRequest {
@@ -109,12 +109,12 @@ export interface BrokeredJetStreamTransport<Side = never> {
    * rebuilds once from the start. Reject with `BrokeredJetStreamRefusedError` when the broker
    * refuses for good; any other rejection is retried per `recovery`.
    */
-  open(request: BrokeredJetStreamOpenRequest<Side>): Promise<BrokeredJetStreamConsumer>
+  readonly open: (request: BrokeredJetStreamOpenRequest<Side>) => Promise<BrokeredJetStreamConsumer>
   /**
    * Asks the broker to delete the consumer, once the lease knows what follows it: before the next
    * attempt opens, or when the lease ends. A rejection is reported, not thrown.
    */
-  close(request: BrokeredJetStreamCloseRequest): Promise<void>
+  readonly close: (request: BrokeredJetStreamCloseRequest) => Promise<void>
   /**
    * Names what the broker serves through this transport, such as `chat:42`. It is part of a
    * reducing session's contract, so a kept checkpoint is only resumed on the same view.
@@ -272,12 +272,13 @@ export function brokeredJetStreamTransport(
   // the stream of the newest delivery. It also names a reopened attempt's starting cursor.
   const lastStream: { value?: string } = resumedStream === undefined ? {} : { value: resumedStream }
   let handle = resumedHandle
+  type Released = { readonly deliverSubject: string; readonly handle: unknown }
   // The consumer of the attempt that ended, closed once the lease knows what follows it.
-  let ended: { readonly deliverSubject: string; readonly handle: unknown } | undefined
-  const closeEnded = async (reason: BrokeredJetStreamCloseRequest['reason']) => {
-    const consumer = ended
-    ended = undefined
-    if (consumer === undefined) return
+  let ended: Released | undefined
+  // The consumer last closed for a reopen. If no later attempt opens one, the lease's end closes
+  // its broker session through it.
+  let reopened: Released | undefined
+  const close = async (consumer: Released, reason: BrokeredJetStreamCloseRequest['reason']) => {
     try {
       await transport.close({
         deliverSubject: consumer.deliverSubject,
@@ -294,21 +295,42 @@ export function brokeredJetStreamTransport(
       })
     }
   }
+  const closeForReopen = async () => {
+    const consumer = ended
+    ended = undefined
+    if (consumer === undefined) return
+    reopened = consumer
+    await close(consumer, 'reopen')
+  }
+  const end = async (reason: 'suspend' | 'close') => {
+    const consumer = ended
+    ended = undefined
+    if (consumer !== undefined) return close(consumer, reason)
+    // A reopen that never opened a consumer leaves the broker session open; end it as well.
+    const last = reopened
+    reopened = undefined
+    if (last !== undefined && last.handle !== undefined) await close(last, reason)
+  }
 
   return {
     streamReader: async () => undefined,
-    end: closeEnded,
+    end,
     handle: () => handle,
     async open(
       start: JetStreamStart,
       signal: AbortSignal,
       side?: JetStreamSideSink
     ): Promise<JetStreamFeed> {
-      await closeEnded('reopen')
+      // A lease that is closing names why when it ends; never close its consumer for a reopen.
+      signal.throwIfAborted()
+      await closeForReopen()
       // An attempt that starts over may read any stream; one after a cursor must stay on it.
       if (typeof start !== 'object') delete lastStream.value
       const connection = await runtime.connection()
+      signal.throwIfAborted()
       const sides = new SideSubjects(connection, side)
+      const closeSides = () => sides.close()
+      signal.addEventListener('abort', closeSides, { once: true })
       let consumer: BrokeredJetStreamConsumer
       try {
         consumer = await transport.open({
@@ -319,45 +341,33 @@ export function brokeredJetStreamTransport(
         })
       } catch (error) {
         sides.close()
-        // The broker says the stream no longer holds `afterSequence`, or refuses for good.
+        // A misused `listen`, a lost cursor, or a refusal is not worth retrying.
         if (
+          sides.misuse !== undefined ||
           error instanceof JetStreamResumeError ||
           error instanceof BrokeredJetStreamRefusedError
         ) {
-          throw error
+          throw sides.misuse ?? error
         }
         throw new BrokeredJetStreamError('open-failed', 'The broker did not open a consumer', {
           cause: error,
         })
       } finally {
         sides.seal()
+        signal.removeEventListener('abort', closeSides)
       }
-      const { deliverSubject, pending } = consumer ?? {}
+      const { deliverSubject } = consumer ?? {}
       if (typeof deliverSubject !== 'string' || !/^[^\s*>]+$/.test(deliverSubject)) {
         sides.close()
         throw new TypeError('A brokered JetStream deliverSubject must be a concrete subject')
       }
       if (consumer.handle !== undefined) handle = consumer.handle
+      reopened = undefined
       const release = () => {
         ended = { deliverSubject, handle }
       }
       try {
-        if (!Number.isSafeInteger(pending) || pending < 0) {
-          throw new TypeError('A brokered JetStream pending count must be a non-negative integer')
-        }
-        for (const name of ['stream', 'consumer'] as const) {
-          const value = consumer[name]
-          if (value !== undefined && (typeof value !== 'string' || value.length === 0)) {
-            throw new TypeError(`A brokered JetStream ${name} must be a non-empty string`)
-          }
-        }
-        if (
-          consumer.stream !== undefined &&
-          lastStream.value !== undefined &&
-          consumer.stream !== lastStream.value
-        ) {
-          throw streamMismatch(consumer.stream, lastStream.value)
-        }
+        validateConsumer(consumer, lastStream.value)
         // The attempt can close while the broker answers; never subscribe for a closed attempt.
         signal.throwIfAborted()
         return new BrokeredFeed(
@@ -379,6 +389,26 @@ export function brokeredJetStreamTransport(
   }
 }
 
+/** Checks what the broker answered `open` with, beyond its deliver subject. */
+function validateConsumer(consumer: BrokeredJetStreamConsumer, expectedStream: string | undefined) {
+  if (!Number.isSafeInteger(consumer.pending) || consumer.pending < 0) {
+    throw new TypeError('A brokered JetStream pending count must be a non-negative integer')
+  }
+  for (const name of ['stream', 'consumer'] as const) {
+    const value = consumer[name]
+    if (value !== undefined && (typeof value !== 'string' || value.length === 0)) {
+      throw new TypeError(`A brokered JetStream ${name} must be a non-empty string`)
+    }
+  }
+  if (
+    consumer.stream !== undefined &&
+    expectedStream !== undefined &&
+    consumer.stream !== expectedStream
+  ) {
+    throw streamMismatch(consumer.stream, expectedStream)
+  }
+}
+
 /** A queued step of a feed: flow control replies and side subject actions, run in order. */
 type FeedStep = (fail: (error: unknown) => void) => void | Promise<void>
 
@@ -387,6 +417,8 @@ class SideSubjects {
   readonly steps: FeedStep[] = []
   /** Set by the feed; until then steps wait in `steps`. */
   deliver: ((step: FeedStep) => void) | undefined
+  /** The `TypeError` a misused `listen` threw, which fails the attempt for good. */
+  misuse: TypeError | undefined
   private readonly subscriptions: CoreSubscription[] = []
   private accepting = true
   private closed = false
@@ -403,7 +435,10 @@ class SideSubjects {
       )
     }
     if (typeof subject !== 'string' || !/^\S+$/.test(subject) || typeof read !== 'function') {
-      throw new TypeError('A brokered JetStream listen needs a subject and a read function')
+      this.misuse ??= new TypeError(
+        'A brokered JetStream listen needs a subject and a read function'
+      )
+      throw this.misuse
     }
     if (this.closed) return
     const subscription = this.connection.subscribe(subject, {
@@ -522,6 +557,7 @@ class BrokeredFeed implements JetStreamFeed {
   readonly messages: AsyncIterable<JetStreamFeedMessage>
 
   private readonly queue: Array<JetStreamFeedMessage | FeedStep> = []
+  private readonly early: FeedStep[]
   private readonly subscription: CoreSubscription
   private readonly events: AsyncIterator<NatsRuntimeEvent>
   private readonly heartbeat: ReturnType<typeof setInterval>
@@ -563,9 +599,9 @@ class BrokeredFeed implements JetStreamFeed {
     }
     this.stopped = new Promise((resolve) => (this.stop = resolve))
     this.messages = { [Symbol.asyncIterator]: () => this.iterate() }
-    // Side messages that arrived while the broker answered come before any delivery.
-    this.queue.push(...sides.steps)
-    sides.steps.length = 0
+    // Side messages that arrived while the broker answered run in `prepare`, before the attempt
+    // reports ready; later ones queue in order with deliveries.
+    this.early = sides.steps.splice(0)
     sides.deliver = (step) => this.push(step)
     this.subscription = connection.subscribe(consumer.deliverSubject, {
       callback: (error, message) => this.receive(error, message),
@@ -600,6 +636,16 @@ class BrokeredFeed implements JetStreamFeed {
   async closed(): Promise<unknown> {
     await this.stopped
     return this.failure
+  }
+
+  async prepare(): Promise<void> {
+    for (const step of this.early.splice(0)) {
+      if (this.done) break
+      // A step that fails later, such as a side value whose batch fails, ends the feed.
+      await step((error) => this.fail(error))
+    }
+    // A failure the feed saw meanwhile, such as a closed subscription, fails the attempt too.
+    if (this.failure !== undefined) throw this.failure
   }
 
   async release(): Promise<void> {
