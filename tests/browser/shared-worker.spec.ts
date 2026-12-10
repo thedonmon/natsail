@@ -116,11 +116,20 @@ const delivered = (page: Page) => page.evaluate(() => window.natsailPausedSessio
 const setHidden = (page: Page, hidden: boolean) =>
   page.evaluate((next) => window.natsailPausedSession.setHidden(next), hidden)
 const stats = (page: Page) => page.evaluate(() => window.natsailPausedSession.stats())
+const reduced = (page: Page) => page.evaluate(() => window.natsailPausedSession.reduced())
+const renderedPhases = (page: Page) =>
+  page.evaluate(() => window.natsailPausedSession.renderedPhases())
 
 /** Opens a tab whose session hook pauses 100 ms after the tab is hidden. */
-async function openPausingTab(context: BrowserContext, source = 'acceptance-events') {
+async function openPausingTab(
+  context: BrowserContext,
+  source = 'acceptance-events',
+  { reducer = false } = {}
+) {
   const page = await context.newPage()
-  await page.goto(`/paused-session.html?source=${encodeURIComponent(source)}`)
+  await page.goto(
+    `/paused-session.html?source=${encodeURIComponent(source)}${reducer ? '&reducer=1' : ''}`
+  )
   await expect(page.locator('html')).toHaveAttribute('data-natsail-paused-session-ready', 'true')
   await expect.poll(() => sessionPhase(page)).toBe('live')
   return page
@@ -268,5 +277,46 @@ test.describe('a hidden tab on a JetStream source', () => {
     await setHidden(first, false)
     await expect(first.locator('output')).toHaveText('error:resume-required')
     expect(await delivered(first)).toEqual(['m1'])
+  })
+
+  test('brings back a hidden reducer tab with the same state as the tab that kept the source', async ({
+    context,
+  }) => {
+    const reducer = { reducer: true }
+    const first = await openPausingTab(context, stream.source, reducer)
+    const second = await openPausingTab(context, stream.source, reducer)
+    await stream.publish('m1')
+    await expect(first.locator('output')).toHaveText('live:m1')
+
+    await hide(first)
+    await stream.publish('m2', 'm3')
+    await expect(second.locator('output')).toHaveText('live:m1,m2,m3')
+
+    await setHidden(first, false)
+    await expect(first.locator('output')).toHaveText('live:m1,m2,m3')
+    expect(await reduced(first)).toEqual(await reduced(second))
+  })
+
+  test('rebuilds a hidden reducer tab from the retained stream when its cursor was purged', async ({
+    context,
+  }) => {
+    const reducer = { reducer: true }
+    const tab = await openPausingTab(context, stream.source, reducer)
+    await stream.publish('m1', 'm2')
+    await expect(tab.locator('output')).toHaveText('live:m1,m2')
+
+    await hide(tab)
+    await expect.poll(() => stats(tab)).toMatchObject({ physicalSourceCount: 0 })
+    await stream.publish('m3')
+    await stream.purge()
+    await stream.publish('m4')
+
+    await setHidden(tab, false)
+    await expect(tab.locator('output')).toHaveText('live:m4')
+    const fresh = await openPausingTab(context, stream.source, reducer)
+    await expect(fresh.locator('output')).toHaveText('live:m4')
+    expect(await reduced(tab)).toEqual(await reduced(fresh))
+    // The rebuild shows its replay before the rebuilt state goes live.
+    expect(await renderedPhases(tab)).toEqual(['none', 'replaying', 'live', 'replaying', 'live'])
   })
 })

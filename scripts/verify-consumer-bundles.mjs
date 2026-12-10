@@ -8,7 +8,7 @@ import { build } from 'vite'
 const budgets = {
   '@natsail/core': 12_000,
   '@natsail/checkpoints': 1_600,
-  '@natsail/session': 4_080,
+  '@natsail/session': 4_580,
   '@natsail/jetstream': 25_900,
   '@natsail/react': 21_260,
   '@natsail/rxjs': 9_810,

@@ -49,7 +49,7 @@ const jetStreamSource = (
   const source = createJetStreamSessionSource(runtimeForWorker(), {
     stream,
     filter: `tests.browser-broker.${stream}`,
-    start: 'new',
+    start: 'all',
     codec: natsCodecs.bytes,
     resume: {
       key: 'tab',

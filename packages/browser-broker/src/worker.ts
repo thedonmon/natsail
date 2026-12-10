@@ -7,7 +7,7 @@ import type {
   NatsailTelemetrySink,
 } from '@natsail/core'
 import { defineSession } from '@natsail/session'
-import type { SessionHandle, SessionRegistry } from '@natsail/session'
+import type { SessionHandle, SessionRegistry, SessionSnapshot } from '@natsail/session'
 
 import { MutableCredentials } from './credentials.js'
 import {
@@ -462,6 +462,13 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     const identity = client.identity!
     const key = sourceKey(identity, command.source)
     let source = this.sources.get(key)
+    // A source that could not continue after its `resumeAfter` would fail the same way on restart.
+    if (source && cannotResume(source.handle.getSnapshot())) {
+      await this.teardownSource(source)
+      await this.awaitIdleResources()
+      this.assertOpenClient(client)
+      source = this.sources.get(key)
+    }
     let created = false
     if (source && source.descriptor.contract !== command.source.contract) {
       throw new BrowserBrokerError(
@@ -573,7 +580,8 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
         unsubscribe: () => unsubscribe(),
         log: [],
         logBytes: 0,
-        logTruncated: false,
+        // A source that resumed after a cursor cannot replay from its configured start.
+        logTruncated: resumeAfter !== undefined,
         lastValueRevision: 0,
         idleTimer: undefined,
         closed: false,
@@ -644,10 +652,7 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     }
     if (snapshot.phase === 'error') {
       // A source that cannot continue after a tab's cursor asks its tabs to resume.
-      const state =
-        snapshot.error instanceof BrowserBrokerError && snapshot.error.code === 'resume-required'
-          ? 'resume-required'
-          : 'error'
+      const state = cannotResume(snapshot) ? 'resume-required' : 'error'
       for (const subscription of source.subscriptions) {
         this.postState(subscription, state, 'source-error', subscription.lastCursor)
       }
@@ -1116,6 +1121,14 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
 }
 
 /** Creates the protocol-v1 host that belongs in a SharedWorker global scope. */
+function cannotResume(snapshot: SessionSnapshot<unknown>): boolean {
+  return (
+    snapshot.phase === 'error' &&
+    snapshot.error instanceof BrowserBrokerError &&
+    snapshot.error.code === 'resume-required'
+  )
+}
+
 export function createBrowserBrokerWorker(
   options: BrowserBrokerWorkerOptions
 ): BrowserBrokerWorkerHost {

@@ -48,6 +48,21 @@ The sink is synchronous and failure-isolated. It should enqueue measurements ins
 
 `createReducingSessionSource()` accepts an optional `workBudget`. Reducer calls remain strictly serial and ordered across yields. A failed reducer value is not published; later calls continue from the last successfully applied state.
 
+`createReducingSessionSource()` starts every lease from `initialState()`. Use it when each lease of the inner source delivers everything again. When the inner source can continue after a cursor, such as a browser broker source, use `createResumableReducingSessionSource()` instead:
+
+```ts
+const conversation = createResumableReducingSessionSource(brokerSource, {
+  initial: () => [],
+  reduce: (messages, delivery) => [...messages, decode(delivery.data)],
+  cursor: (delivery) => delivery.cursor,
+  cursorLost: (error) => error instanceof BrowserBrokerResumeRequiredError,
+})
+```
+
+It keeps the newest state and the cursor of the newest delivery folded into it as one pair, updated together after each delivery. A later lease opens the inner source with `{ after: cursor }` and continues from that state, so nothing is lost or applied twice. Only that one state value is held. If a resumed lease fails because its cursor is gone, the source drops the pair and opens the inner source with `'start'`, a full replay from its configured start, into `initial()`. If that replay also loses its cursor, the lease fails with the error.
+
+Each published value is `{ phase, data, cursor }`. `phase` is `replaying` from the start of a lease or rebuild until the inner lease is ready, then `live`.
+
 See the [NATSail README](https://github.com/thedonmon/natsail#shared-session-adapters) for the registry model.
 
 ## License

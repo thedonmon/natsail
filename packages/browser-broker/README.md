@@ -149,7 +149,9 @@ createSource: ({ descriptor, resumeAfter }) => {
 
 A Core source has no cursor, so a returning tab receives only what is published after it attaches.
 
-A tab that folds deliveries with `createReducingSessionSource()` starts each lease from `initialState()`, so after a resumed lease it holds only the deliveries it missed. Keep that state outside the session, or fold it in the worker and deliver the whole state.
+To fold deliveries in the tab, use `createResumableReducingSessionSource()` from `@natsail/session` with `cursorLost: (error) => error instanceof BrowserBrokerResumeRequiredError`. It keeps its state and cursor together across leases, so a returning tab ends with the same state as a tab that never left. When the cursor is gone, it rebuilds from `initial()` with a full replay: the worker sends its whole retained log, or creates the source again without `resumeAfter`. It publishes `replaying` and then `live`. Do not use `createReducingSessionSource()` here: it starts every lease from `initialState()`, so a resumed lease would hold only the deliveries it missed.
+
+A source from `client.createSource()` also takes an optional second argument, `{ after: cursor }` or `'start'`, for a consumer that keeps its own cursor. Without it, a lease uses the source's remembered cursor.
 
 ## Protocol v1
 

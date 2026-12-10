@@ -31,6 +31,8 @@ import {
   type BrowserBrokerSourceDescriptor,
   type BrowserBrokerStats,
 } from './protocol.js'
+import type { SessionSourceStart } from '@natsail/session'
+
 import type { BrowserBrokerWorkerHost } from './worker.js'
 import { nonNegativeInteger, positiveInteger } from './validation.js'
 
@@ -77,8 +79,14 @@ export interface BrowserBrokerSubscriptionLease extends SubscriptionLease {
   restart(): Promise<void>
 }
 
+/**
+ * Without `start`, a lease continues after the newest cursor an earlier lease of this source
+ * applied. `{ after }` continues after that cursor and `'start'` replays from the configured
+ * start, for a consumer such as `createResumableReducingSessionSource()` that keeps its own cursor.
+ */
 export type BrowserBrokerSessionSource = (
-  accept: (value: BrowserBrokerDelivery) => Promise<void>
+  accept: (value: BrowserBrokerDelivery) => Promise<void>,
+  start?: SessionSourceStart<BrowserBrokerCursor>
 ) => BrowserBrokerSubscriptionLease
 
 type Deferred<T> = {
@@ -122,17 +130,22 @@ class ClientSourceLease implements BrowserBrokerSubscriptionLease {
   private readySettled = false
   private closedSettled = false
   private terminal = false
+  private readonly replay: boolean
 
   constructor(
     private readonly client: DefaultBrowserBrokerClient,
     descriptor: BrowserBrokerSourceDescriptor,
     private readonly accept: (value: BrowserBrokerDelivery) => Promise<void>,
-    private readonly position: SourcePosition
+    private readonly position: SourcePosition,
+    start: SessionSourceStart<BrowserBrokerCursor> | undefined
   ) {
     this.subscriptionId = `subscription-${client.nextSubscriptionNumber()}`
     this.descriptor = Object.freeze({ ...descriptor })
     // A later lease of the same source continues after the last delivery an earlier one applied.
-    this.lastCursor = copyCursor(position.cursor)
+    this.lastCursor = copyCursor(
+      start === undefined ? position.cursor : start === 'start' ? undefined : start.after
+    )
+    this.replay = start !== undefined || this.lastCursor !== undefined
     position.lease = this
     this.ready = this.readyState.promise
     this.closed = this.closedState.promise
@@ -222,8 +235,8 @@ class ClientSourceLease implements BrowserBrokerSubscriptionLease {
 
   private async attach(): Promise<void> {
     try {
-      // A resumed lease replays the worker's retained history after its cursor.
-      await this.client.attachLease(this, this.lastCursor !== undefined)
+      // A resumed lease replays the worker's retained history after its cursor, or all of it.
+      await this.client.attachLease(this, this.replay)
       this.attached()
     } catch (error) {
       this.client.failLease(this, error)
@@ -275,7 +288,7 @@ class DefaultBrowserBrokerClient implements BrowserBrokerClient {
     this.assertOpen()
     const parsed = Object.freeze(parseSource(descriptor))
     const position: SourcePosition = { lease: undefined, cursor: undefined }
-    return (accept) => new ClientSourceLease(this, parsed, accept, position)
+    return (accept, start) => new ClientSourceLease(this, parsed, accept, position, start)
   }
 
   async refreshCredentials(): Promise<void> {

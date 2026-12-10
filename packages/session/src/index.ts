@@ -144,14 +144,17 @@ export interface SessionRegistryOptions {
 type Deferred<T> = {
   promise: Promise<T>
   resolve(value: T | PromiseLike<T>): void
+  reject(reason: unknown): void
 }
 
 function deferred<T>(): Deferred<T> {
   let resolve!: Deferred<T>['resolve']
-  const promise = new Promise<T>((resolvePromise) => {
+  let reject!: Deferred<T>['reject']
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
     resolve = resolvePromise
+    reject = rejectPromise
   })
-  return { promise, resolve }
+  return { promise, resolve, reject }
 }
 
 /** Freezes a validated session identity that React and RxJS can share safely. */
@@ -195,6 +198,138 @@ export function createReducingSessionSource<Value, State>(
       pending = update.catch(() => undefined)
       return update
     })
+  }
+}
+
+/** Where a resumable source starts a lease: after a cursor, or a full replay from its configured start. */
+export type SessionSourceStart<Cursor> = 'start' | { readonly after: Cursor }
+
+/** A source that can continue after a cursor its consumer applied. */
+export type ResumableSessionSource<Value, Cursor> = (
+  accept: (value: Value) => Promise<void>,
+  start: SessionSourceStart<Cursor>
+) => SubscriptionLease
+
+export interface ResumableSessionReducer<Value, State, Cursor> {
+  readonly initial: () => State
+  readonly reduce: SessionReducer<Value, State>
+  /** The cursor of one delivery, or `undefined` when it has none. */
+  readonly cursor: (value: Value) => Cursor | undefined
+  /** True when a lease failed because the source can no longer continue after its cursor. */
+  readonly cursorLost: (error: unknown) => boolean
+}
+
+/** One published state: `replaying` until the source lease is ready, then `live`. */
+export interface ResumableReducedState<State, Cursor> {
+  readonly phase: 'replaying' | 'live'
+  readonly data: State
+  /** The cursor of the newest delivery folded into `data`. */
+  readonly cursor?: Cursor
+}
+
+/**
+ * Folds a resumable source and keeps the newest state and cursor as one pair across leases, so
+ * a later lease continues from that state after that cursor. When the cursor is lost, the lease
+ * drops the pair and rebuilds from `initial()` with a full replay, publishing `replaying` and
+ * then `live`. Only one state value is held.
+ */
+export function createResumableReducingSessionSource<Value, State, Cursor>(
+  source: ResumableSessionSource<Value, Cursor>,
+  reducer: ResumableSessionReducer<Value, State, Cursor>
+): SessionSource<ResumableReducedState<State, Cursor>> {
+  let pair: { readonly state: State; readonly cursor: Cursor } | undefined
+  let newest: object | undefined
+
+  return (accept) => {
+    const owner = {}
+    newest = owner
+    const readyState = deferred<void>()
+    const closedState = deferred<void>()
+    let readySettled = false
+    let closing = false
+    let attempt: SubscriptionLease | undefined
+    let generation = 0
+    let state: State
+    let cursor: Cursor | undefined
+    let live = false
+    let pending = Promise.resolve()
+
+    const publish = (phase: 'replaying' | 'live') =>
+      accept({ phase, data: state, ...(cursor === undefined ? {} : { cursor }) })
+    const settleReady = (error?: unknown) => {
+      if (readySettled) return
+      readySettled = true
+      if (error === undefined) readyState.resolve()
+      else readyState.reject(error)
+    }
+    const fail = (error: unknown) => {
+      settleReady(error)
+      closedState.reject(error)
+    }
+
+    const open = () => {
+      const current = ++generation
+      const resumed = newest === owner && pair !== undefined
+      state = resumed ? pair!.state : reducer.initial()
+      cursor = resumed ? pair!.cursor : undefined
+      live = false
+      pending = Promise.resolve()
+      void publish('replaying')
+      const lease = source(
+        (value) => {
+          if (current !== generation) return Promise.resolve()
+          const update = pending.then(async () => {
+            if (current !== generation) return
+            const next = await reducer.reduce(state, value)
+            if (current !== generation) return
+            state = next
+            cursor = reducer.cursor(value) ?? cursor
+            // The state and its cursor change together, so a later lease resumes consistently.
+            if (newest === owner && cursor !== undefined) pair = { state, cursor }
+            if (live) await publish('live')
+          })
+          pending = update.catch(() => undefined)
+          return update
+        },
+        resumed ? { after: pair!.cursor } : 'start'
+      )
+      attempt = lease
+      const failed = (error: unknown) => {
+        if (current !== generation || closing) return
+        // A resumed attempt rebuilds once; a full replay that loses its cursor cannot do better.
+        if (resumed && reducer.cursorLost(error)) {
+          if (newest === owner) pair = undefined
+          void lease.close().catch(() => undefined)
+          open()
+          return
+        }
+        fail(error)
+      }
+      lease.ready.then(async () => {
+        await pending
+        if (current !== generation || closing) return
+        live = true
+        await publish('live')
+        settleReady()
+      }, failed)
+      lease.closed.then(() => {
+        if (current === generation) closedState.resolve()
+      }, failed)
+    }
+
+    open()
+    void readyState.promise.catch(() => undefined)
+    void closedState.promise.catch(() => undefined)
+    return {
+      ready: readyState.promise,
+      closed: closedState.promise,
+      close: async () => {
+        closing = true
+        await attempt?.close()
+        settleReady()
+        closedState.resolve()
+      },
+    }
   }
 }
 
