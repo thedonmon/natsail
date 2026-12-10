@@ -2200,6 +2200,25 @@ function validateStart(start: JetStreamStart): void {
   }
 }
 
+const STREAM_NOT_FOUND_CODE = 10_059
+
+/** @internal */
+export function isStreamNotFoundError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  const candidate = error as {
+    name?: unknown
+    code?: unknown
+    api_error?: { err_code?: unknown }
+    apiError?: () => { err_code?: unknown }
+  }
+  return (
+    candidate.name === 'StreamNotFoundError' ||
+    candidate.code === STREAM_NOT_FOUND_CODE ||
+    candidate.api_error?.err_code === STREAM_NOT_FOUND_CODE ||
+    candidate.apiError?.().err_code === STREAM_NOT_FOUND_CODE
+  )
+}
+
 /** @internal */
 export function validateBufferOptions(options: JetStreamBufferOptions): void {
   if (
@@ -2448,6 +2467,15 @@ export function reducingBatchContractSuffix<T>(
 }
 
 /** @internal */
+export interface JetStreamSeed<State> {
+  readonly state: State
+  /** The consumer starts after this stream sequence. */
+  readonly after: number
+  /** The stream's `created` time, which is its checkpoint epoch. */
+  readonly epoch: string
+}
+
+/** @internal */
 export interface BatchReducingSessionConfig<
   Value,
   State,
@@ -2466,6 +2494,12 @@ export interface BatchReducingSessionConfig<
    */
   readonly transformError?: (error: unknown, rebuild: () => void) => unknown
   readonly initialState: () => State
+  /**
+   * Builds the starting state of a fresh attempt, one with no applied cursor, and the stream
+   * sequence its consumer starts after. It replaces `subscriptionOptions.start` and runs when that
+   * attempt loads its in-memory checkpoint, so its time counts as checkpoint load time.
+   */
+  readonly seed?: (signal: AbortSignal) => Promise<JetStreamSeed<State>>
   readonly applyBatch: (
     state: State,
     deliveries: readonly JetStreamDelivery<Value>[],
@@ -2493,20 +2527,63 @@ export function openBatchReducingSession<
   // Create the memory checkpoint with each logical source lease. It survives
   // package-owned retries, but a registry restart rebuilds state from replay.
   // Saves coalesce per batch; every attempt flushes its applied cursor before it ends.
+  const seeding = new AbortController()
+  const stopSeeding = () => seeding.abort(new JetStreamCatchUpCancelledError())
+  config.subscriptionOptions.signal?.addEventListener('abort', stopSeeding, { once: true })
+  if (config.subscriptionOptions.signal?.aborted) stopSeeding()
+  let latestSeed: AbortController | undefined
+  /** A memory store that seeds state and its first checkpoint when an attempt finds none. */
+  const seededStore = (seed: NonNullable<typeof config.seed>): CheckpointStore => {
+    const store = createMemoryCheckpointStore()
+    const generation = rebuilds
+    return {
+      save: (key, checkpoint) => store.save(key, checkpoint),
+      clear: (key) => store.clear(key),
+      load: async (key) => {
+        const saved = await store.load(key)
+        if (saved !== undefined) return saved
+        // A failed attempt can leave its seed running; the next seed cancels it.
+        latestSeed?.abort(new JetStreamCatchUpCancelledError())
+        const run = new AbortController()
+        latestSeed = run
+        const stop = () => run.abort(seeding.signal.reason)
+        seeding.signal.addEventListener('abort', stop, { once: true })
+        if (seeding.signal.aborted) stop()
+        try {
+          const seeded = await seed(run.signal)
+          // Only the newest seed of the current generation may write state.
+          if (latestSeed !== run || generation !== rebuilds) {
+            throw new JetStreamCatchUpCancelledError()
+          }
+          const checkpoint: StreamCheckpoint = {
+            stream: config.subscriptionOptions.stream,
+            epoch: seeded.epoch,
+            sequence: seeded.after,
+          }
+          state = seeded.state
+          await store.save(key, checkpoint)
+          return checkpoint
+        } finally {
+          seeding.signal.removeEventListener('abort', stop)
+          if (latestSeed === run) latestSeed = undefined
+        }
+      },
+    }
+  }
   const withCheckpoint = (): JetStreamSubscriptionOptions<Value> => ({
     ...config.subscriptionOptions,
     resume: {
       key: 'logical-session',
-      store: createMemoryCheckpointStore(),
+      store: config.seed ? seededStore(config.seed) : createMemoryCheckpointStore(),
       coalesce: { maxItems: batchPolicy.maxItems! },
     },
   })
+  let rebuilds = 0
   let effectiveOptions = withCheckpoint()
   let state = config.initialState()
   let hydrated = false
   let hydrating: Promise<void> | undefined
   let rebuildRequested = false
-  let rebuilds = 0
   let cursor: StreamCursor | undefined
   let replayDelivered = 0
   let restarts = 0
@@ -2664,7 +2741,12 @@ export function openBatchReducingSession<
   })
   const ready = caughtUp.then(() => undefined)
   void ready.catch(() => undefined)
-  void lease.closed.finally(unsubscribe).catch(() => undefined)
+  void lease.closed
+    .finally(() => {
+      unsubscribe()
+      config.subscriptionOptions.signal?.removeEventListener('abort', stopSeeding)
+    })
+    .catch(() => undefined)
 
   return {
     ready,
@@ -2672,6 +2754,7 @@ export function openBatchReducingSession<
     closed: lease.closed,
     close: () => {
       closing = true
+      stopSeeding()
       activeBatcher?.cancel()
       return lease.close()
     },

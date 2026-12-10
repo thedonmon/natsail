@@ -185,6 +185,88 @@ Add a safety net for deliveries that never reach the handler's last attempt, suc
 
 `term` does not raise the max-deliveries advisory. It raises `$JS.EVENT.ADVISORY.CONSUMER.MSG_TERMINATED.<stream>.<consumer>`, and the server treats it as an acknowledgement, so on `WorkQueue` and `Interest` streams the original can be gone before a dead-letter worker fetches it. Limits and age can also remove it. The handler-side publish above is the reliable path. `tests/integration/jetstream-failure-handling.test.ts` runs the handler-side recipe against a real server.
 
+## Chat panel recipe
+
+A chat panel shows the newest messages live and loads older ones when the user scrolls up. Use `defineWindowedJetStreamSession()` for the live part. Its state is a `JetStreamMessageWindow<T>` that holds only the newest `window` messages, so memory stays bounded however long the conversation runs:
+
+```ts
+import { natsCodecs } from '@natsail/core'
+import {
+  defineWindowedJetStreamSession,
+  loadEarlierJetStreamMessages,
+  type JetStreamMessage,
+  type JetStreamMessageWindow,
+  type JetStreamStateSnapshot,
+} from '@natsail/jetstream'
+
+const codec = natsCodecs.json<ChatMessage>()
+const live = defineWindowedJetStreamSession(runtime, 'chat:room-123', {
+  stream: 'CHAT',
+  filter: 'chat.room.123',
+  window: 200,
+  recovery: { delayMs: 500 },
+  codec,
+})
+```
+
+- **Start:** the default, `start: 'tail'`, reads only the newest `window` messages with direct get, then opens the consumer after the stream's last sequence as read before that scan. History covers everything up to that sequence and the consumer everything after it, so no message is missed or repeated, including messages published during the scan. The session reads the stream again after the scan; if retention removed messages after that sequence in the meantime, it reads the tail again instead of skipping them. It needs one non-empty `filter` and a stream with `allow_direct`, and its scan follows the `scanLimit` bound below. The other `start` values replay through the consumer as in `defineReducingJetStreamSession()` and keep only the window in memory while they do.
+- **Window:** each message is `{ value, subject, sequence }`, oldest first. Read it with `length`, `at(index)`, iteration, or `toArray()`, which builds the array once per window. A published window never changes. A live batch publishes a new one in time proportional to the batch, not the window, and the backing storage stays under twice the window.
+- **Batches and recovery:** the session takes the same `batchPolicy`, `liveBatchMs`, `scheduler`, and `recovery` options as `defineReducingJetStreamSession()`, with the same count, byte, and time rules. Recovery resumes after the last applied message. If retention removed messages behind it, the session rebuilds the window from its start instead of failing.
+
+While the user reads the newest messages, render the live window. Scrolling up detaches the view: it copies the window once, then adds older pages from `loadEarlierJetStreamMessages()` in front. "Jump to latest" drops that history and renders the live window again:
+
+```ts
+const MAX_HISTORY = 1_000
+
+type History = {
+  rows: JetStreamMessage<ChatMessage>[] // oldest first
+  before: number | undefined // undefined once there is nothing older
+  loading?: AbortController
+}
+let history: History | undefined // undefined while the view is live
+
+const rows = (snapshot: JetStreamStateSnapshot<JetStreamMessageWindow<ChatMessage>>) =>
+  history?.rows ?? snapshot.data.toArray()
+
+async function loadOlder(snapshot: JetStreamStateSnapshot<JetStreamMessageWindow<ChatMessage>>) {
+  // Before catch-up the window has no cursor yet, so there is nothing to page back from.
+  if (!history && snapshot.phase === 'replaying') return
+  history ??= {
+    rows: [...snapshot.data],
+    before: snapshot.data.at(0)?.sequence ?? (snapshot.cursor?.sequence ?? 0) + 1,
+  }
+  const current = history
+  if (current.loading || current.before === undefined) return
+  if (current.rows.length >= MAX_HISTORY) return
+  const loading = (current.loading = new AbortController())
+  try {
+    const page = await loadEarlierJetStreamMessages(runtime, {
+      stream: 'CHAT',
+      filter: 'chat.room.123',
+      before: current.before,
+      limit: Math.min(50, MAX_HISTORY - current.rows.length),
+      codec,
+      signal: loading.signal,
+    })
+    current.rows = [...page.messages, ...current.rows]
+    current.before = page.exhausted ? undefined : page.before
+  } finally {
+    current.loading = undefined
+  }
+}
+
+function jumpToLatest() {
+  history?.loading?.abort()
+  history = undefined
+}
+```
+
+- **Joining:** a page holds only messages with a sequence below `before`, so the first page, loaded from the window's oldest sequence, ends right before the copied window, with no gap and no duplicate. The copy does not change while the view is detached; compare its newest sequence with the live window's to show how many messages are new.
+- **Guards:** scrolling up before the first live snapshot does nothing, because the window has no cursor yet. One page loads at a time. `finally` clears `loading` after an abort or failure, so the next scroll can retry. A page can be empty with `exhausted` false when it hits the scan bound; its `before` still moves back, so the next scroll continues. `MAX_HISTORY` bounds the detached view; jump to latest to start again.
+- **Pages:** pages never enter the session state, so every component that shares the session sees the same window while each keeps its own history.
+- **Scan bound:** the call uses direct get, so it creates no consumer, and the stream must set `allow_direct`. Direct get reads forward only, so the call reads the `limit` sequences below `before`, then twice as many below those, and so on. It stops when it has `limit` messages, reaches the stream's first sequence, or has examined `scanLimit` sequences (10,000 by default). It never receives more than `scanLimit` messages. `exhausted` is true when the stream holds no older matching message, including when the stream is empty.
+- **Errors:** `limit`, `before`, `window`, and `scanLimit` must be positive integers. A missing stream rejects with `JetStreamDirectGetError` and `code: 'stream-not-found'`, and a stream without `allow_direct` with `code: 'direct-get-disabled'`; a `'tail'` session fails the same way and recovery does not retry it. Aborting `signal` or closing the runtime rejects with `NatsRuntimeRequestAbortedError`. A codec failure rejects with `JetStreamDecodeError`. Direct get can read from any replica, so a page can miss a message published a moment earlier.
+
 ## Watching a KV bucket
 
 A KV bucket is a stream named `KV_<bucket>` with subjects `$KV.<bucket>.<key>`. Use `defineKvSession()` (or `createKvSessionSource()`) to watch a bucket as one shared `ReadonlyMap<string, T>` without adding `@nats-io/kv` to your bundle:
