@@ -107,7 +107,8 @@ describe('resumable reducing session source', () => {
 
     const checkpoint = await suspended
     expect(checkpoint).toEqual({ state: ['a', 'b', 'c'], cursor: 3 })
-    expect(published.at(-1)).toEqual({ phase: 'live', data: ['a', 'b', 'c'], cursor: 3 })
+    // The last value matches the checkpoint and no longer claims to be live.
+    expect(published.at(-1)).toEqual({ phase: 'replaying', data: ['a', 'b', 'c'], cursor: 3 })
     expect(chat.lease().close).toHaveBeenCalledOnce()
     await expect(lease.closed).resolves.toBeUndefined()
   })
@@ -156,7 +157,7 @@ describe('resumable reducing session source', () => {
     await chat.lease().deliver({ text: 'no cursor' })
 
     await expect(lease.suspend()).resolves.toEqual({ state: ['a'], cursor: 1 })
-    expect(published.at(-1)).toEqual({ phase: 'live', data: ['a'], cursor: 1 })
+    expect(published.at(-1)).toEqual({ phase: 'replaying', data: ['a'], cursor: 1 })
   })
 
   it('publishes values folded during replay before suspending so the checkpoint matches them', async () => {
@@ -183,6 +184,17 @@ describe('resumable reducing session source', () => {
     await expect(lease.ready).rejects.toThrow('subscriber gone')
     await expect(lease.closed).rejects.toThrow('subscriber gone')
     await expect(lease.suspend()).resolves.toBeUndefined()
+  })
+
+  it('opens no source when accept throws synchronously', async () => {
+    const chat = cursorSource()
+    const reduced = createResumableReducingSessionSource(chat.source, appendText)
+    const lease = reduced(() => {
+      throw new Error('accept threw')
+    })
+
+    await expect(lease.ready).rejects.toThrow('accept threw')
+    expect(chat.leases).toHaveLength(0)
   })
 
   it('resumes after the checkpoint from the kept state', async () => {
@@ -473,6 +485,30 @@ describe('session registry retain', () => {
     await registry.close()
   })
 
+  it('leaves the checkpoint for the next acquire when an acquire made during close is released', async () => {
+    const chat = cursorSource()
+    const registry = createSessionRegistry({ retain: {} })
+    const first = await openLive(registry, chat)
+    await chat.lease().deliver({ seq: 1, text: 'a' })
+    const closing = gate()
+    chat.lease().close.mockImplementationOnce(() => closing.opened)
+
+    const released = first.release()
+    // A remount that lets go at once, as React StrictMode does.
+    const brief = registry.acquire(chatDefinition(chat.source))
+    const briefReleased = brief.release()
+    closing.open()
+    await released
+    await briefReleased
+    await flush()
+    expect(chat.leases).toHaveLength(1)
+    expect(registry.inspect().checkpoints).toHaveLength(1)
+
+    registry.acquire(chatDefinition(chat.source))
+    expect(chat.lease().start).toEqual({ after: 1 })
+    await registry.close()
+  })
+
   it('peeks the active or kept snapshot for a matching contract without claiming it', async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     const chat = cursorSource()
@@ -484,7 +520,7 @@ describe('session registry retain', () => {
 
     await first.release()
     const kept = registry.peek<Chat>('chat', 'chat:v1')
-    expect(kept).toMatchObject({ phase: 'connecting', value: { data: ['a'] } })
+    expect(kept).toMatchObject({ phase: 'connecting', value: { phase: 'replaying', data: ['a'] } })
     // The same object until it changes, and peeking does not claim it.
     expect(registry.peek('chat', 'chat:v1')).toBe(kept)
     expect(registry.inspect().checkpoints).toHaveLength(1)

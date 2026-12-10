@@ -312,8 +312,6 @@ export function createResumableReducingSessionSource<Value, State, Cursor>(
     let pair: ReducedPair<State, Cursor> = checkpoint
       ? { state: checkpoint.state, cursor: checkpoint.cursor }
       : { state: reducer.initial() }
-    // The pair behind the newest value `accept` took.
-    let published: ReducedPair<State, Cursor> | undefined
     // Bumped by every new attempt and by close, so stale work cannot touch the pair.
     let generation = 0
     let stopped = false
@@ -360,16 +358,23 @@ export function createResumableReducingSessionSource<Value, State, Cursor>(
         fail(error)
         throw error
       }
-      published = next
     }
 
     const open = (start: SessionSourceStart<Cursor>) => {
       const current = ++generation
       const active = () => current === generation && !failed
       live = false
-      // Published synchronously, before the source can deliver, so a kept value never shows as
-      // live while the resume is not ready. Older attempts' queued work checks `active()`.
-      if (!stopped) void publish('replaying').catch(() => undefined)
+      // Handed to `accept` synchronously, before the source can deliver, so a resumed value never
+      // shows as live while the source is not ready. Later work and `drain` still wait for it.
+      if (!stopped) {
+        const replaying = publish('replaying')
+        pending = Promise.all([pending, replaying]).then(
+          () => undefined,
+          () => undefined
+        )
+        // A synchronous `accept` failure already failed the lease; open no source for it.
+        if (failed) return
+      }
       const lease = source((value) => {
         if (!active() || stopped) return Promise.resolve()
         return enqueue(async () => {
@@ -448,15 +453,15 @@ export function createResumableReducingSessionSource<Value, State, Cursor>(
             // Values the source handed over before the stop are folded, not dropped.
             await drain()
             if (failed) return undefined
-            if (published !== pair) {
-              try {
-                await publish(live ? 'live' : 'replaying')
-              } catch {
-                return undefined
-              }
+            const { state, cursor } = pair
+            if (cursor === undefined) return undefined
+            // The last value matches the checkpoint and is no longer live until a resume is ready.
+            try {
+              await publish('replaying')
+            } catch {
+              return undefined
             }
-            if (published?.cursor === undefined) return undefined
-            return { state: published.state, cursor: published.cursor }
+            return { state, cursor }
           } finally {
             generation += 1
             finish()
@@ -657,9 +662,11 @@ class SharedSession<T> {
   private async startAfter(pending: PendingKeptSession<T>): Promise<void> {
     const generation = this.generation
     await pending.closed
-    // Always claim it, so a restart or close here cannot leave a stale checkpoint in the cache.
+    // A session that closed while waiting leaves the checkpoint for the next acquire.
+    if (this.closeRequested) return
+    // A restart here makes the checkpoint stale, so it is claimed and dropped.
     const kept = pending.take()
-    if (generation !== this.generation || this.closeRequested) return
+    if (generation !== this.generation) return
     if (kept) {
       this.update({
         phase: this.snapshot.phase,
