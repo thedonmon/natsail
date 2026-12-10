@@ -960,7 +960,7 @@ function snapshotAdminOptions(
  * this; the public controller adds the operator actions, so processors do not bundle them.
  */
 class ProcessorController {
-  protected tail: Promise<void> = Promise.resolve()
+  private tail: Promise<void> = Promise.resolve()
   protected consumerConnection?: NatsConnection
   private managerApi?: JetStreamManager
   private active: JetStreamProcessorNormalizedConfig | undefined
@@ -1041,12 +1041,21 @@ class ProcessorController {
     })
   }
 
-  protected serialize<T>(operation: () => Promise<T>): Promise<T> {
-    const run = this.tail.then(operation, operation)
-    this.tail = run.then(
-      () => undefined,
-      () => undefined
-    )
+  /**
+   * Runs operations one at a time. An operation that rejects early but leaves work running
+   * hands that work to `hold`, and the next operation waits for it too.
+   */
+  protected serialize<T>(
+    operation: (hold: (cleanup: Promise<void>) => void) => Promise<T>
+  ): Promise<T> {
+    let held = Promise.resolve()
+    const start = () =>
+      operation((cleanup) => {
+        held = cleanup
+      })
+    const run = this.tail.then(start, start)
+    const settle = () => held.catch(() => undefined)
+    this.tail = run.then(settle, settle)
     return run
   }
 
@@ -1439,7 +1448,7 @@ class OperatorProcessorController
     }
 
     const { stream, consumer } = this.options
-    return this.serialize(async () => {
+    return this.serialize(async (hold) => {
       let consumers!: ConsumerAPI
       const info = await runConsumerReset(
         jetStreamResetCoordinator(this.runtime, stream, consumer.name),
@@ -1500,10 +1509,8 @@ class OperatorProcessorController
           this.applyResetState(reset.reset_seq - 1, reset)
           return reset
         },
-        (cleanup) => {
-          // Later operations wait for the abandoned reset's processors to resume.
-          this.tail = this.tail.then(() => cleanup)
-        }
+        // Operations queued after this reset, even before the abort, wait for its processors.
+        hold
       )
       return {
         status: 'reset',
