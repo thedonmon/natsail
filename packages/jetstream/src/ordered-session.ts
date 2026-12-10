@@ -2236,6 +2236,8 @@ class RecoveringJetStreamSession<T>
     if (this.state !== 'open' && this.state !== 'connecting') return this.state
     // A close or abort in flight ends the lease cleanly; a failed attempt awaits recovery.
     if (this.stopping()) return 'closed'
+    // A terminal failure is never retried, so the lease is already failing, not reconnecting.
+    if (inner?.phase === 'error' && isTerminalRecoveryError(inner.error)) return 'error'
     if (inner?.phase === 'error' || inner?.phase === 'closed') return 'reconnecting'
     if (inner?.phase === 'replaying' || inner?.phase === 'live') return inner.phase
     if (this.state === 'connecting' || inner === undefined) return 'connecting'
@@ -2502,7 +2504,13 @@ export function openBatchReducingSession<
   const publish = (phase: JetStreamStatePhase) => {
     publishedPhase = phase
     const value = config.buildSnapshot(snapshot(phase))
-    const update = pending.then(() => accept(value))
+    const update = pending.then(() => {
+      // A close, failure, or disconnect can land while an earlier snapshot is still applying.
+      if (phase === 'replaying') return accept(value)
+      const now = publishablePhase()
+      if (now === undefined || (phase === 'live' && now !== 'live')) return
+      return accept(value)
+    })
     pending = update.catch(() => undefined)
     return update
   }
