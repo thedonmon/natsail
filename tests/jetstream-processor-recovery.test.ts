@@ -76,6 +76,7 @@ function consumer(
     info: vi.fn(async () =>
       currentInfo === undefined
         ? {
+            created: '2026-09-02T00:00:00.000Z',
             config: {
               ack_policy: AckPolicy.Explicit,
               deliver_policy: DeliverPolicy.All,
@@ -480,6 +481,41 @@ describe('recovering explicit-ack JetStream processor', () => {
 
     await lease.ready
     await expect(lease.close()).rejects.toBe(deletionError)
+    expect(jetStreamMocks.deleteConsumer).toHaveBeenCalledOnce()
+    await nats.close().catch(() => undefined)
+  })
+
+  it('deletes the consumer an earlier attempt opened when a later attempt fails before reconciling', async () => {
+    const info = jetStreamMocks.infoConsumer.getMockImplementation()!
+    let failNextRead = false
+    jetStreamMocks.infoConsumer.mockImplementation(async (...args) => {
+      if (failNextRead) {
+        failNextRead = false
+        throw new Error('consumer info unavailable')
+      }
+      return info(...args)
+    })
+    jetStreamMocks.getConsumer.mockImplementationOnce(async () => {
+      // The next attempt's reconcile cannot read the consumer, so it never records one.
+      failNextRead = true
+      return consumer([], new Error('pull failed'))
+    })
+    const nats = runtime()
+    const lease = processJetStream(
+      nats,
+      {
+        stream,
+        consumer: { mode: 'owned', name: 'processor' },
+        filter: subject,
+        start: 'all',
+        recovery: { maxAttempts: 2, delayMs: 0 },
+        codec: natsCodecs.text,
+      },
+      async () => undefined
+    )
+
+    await expect(lease.closed).rejects.toThrow('consumer info unavailable')
+    expect(jetStreamMocks.getConsumer).toHaveBeenCalledOnce()
     expect(jetStreamMocks.deleteConsumer).toHaveBeenCalledOnce()
     await nats.close().catch(() => undefined)
   })

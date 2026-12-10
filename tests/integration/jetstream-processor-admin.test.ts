@@ -15,6 +15,7 @@ import {
   createJetStreamProcessorController,
   processJetStream,
   JetStreamProcessorConfigurationError,
+  JetStreamProcessorReconciliationError,
   type JetStreamProcessorAdminOptions,
   type JetStreamProcessorEditableField,
   type JetStreamProcessorImmutableField,
@@ -1224,6 +1225,92 @@ describe('durable JetStream processor administration', () => {
     expect(recreated.config.deliver_policy).toBe(DeliverPolicy.StartSequence)
     expect(recreated.config.opt_start_seq).toBe(4)
   })
+
+  it('keeps an owned replacement another controller created when the owned processor closes', async () => {
+    const { consumer, controller, manager, runtime, stream, subject } =
+      await fixture('admin-owned-replacement')
+    const lease = processJetStream(
+      runtime,
+      {
+        stream,
+        consumer: { mode: 'owned', name: consumer },
+        filter: subject,
+        start: 'all',
+        recovery: { delayMs: 60_000 },
+        codec: natsCodecs.text,
+      },
+      () => undefined
+    )
+    closeAfterTest.push(() => lease.close().catch(() => undefined))
+    await lease.ready
+    const original = await manager.consumers.info(stream, consumer)
+
+    // Another controller replaces the consumer while the processor waits to recover.
+    const other = controller('owned')
+    await expect(other.delete()).resolves.toEqual({ status: 'deleted' })
+    await expect.poll(() => lease.inspect().phase, { timeout: 10_000 }).toBe('reconnecting')
+    await expect(other.reconcile()).resolves.toMatchObject({ status: 'created' })
+    const replacement = await manager.consumers.info(stream, consumer)
+    expect(replacement.created).not.toBe(original.created)
+
+    await lease.close()
+
+    await expect(manager.consumers.info(stream, consumer)).resolves.toMatchObject({
+      created: replacement.created,
+    })
+  }, 20_000)
+
+  it('keeps an owned consumer the processor rejected for drift and never opened', async () => {
+    const { consumer, controller, manager, runtime, stream, subject } =
+      await fixture('admin-owned-drift')
+    await expect(controller('owned').reconcile()).resolves.toMatchObject({ status: 'created' })
+    const existing = await manager.consumers.info(stream, consumer)
+
+    const lease = processJetStream(
+      runtime,
+      {
+        stream,
+        consumer: { mode: 'owned', name: consumer },
+        filter: subject,
+        start: 'new',
+        driftPolicy: 'error',
+        recovery: { maxAttempts: 1 },
+        codec: natsCodecs.text,
+      },
+      () => undefined
+    )
+    closeAfterTest.push(() => lease.close().catch(() => undefined))
+
+    await expect(lease.closed).rejects.toBeInstanceOf(JetStreamProcessorReconciliationError)
+    await expect(manager.consumers.info(stream, consumer)).resolves.toMatchObject({
+      created: existing.created,
+    })
+  }, 20_000)
+
+  it('closes cleanly when another controller already deleted the owned consumer', async () => {
+    const { consumer, controller, manager, runtime, stream, subject } =
+      await fixture('admin-owned-gone')
+    const lease = processJetStream(
+      runtime,
+      {
+        stream,
+        consumer: { mode: 'owned', name: consumer },
+        filter: subject,
+        start: 'all',
+        recovery: { delayMs: 60_000 },
+        codec: natsCodecs.text,
+      },
+      () => undefined
+    )
+    closeAfterTest.push(() => lease.close().catch(() => undefined))
+    await lease.ready
+
+    await expect(controller('owned').delete()).resolves.toEqual({ status: 'deleted' })
+    await expect.poll(() => lease.inspect().phase, { timeout: 10_000 }).toBe('reconnecting')
+
+    await expect(lease.close()).resolves.toBeUndefined()
+    await expect(manager.consumers.info(stream, consumer)).rejects.toThrow()
+  }, 20_000)
 
   it.each([
     ['a start sequence above a zero recovery boundary', { after: 4 }, 'all', 0],
