@@ -1852,7 +1852,7 @@ abstract class RecoveringLease<A extends RecoveryAttempt> {
     notifyListeners(this.runtime, this.listeners, this.description.details)
   }
 
-  private stopping(): boolean {
+  protected stopping(): boolean {
     return this.closeRequested || this.signal?.aborted === true
   }
 
@@ -2234,6 +2234,9 @@ class RecoveringJetStreamSession<T>
   /** Mirrors only an attempt's non-terminal phases; the supervisor owns the outcome. */
   private phase(inner: JetStreamLeaseInspection | undefined): JetStreamLeasePhase {
     if (this.state !== 'open' && this.state !== 'connecting') return this.state
+    // A close or abort in flight ends the lease cleanly; a failed attempt awaits recovery.
+    if (this.stopping()) return 'closed'
+    if (inner?.phase === 'error' || inner?.phase === 'closed') return 'reconnecting'
     if (inner?.phase === 'replaying' || inner?.phase === 'live') return inner.phase
     if (this.state === 'connecting' || inner === undefined) return 'connecting'
     return inner.remaining > 0 ? 'replaying' : 'live'
@@ -2511,6 +2514,15 @@ export function openBatchReducingSession<
         rebuildRequested = true
       }))
 
+  let closing = false
+  /** The phase to publish now, or nothing once the session is closing or has failed. */
+  const publishablePhase = (): JetStreamStatePhase | undefined => {
+    if (closing || config.subscriptionOptions.signal?.aborted) return undefined
+    const phase = lease.inspect().phase
+    if (phase === 'closed' || phase === 'error') return undefined
+    return phase === 'live' ? 'live' : 'reconnecting'
+  }
+
   let activeBatcher: NatsailBatcher<JetStreamDelivery<Value>> | undefined
   const hydrate = (result: JetStreamCatchUp) =>
     (hydrating ??= (async () => {
@@ -2520,8 +2532,8 @@ export function openBatchReducingSession<
       await activeBatcher?.settled()
       if (generation !== rebuilds) return
       // Close, a terminal failure, or another reconnect can land while hydration waits.
-      const leasePhase = lease.inspect().phase
-      if (leasePhase === 'closed' || leasePhase === 'error') return
+      const phase = publishablePhase()
+      if (phase === undefined) return
       hydrated = true
       replayDelivered = result.delivered
       // A live batch can commit while catch-up waits on the replaying snapshot.
@@ -2529,7 +2541,7 @@ export function openBatchReducingSession<
         cursor = result.cursor
       }
       if (config.onCatchUp) state = config.onCatchUp(state)
-      await publish(leasePhase === 'live' ? 'live' : 'reconnecting')
+      await publish(phase)
     })())
 
   const open = () => {
@@ -2551,16 +2563,8 @@ export function openBatchReducingSession<
         state = await config.applyBatch(state, deliveries, work)
         cursor = deliveries.at(-1)?.cursor ?? cursor
         if (!hydrated) replayDelivered += deliveries.length
-        if (hydrated) {
-          const leasePhase = lease.inspect().phase
-          await publish(
-            leasePhase === 'connecting' ||
-              leasePhase === 'replaying' ||
-              leasePhase === 'reconnecting'
-              ? 'reconnecting'
-              : 'live'
-          )
-        }
+        const phase = hydrated ? publishablePhase() : undefined
+        if (phase !== undefined) await publish(phase)
       },
       {
         scheduler: config.scheduler ?? natsailDefaultScheduler,
@@ -2629,6 +2633,7 @@ export function openBatchReducingSession<
     caughtUp,
     closed: lease.closed,
     close: () => {
+      closing = true
       activeBatcher?.cancel()
       return lease.close()
     },
