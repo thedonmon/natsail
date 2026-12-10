@@ -244,7 +244,10 @@ async function publishPlan(plan, outputPath) {
       }
 
       const archivePath = await packPackage(packageInfo, temporaryRoot)
-      run('npm', ['publish', archivePath, '--access', 'public', '--registry', registryUrl])
+      // Outside the workspace, so npm does not reject the root devEngines pin on pnpm.
+      run('npm', ['publish', archivePath, '--access', 'public', '--registry', registryUrl], {
+        cwd: temporaryRoot,
+      })
       await emitTagEvent(outputPath, packageInfo)
     }
   } finally {
