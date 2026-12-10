@@ -3077,4 +3077,120 @@ describe('@natsail/browser-broker', () => {
     await lease.close()
     await closeAll([client], [host], [sessions])
   })
+  it('joins a source without cursors live, never replaying what it already delivered', async () => {
+    const source = controlledSource()
+    const sessions = createSessionRegistry()
+    const host = createHost(source, { sessions, createSource: source.factory })
+    const client = await createBrowserBrokerClient({
+      identity,
+      credentials,
+      connect: connector(host),
+      heartbeatIntervalMs: 0,
+    })
+    const brokered = client.createSource(descriptor)
+    const first = brokered(async () => undefined)
+    await first.ready
+    await source.emit(0, 'm1')
+    await source.emit(0, 'm2')
+
+    const received: string[] = []
+    const second = brokered(async (delivery) => void received.push(decoder.decode(delivery.data)))
+    await second.ready
+    await source.emit(0, 'm3')
+    await vi.waitFor(() => expect(received).toEqual(['m3']))
+    expect(source.opens).toBe(1)
+
+    await Promise.all([first.close(), second.close()])
+    await closeAll([client], [host], [sessions])
+  })
+
+  it('keeps acknowledgements flowing while a resumed tab waits for its source to be ready', async () => {
+    const contexts: BrowserBrokerSourceContext[] = []
+    const accepts: Array<(delivery: BrowserBrokerDelivery) => Promise<void>> = []
+    const readiness: Array<() => void> = []
+    const sessions = createSessionRegistry()
+    const host = createBrowserBrokerWorker({
+      sessions,
+      sweepIntervalMs: 0,
+      maxBatchItems: 1,
+      maxTabQueueItems: 2,
+      createSource: (context) => {
+        contexts.push(context)
+        return (accept) => {
+          accepts.push(accept)
+          return {
+            // Like a JetStream source, ready waits until the backlog after the cursor is read.
+            ready: new Promise<void>((resolve) => readiness.push(resolve)),
+            closed: new Promise<void>(() => undefined),
+            close: async () => undefined,
+          }
+        }
+      },
+    })
+    const client = await createBrowserBrokerClient({
+      identity,
+      credentials,
+      connect: connector(host),
+      heartbeatIntervalMs: 0,
+    })
+    const received: string[] = []
+    const lease = client.createSource(descriptor)(
+      async (delivery) => void received.push(decoder.decode(delivery.data)),
+      { after: cursor(1) }
+    )
+    await vi.waitFor(() => expect(accepts).toHaveLength(1))
+    for (let sequence = 2; sequence <= 6; sequence += 1) {
+      await accepts[0]!({ data: encoder.encode(`m${sequence}`), cursor: cursor(sequence) })
+      await settle()
+    }
+    readiness[0]!()
+
+    await lease.ready
+    expect(received).toEqual(['m2', 'm3', 'm4', 'm5', 'm6'])
+    await lease.close()
+    await closeAll([client], [host], [sessions])
+  })
+
+  it('shares the rebuilt source when the source a resume opened failed', async () => {
+    const contexts: BrowserBrokerSourceContext[] = []
+    const sessions = createSessionRegistry()
+    const host = createBrowserBrokerWorker({
+      sessions,
+      sweepIntervalMs: 0,
+      idleTeardownMs: 60_000,
+      createSource: (context) => {
+        contexts.push(context)
+        return () => ({
+          ready: context.resumeAfter
+            ? Promise.reject(new BrowserBrokerResumeRequiredError(context.resumeAfter))
+            : Promise.resolve(),
+          closed: new Promise<void>(() => undefined),
+          close: async () => undefined,
+        })
+      },
+    })
+    const client = await createBrowserBrokerClient({
+      identity,
+      credentials,
+      connect: connector(host),
+      heartbeatIntervalMs: 0,
+    })
+    const chat = createResumableReducingSessionSource(client.createSource(descriptor), {
+      initial: () => [] as string[],
+      reduce: (state, delivery) => [...state, decoder.decode(delivery.data)],
+      cursor: (delivery) => delivery.cursor,
+      cursorLost: (error) => error instanceof BrowserBrokerResumeRequiredError,
+    })
+    const lease = chat(async () => undefined, { state: ['one'], cursor: cursor(1) })
+    await lease.ready
+
+    // A second tab starting fresh shares the rebuilt source instead of opening its own.
+    const other = client.createSource(descriptor)(async () => undefined)
+    await other.ready
+    expect(contexts.map((context) => context.resumeAfter)).toEqual([cursor(1), undefined])
+    await expect(client.stats()).resolves.toMatchObject({ physicalSourceCount: 1 })
+
+    await Promise.all([lease.close(), other.close()])
+    await closeAll([client], [host], [sessions])
+  })
 })

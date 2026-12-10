@@ -12,6 +12,7 @@ import type { SessionHandle, SessionRegistry } from '@natsail/session'
 import { MutableCredentials } from './credentials.js'
 import {
   BrowserBrokerError,
+  BrowserBrokerResumeRequiredError,
   NATS_BROWSER_BROKER_PROTOCOL_VERSION,
   cloneIdentity,
   copyBuffer,
@@ -252,7 +253,9 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
           ? (event.data as Record<string, unknown>).type
           : undefined
       if (type === 'close') client.closing = true
-      if (type === 'publish' || type === 'request' || type === 'heartbeat') {
+      // An ack never waits behind an attach that is waiting for its source to be ready: that
+      // attach's own replay needs the acks to keep flowing.
+      if (type === 'publish' || type === 'request' || type === 'heartbeat' || type === 'ack') {
         const predecessor = type === 'publish' ? client.publishPending : Promise.resolve()
         const active = predecessor.then(execute).finally(() => {
           client.queuedCommands -= 1
@@ -578,11 +581,11 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     source: PhysicalSource,
     resumeAfter: BrowserBrokerCursor | undefined
   ): readonly LogEntry[] | undefined {
+    // A source without cursors has no history to replay or reopen from, so a tab joins it live.
+    if (source.cursorless) return resumeAfter === undefined ? [] : undefined
     const complete = !source.logTruncated
     if (resumeAfter === undefined) {
-      if (complete && source.openedAfter === undefined) return source.log
-      // A source without cursors has no history to reopen from, so the tab joins it live.
-      return source.cursorless ? [] : undefined
+      return complete && source.openedAfter === undefined ? source.log : undefined
     }
     const index = source.log.findIndex((entry) => cursorsEqual(entry.cursor, resumeAfter))
     if (index >= 0) return source.log.slice(index + 1)
@@ -944,8 +947,14 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
 
   private async scheduleTeardown(source: PhysicalSource): Promise<void> {
     if (source.closed || source.idleTimer) return
-    // No other tab can attach to a private source, so it closes with its subscription.
-    if (this.idleTeardownMs === 0 || !source.shared) {
+    // No other tab can attach to a private source, so it closes with its subscription. A source
+    // that cannot resume after its cursor never recovers, and a later tab must not find it in
+    // place of a new one.
+    if (
+      this.idleTeardownMs === 0 ||
+      !source.shared ||
+      source.handle.getSnapshot().error instanceof BrowserBrokerResumeRequiredError
+    ) {
       await this.teardownSource(source)
       return
     }
