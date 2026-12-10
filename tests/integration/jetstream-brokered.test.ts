@@ -15,10 +15,14 @@ import {
   defineReducingJetStreamSession,
   JetStreamDecodeError,
   JetStreamResumeError,
+  type BrokeredJetStreamCloseRequest,
   type BrokeredJetStreamConsumer,
+  type BrokeredJetStreamOpenRequest,
+  type BrokeredJetStreamSideAction,
   type BrokeredJetStreamSessionSourceOptions,
   type BrokeredJetStreamTransport,
   type JetStreamDelivery,
+  type JetStreamStateReducer,
   type JetStreamStateSnapshot,
 } from '@natsail/jetstream'
 
@@ -70,6 +74,15 @@ describe('brokered JetStream push consumers', () => {
     const broker = {
       opens: [] as Array<number | undefined>,
       closes: [] as string[],
+      /** The handle each open passed, and each close's reason and handle. */
+      handles: [] as unknown[],
+      closeRequests: [] as Array<Omit<BrokeredJetStreamCloseRequest, 'deliverSubject'>>,
+      /** The side subject the client listens to for each open. */
+      sideSubjects: [] as string[],
+      /** Side actions published to the open's side subject before the broker replies. */
+      beforeReply: [] as BrokeredJetStreamSideAction<string>[],
+      /** Hand out a broker session handle, keeping the one the client passes back. */
+      sessions: false,
       /** Consumer name by deliver subject. */
       consumers: new Map<string, string>(),
       /** Reuse one per-user deliver subject instead of a fresh inbox per open. */
@@ -95,9 +108,19 @@ describe('brokered JetStream push consumers', () => {
     const openResponder = admin.subscribe(openSubject, {
       callback: (_error, message) => void open(message),
     })
+    let sessionCount = 0
     async function open(message: Msg) {
-      const { afterSequence } = message.json<{ afterSequence?: number }>()
+      const { afterSequence, handle, sideSubject } = message.json<{
+        afterSequence?: number
+        handle?: string
+        sideSubject: string
+      }>()
       broker.opens.push(afterSequence)
+      broker.handles.push(handle)
+      broker.sideSubjects.push(sideSubject)
+      for (const action of broker.beforeReply.splice(0)) {
+        admin.publish(sideSubject, JSON.stringify(action))
+      }
       if (broker.refuse !== undefined) {
         reply(message, { error: broker.refuse, refused: true })
         return
@@ -134,14 +157,16 @@ describe('brokered JetStream push consumers', () => {
         deliverSubject,
         pending: info.num_pending,
         ...(broker.named ? { stream: served, consumer: info.name } : {}),
+        ...(broker.sessions ? { handle: handle ?? `session-${(sessionCount += 1)}` } : {}),
       })
     }
     const closeResponder = admin.subscribe(closeSubject, {
       callback: (_error, message) => void close(message),
     })
     async function close(message: Msg) {
-      const { deliverSubject } = message.json<{ deliverSubject: string }>()
+      const { deliverSubject, ...request } = message.json<BrokeredJetStreamCloseRequest>()
       broker.closes.push(deliverSubject)
+      broker.closeRequests.push(request)
       const name = broker.consumers.get(deliverSubject)
       if (name && !broker.keepClosed) {
         await manager.consumers
@@ -150,13 +175,23 @@ describe('brokered JetStream push consumers', () => {
       }
       reply(message, {})
     }
-    const transport: BrokeredJetStreamTransport = {
+    const listened: Array<BrokeredJetStreamOpenRequest<string>['listen']> = []
+    const transport: BrokeredJetStreamTransport<string> = {
       scope: 'values',
       heartbeatMs,
-      async open({ afterSequence, signal }) {
+      async open({ afterSequence, handle, signal, listen }) {
+        // Listen before asking, so a side message the broker sends before it replies arrives.
+        const sideSubject = createInbox()
+        // An empty message, such as a probe for subscribers, is ignored.
+        listen(sideSubject, ({ data }) =>
+          data.length === 0
+            ? undefined
+            : (JSON.parse(new TextDecoder().decode(data)) as BrokeredJetStreamSideAction<string>)
+        )
+        listened.push(listen)
         const response = await runtime.request<OpenReply>({
           subject: openSubject,
-          data: JSON.stringify({ afterSequence }),
+          data: JSON.stringify({ afterSequence, handle, sideSubject }),
           codec: natsCodecs.json<OpenReply>(),
           signal,
         })
@@ -168,10 +203,10 @@ describe('brokered JetStream push consumers', () => {
         }
         return response
       },
-      async close({ deliverSubject }) {
+      async close(request) {
         await runtime.request({
           subject: closeSubject,
-          data: JSON.stringify({ deliverSubject }),
+          data: JSON.stringify(request),
           codec: natsCodecs.json<unknown>(),
         })
       },
@@ -199,6 +234,11 @@ describe('brokered JetStream push consumers', () => {
         () => true,
         (error: { isNoResponders?: () => boolean }) => error.isNoResponders?.() !== true
       )
+    /** Publishes a side action to the newest open's side subject. */
+    const side = async (action: BrokeredJetStreamSideAction<string>) => {
+      admin.publish(broker.sideSubjects.at(-1)!, JSON.stringify(action))
+      await admin.flush()
+    }
     const retrying = () =>
       events.flatMap((event) =>
         event.type === 'diagnostic' && event.code === 'session-retrying' ? [event.error] : []
@@ -210,10 +250,12 @@ describe('brokered JetStream push consumers', () => {
       client,
       events,
       hasSubscriber,
+      listened,
       manager,
       publish,
       retrying,
       runtime,
+      side,
       stream,
       streamConsumers,
       subject,
@@ -669,5 +711,203 @@ describe('brokered JetStream push consumers', () => {
     expect(lease.inspect().restarts).toBe(0)
     expect(setup.broker.opens).toEqual([undefined])
     expect(setup.broker.closes).toHaveLength(1)
+  })
+
+  describe('side subjects and broker handles', () => {
+    /** Logs stream sequences and side values in the order the session folds them. */
+    const logReducer: JetStreamStateReducer<unknown, readonly (number | string)[], string> = {
+      scope: 'log',
+      initial: () => [],
+      reduce: (log, { cursor }) => [...log, cursor.sequence],
+      reduceSide: (log, side) => [...log, side],
+    }
+
+    it('folds side values in arrival order with deliveries, during replay and live', async () => {
+      // Heartbeats slower than the test, so a stalled server is not mistaken for a dead one.
+      const setup = await fixture('brokered-side-order', 60_000)
+      const payload = JSON.stringify('x'.repeat(64 * 1024))
+      const count = 400
+      await Promise.all(
+        Array.from({ length: count }, () => setup.client.publish(setup.subject, payload))
+      )
+      // Sent before the broker replies; it arrives only because the client listened first.
+      setup.broker.beforeReply.push({ side: 'before-reply' })
+      let release!: () => void
+      const held = new Promise<void>((resolve) => (release = resolve))
+      let first = true
+      const snapshots: JetStreamStateSnapshot<readonly (number | string)[]>[] = []
+      const lease = createReducingJetStreamSessionSource(
+        setup.runtime,
+        // One delivery per batch, so a held reducer stops the reader and the server stalls on
+        // flow control well before the last replayed delivery.
+        { transport: setup.transport, codec: natsCodecs.json<unknown>(), batchPolicy: { maxItems: 1 } },
+        {
+          ...logReducer,
+          reduce: async (log, delivery) => {
+            if (first) {
+              first = false
+              await held
+            }
+            return logReducer.reduce(log, delivery)
+          },
+        }
+      )(async (snapshot) => {
+        snapshots.push(snapshot)
+      })
+      cleanups.unshift(() => lease.close().catch(() => undefined))
+
+      await expect.poll(() => first).toBe(false)
+      await setup.side({ side: 'during-replay' })
+      await sleep(200)
+      release()
+      await lease.caughtUp
+
+      const replayed = snapshots.at(-1)!
+      expect(snapshots.map(({ phase }) => phase)).toEqual(['replaying', 'live'])
+      expect(replayed.cursor).toMatchObject({ sequence: count })
+      expect(replayed.data[0]).toBe('before-reply')
+      const middle = replayed.data.indexOf('during-replay')
+      expect(middle).toBeGreaterThan(1)
+      expect(middle).toBeLessThan(count)
+      expect(replayed.data.filter((entry) => typeof entry === 'number')).toEqual(
+        Array.from({ length: count }, (_, index) => index + 1)
+      )
+
+      await setup.side({ side: 'live' })
+      await expect.poll(() => snapshots.at(-1)?.data.at(-1)).toBe('live')
+      await setup.client.publish(setup.subject, payload)
+      await expect.poll(() => snapshots.at(-1)?.data.slice(-2)).toEqual(['live', count + 1])
+      // Side values never move the cursor.
+      expect(snapshots.at(-1)?.cursor).toMatchObject({ sequence: count + 1 })
+      expect(setup.broker.opens).toEqual([undefined])
+    })
+
+    it('hands side values to a delivery-level source in order with deliveries', async () => {
+      const setup = await fixture('brokered-side-source')
+      await setup.publish(1, 2)
+      setup.broker.beforeReply.push({ side: 'a' })
+      const order: Array<number | string> = []
+      const lease = createBrokeredJetStreamSessionSource(setup.runtime, {
+        transport: setup.transport,
+        codec: json,
+        side: (value) => {
+          order.push(value)
+        },
+      })(async ({ value }) => {
+        order.push(value)
+      }, 'start')
+      cleanups.unshift(() => lease.close().catch(() => undefined))
+      await lease.caughtUp
+      await setup.side({ side: 'b' })
+      await expect.poll(() => order.at(-1)).toBe('b')
+      await setup.publish(3)
+      await expect.poll(() => order.length).toBe(5)
+      expect(order).toEqual(['a', 1, 2, 'b', 3])
+    })
+
+    it('reopens on request, resuming the broker session by its handle', async () => {
+      const setup = await fixture('brokered-side-reopen')
+      setup.broker.sessions = true
+      await setup.publish(1, 2)
+      const { lease, values } = deliveries(setup)
+      await lease.caughtUp
+      const [firstSide] = setup.broker.sideSubjects
+      expect(await setup.hasSubscriber(firstSide!)).toBe(true)
+
+      await setup.side({ reopen: true })
+      await expect.poll(() => setup.broker.opens).toEqual([undefined, 2])
+      expect(setup.retrying()).toEqual([
+        expect.objectContaining({ name: 'BrokeredJetStreamError', code: 'reopen-requested' }),
+      ])
+      expect(setup.broker.handles).toEqual([undefined, 'session-1'])
+      // The side subscription belongs to its attempt.
+      expect(await setup.hasSubscriber(firstSide!)).toBe(false)
+      await expect.poll(() => setup.hasSubscriber(setup.broker.sideSubjects[1]!)).toBe(true)
+      await setup.publish(3)
+      await expect.poll(values).toEqual([1, 2, 3])
+
+      await lease.close()
+      expect(setup.broker.closeRequests).toEqual([
+        { reason: 'reopen', handle: 'session-1' },
+        { reason: 'close', handle: 'session-1' },
+      ])
+      expect(await setup.hasSubscriber(setup.broker.sideSubjects[1]!)).toBe(false)
+      expect(() => setup.listened[1]!(createInbox(), () => undefined)).toThrow(TypeError)
+    })
+
+    it('ends a delivery-level lease when the broker refuses or loses the cursor', async () => {
+      const setup = await fixture('brokered-side-end')
+      await setup.publish(1)
+      const refused = deliveries(setup)
+      await refused.lease.caughtUp
+      await setup.side({ refuse: 'revoked' })
+      await expect(refused.lease.closed).rejects.toMatchObject({
+        name: 'BrokeredJetStreamRefusedError',
+        reason: 'revoked',
+      })
+      expect(refused.lease.inspect().restarts).toBe(0)
+
+      const lost = deliveries(setup)
+      await lost.lease.caughtUp
+      await setup.side({ restart: true })
+      await expect(lost.lease.closed).rejects.toMatchObject({
+        name: 'JetStreamResumeError',
+        code: 'retention-gap',
+      })
+      expect(lost.lease.inspect().restarts).toBe(0)
+      expect(setup.broker.opens).toEqual([undefined, undefined])
+      expect(setup.broker.closeRequests.map(({ reason }) => reason)).toEqual(['close', 'close'])
+    })
+
+    it('rebuilds a live reducing session from the start when the broker loses the cursor', async () => {
+      const setup = await fixture('brokered-side-restart')
+      await setup.publish(1, 2)
+      const snapshots: JetStreamStateSnapshot<readonly (number | string)[]>[] = []
+      const lease = createReducingJetStreamSessionSource(
+        setup.runtime,
+        { transport: setup.transport, codec: json },
+        logReducer
+      )(async (snapshot) => {
+        snapshots.push(snapshot)
+      })
+      cleanups.unshift(() => lease.close().catch(() => undefined))
+      await lease.caughtUp
+      await setup.side({ side: 'kept-until-restart' })
+      await expect.poll(() => snapshots.at(-1)?.data).toEqual([1, 2, 'kept-until-restart'])
+
+      await setup.publish(3)
+      await expect.poll(() => snapshots.at(-1)?.data).toEqual([1, 2, 'kept-until-restart', 3])
+      await setup.side({ restart: true })
+      await expect.poll(() => setup.broker.opens).toEqual([undefined, undefined])
+      await expect.poll(() => snapshots.at(-1)?.data).toEqual([1, 2, 3])
+      expect(lease.inspect()).toMatchObject({ phase: 'live', restarts: 1 })
+      expect(setup.broker.closeRequests.map(({ reason }) => reason)).toEqual(['reopen'])
+    })
+
+    it('closes a kept session with suspend and resumes it by its handle', async () => {
+      const setup = await fixture('brokered-side-suspend')
+      setup.broker.sessions = true
+      await setup.publish(1, 2)
+      const registry = createSessionRegistry({ retain: {} })
+      cleanups.unshift(() => registry.close())
+      const definition = defineReducingJetStreamSession(
+        setup.runtime,
+        'log',
+        { transport: setup.transport, codec: json },
+        logReducer
+      )
+      const first = registry.acquire(definition)
+      await first.ready
+      await first.release()
+      expect(setup.broker.closeRequests).toEqual([{ reason: 'suspend', handle: 'session-1' }])
+      expect(await setup.hasSubscriber(setup.broker.sideSubjects[0]!)).toBe(false)
+
+      await setup.publish(3)
+      const second = registry.acquire(definition)
+      await second.ready
+      expect(second.getSnapshot().value).toMatchObject({ phase: 'live', data: [1, 2, 3] })
+      expect(setup.broker.opens).toEqual([undefined, 2])
+      expect(setup.broker.handles).toEqual([undefined, 'session-1'])
+    })
   })
 })

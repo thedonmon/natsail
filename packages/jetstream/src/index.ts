@@ -83,9 +83,13 @@ export {
 export {
   BrokeredJetStreamError,
   BrokeredJetStreamRefusedError,
+  type BrokeredJetStreamCloseRequest,
   type BrokeredJetStreamConsumer,
   type BrokeredJetStreamErrorCode,
   type BrokeredJetStreamOpenRequest,
+  type BrokeredJetStreamSideAction,
+  type BrokeredJetStreamSideMessage,
+  type BrokeredJetStreamSideReader,
   type BrokeredJetStreamTransport,
 } from './brokered-session.js'
 

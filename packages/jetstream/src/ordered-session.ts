@@ -18,6 +18,7 @@ import {
 } from '@natsail/checkpoints'
 import {
   createNatsailBatcher,
+  NatsailBatchCancelledError,
   createNatsailWorkController,
   defineNatsailBatchPolicy,
   natsailDefaultScheduler,
@@ -54,8 +55,10 @@ import {
 } from '@natsail/session'
 import {
   brokeredJetStreamTransport,
+  isBrokerRestart,
   validateBrokeredJetStreamTransport,
   type BrokeredJetStreamTransport,
+  type BrokeredLeaseTransport,
 } from './brokered-session.js'
 import {
   acknowledgeProcessorMessage,
@@ -221,8 +224,8 @@ export type ReducingJetStreamSessionOptions<T> = JetStreamSubscriptionOptions<T>
 }
 
 /** Reads a broker-created push consumer instead of opening an ordered consumer. */
-export interface BrokeredJetStreamSubscriptionOptions<T> {
-  transport: BrokeredJetStreamTransport
+export interface BrokeredJetStreamSubscriptionOptions<T, Side = never> {
+  transport: BrokeredJetStreamTransport<Side>
   codec: NatsPayloadCodec<T>
   signal?: AbortSignal
   /** The broker chooses the stream, filter, and start; it starts after the session's cursor. */
@@ -235,12 +238,21 @@ export interface BrokeredJetStreamSubscriptionOptions<T> {
 
 export interface BrokeredJetStreamSessionSourceOptions<
   T,
-> extends BrokeredJetStreamSubscriptionOptions<T> {
+  Side = never,
+> extends BrokeredJetStreamSubscriptionOptions<T, Side> {
   /** Reopens a consumer after the last delivered sequence. Defaults to unlimited attempts. */
   recovery?: JetStreamSessionRecoveryOptions
+  /**
+   * Receives the transport's side values in arrival order with deliveries: the next delivery waits
+   * until it settles. A rejection ends the lease, as a rejected `accept` does.
+   */
+  side?: (value: Side) => void | Promise<void>
 }
 
-export type BrokeredReducingJetStreamSessionOptions<T> = BrokeredJetStreamSessionSourceOptions<T> &
+export type BrokeredReducingJetStreamSessionOptions<T, Side = never> = Omit<
+  BrokeredJetStreamSessionSourceOptions<T, Side>,
+  'side'
+> &
   Pick<
     ReducingJetStreamSessionOptions<T>,
     'batchPolicy' | 'liveBatchMs' | 'scheduler' | 'workBudget'
@@ -344,6 +356,12 @@ export interface JetStreamFeed {
   release(): Promise<void>
 }
 
+/** @internal Receives one side value in arrival order with deliveries; `fail` ends the attempt. */
+export type JetStreamSideSink = (
+  value: unknown,
+  fail: (error: unknown) => void
+) => void | Promise<void>
+
 /** @internal How a subscription attempt reaches its consumer: an ordered pull consumer or a broker. */
 export interface JetStreamTransport {
   /**
@@ -353,8 +371,15 @@ export interface JetStreamTransport {
   streamReader(): Promise<
     (() => Promise<{ readonly created: string; readonly firstSequence: number }>) | undefined
   >
-  /** Opens a consumer after `start`. `signal` aborts when the attempt closes first. */
-  open(start: JetStreamStart, signal: AbortSignal): Promise<JetStreamFeed>
+  /**
+   * Opens a consumer after `start`. `signal` aborts when the attempt closes first. A transport
+   * with side values hands each one to `side` when the feed reaches it.
+   */
+  open(start: JetStreamStart, signal: AbortSignal, side?: JetStreamSideSink): Promise<JetStreamFeed>
+  /** Releases what the lease holds once it has ended. */
+  end?(reason: 'suspend' | 'close'): Promise<void>
+  /** The broker session handle a kept checkpoint carries. */
+  handle?(): unknown
 }
 
 export type JetStreamHandler<T> = (delivery: JetStreamDelivery<T>) => void | Promise<void>
@@ -2543,11 +2568,16 @@ export function defineJetStreamSession<T>(
   })
 }
 
-export interface JetStreamStateReducer<Value, State> {
+export interface JetStreamStateReducer<Value, State, Side = never> {
   /** Version for the domain reducer and materialized state shape. */
   readonly scope: string
   readonly initial: () => State
   readonly reduce: SessionReducer<JetStreamDelivery<Value>, State>
+  /**
+   * Folds a brokered transport's side value. Side values are batched and held during replay like
+   * deliveries, in arrival order with them, but never move the cursor.
+   */
+  readonly reduceSide?: SessionReducer<Side, State>
 }
 
 /** @internal */
@@ -2589,6 +2619,8 @@ export function reducingBatchContractSuffix<T>(
 export interface JetStreamReducerCheckpoint<State> {
   readonly state: State
   readonly cursor: StreamCursor
+  /** A brokered session's newest broker handle, passed to the first `open` of a resumed lease. */
+  readonly handle?: unknown
 }
 
 /** A reducing session lease that a session registry can suspend and later resume. */
@@ -2636,6 +2668,15 @@ export interface BatchReducingSessionConfig<
     deliveries: readonly JetStreamDelivery<Value>[],
     work: NatsailWorkController | undefined
   ) => State | Promise<State>
+  /**
+   * Folds a side value from `transport`, in arrival order with deliveries. Without it, a side
+   * value fails the attempt.
+   */
+  readonly applySide?: (
+    state: State,
+    side: unknown,
+    work: NatsailWorkController | undefined
+  ) => State | Promise<State>
   /** Runs each time replay catches up, before that state is published. */
   readonly onCatchUp?: (state: State) => State
   /**
@@ -2646,6 +2687,11 @@ export interface BatchReducingSessionConfig<
   /** Adds `suspend()` to the lease, so a session registry can keep and resume it. */
   readonly resumable?: boolean
   readonly buildSnapshot: (base: JetStreamStateSnapshot<State>) => Snapshot
+}
+
+/** A brokered side value waiting in a reducing session's batch with deliveries. */
+class SideEntry {
+  constructor(readonly value: unknown) {}
 }
 
 /**
@@ -2662,6 +2708,11 @@ export function openBatchReducingSession<
   accept: (value: Snapshot) => Promise<void>
 ): JetStreamLease<Value> & Partial<ResumableJetStreamLease<Value, State>> {
   const { runtime, batchPolicy } = config
+  const sizeOf = batchPolicy.sizeOf
+  // Side values take no room in a byte-bounded batch.
+  const itemPolicy: NatsailBatchPolicy<JetStreamDelivery<Value> | SideEntry> = sizeOf
+    ? { ...batchPolicy, sizeOf: (item) => (item instanceof SideEntry ? 0 : sizeOf(item)) }
+    : (batchPolicy as NatsailBatchPolicy<JetStreamDelivery<Value> | SideEntry>)
   // Used by the first attempt only, so a rebuild replays from the configured start.
   let resumeFrom = config.resumeFrom
   const seed: BatchReducingSessionConfig<Value, State, Snapshot>['seed'] =
@@ -2786,6 +2837,11 @@ export function openBatchReducingSession<
   // catches up; later, the same errors mean what they mean for a fresh session.
   let resumeRebuildable = config.resumeFrom !== undefined
   const transformError = (error: unknown) => {
+    // The broker lost the session's cursor, so its state can only be rebuilt from the start.
+    if (isBrokerRestart(error)) {
+      requestRebuild()
+      return new Error(`${(error as Error).message}; rebuilding from the start`, { cause: error })
+    }
     if (
       resumeRebuildable &&
       !hydrated &&
@@ -2810,7 +2866,7 @@ export function openBatchReducingSession<
     return phase === 'live' ? 'live' : 'reconnecting'
   }
 
-  let activeBatcher: NatsailBatcher<JetStreamDelivery<Value>> | undefined
+  let activeBatcher: NatsailBatcher<JetStreamDelivery<Value> | SideEntry> | undefined
   const hydrate = (result: JetStreamCatchUp) =>
     (hydrating ??= (async () => {
       const generation = rebuilds
@@ -2844,12 +2900,29 @@ export function openBatchReducingSession<
       cursor = undefined
       replayDelivered = 0
     }
-    const batcher: NatsailBatcher<JetStreamDelivery<Value>> = createNatsailBatcher(
-      batchPolicy,
-      async (deliveries) => {
-        state = await config.applyBatch(state, deliveries, work)
-        cursor = deliveries.at(-1)?.cursor ?? cursor
-        if (!hydrated) replayDelivered += deliveries.length
+    const batcher: NatsailBatcher<JetStreamDelivery<Value> | SideEntry> = createNatsailBatcher(
+      itemPolicy,
+      async (items) => {
+        let delivered = 0
+        // Consecutive deliveries fold as one batch; side values fold between them, in order.
+        for (let from = 0; from < items.length;) {
+          const item = items[from]!
+          if (item instanceof SideEntry) {
+            state = await config.applySide!(state, item.value, work)
+            from += 1
+            continue
+          }
+          let to = from + 1
+          while (to < items.length && !(items[to] instanceof SideEntry)) to += 1
+          const deliveries = (
+            from === 0 && to === items.length ? items : items.slice(from, to)
+          ) as readonly JetStreamDelivery<Value>[]
+          state = await config.applyBatch(state, deliveries, work)
+          cursor = deliveries.at(-1)!.cursor
+          delivered += deliveries.length
+          from = to
+        }
+        if (!hydrated) replayDelivered += delivered
         const phase = hydrated ? publishablePhase() : undefined
         if (phase !== undefined) await publish(phase)
       },
@@ -2869,11 +2942,30 @@ export function openBatchReducingSession<
       settled: () => batcher.settled(),
       cancel: () => batcher.cancel(),
     }
+    const transport = config.transport ?? orderedTransport(runtime, effectiveOptions, true)
+    const applySide = config.applySide
+    // Side values join the attempt's batches; a batch of only side values that fails ends it.
+    const attemptTransport: JetStreamTransport = applySide
+      ? {
+          streamReader: () => transport.streamReader(),
+          open: (start, signal) =>
+            transport.open(start, signal, (value, fail) => {
+              batcher.add(new SideEntry(value)).catch((error: unknown) => {
+                if (error instanceof NatsailBatchCancelledError) return
+                try {
+                  markApplicationDeliveryFailure(error)
+                } catch (marked) {
+                  fail(marked)
+                }
+              })
+            }),
+        }
+      : transport
     const subscription = new JetStreamSubscription(
       runtime,
       effectiveOptions,
       handle,
-      config.transport ?? orderedTransport(runtime, effectiveOptions, true),
+      attemptTransport,
       control,
       transformError
     )
@@ -2920,48 +3012,73 @@ export function openBatchReducingSession<
     })
     .catch(() => undefined)
 
-  const close = () => {
+  const stop = () => {
     closing = true
     stopSeeding()
     activeBatcher?.cancel()
     return lease.close()
   }
+  // A brokered transport closes its last consumer once the lease has ended, naming why.
+  let ending: Promise<void> | undefined
+  const end = (reason: 'suspend' | 'close') =>
+    (ending ??= config.transport?.end?.(reason) ?? Promise.resolve())
   let suspension: Promise<JetStreamReducerCheckpoint<State> | undefined> | undefined
+  const settle = async () => {
+    if (suspension) await suspension
+    else await end('close')
+  }
+  const closed = config.transport?.end
+    ? lease.closed.then(settle, async (error: unknown) => {
+        await settle()
+        throw error
+      })
+    : lease.closed
+  void closed.catch(() => undefined)
+  const close = () =>
+    stop().then(
+      () => closed,
+      () => closed
+    )
+  const keep = async (): Promise<JetStreamReducerCheckpoint<State> | undefined> => {
+    const phase = lease.inspect().phase
+    const ended =
+      closing ||
+      config.subscriptionOptions.signal?.aborted === true ||
+      phase === 'closed' ||
+      phase === 'error'
+    // A pending rebuild means the state and cursor are the ones being thrown away.
+    const discarded = rebuildRequested
+    // A partial batch is dropped; its deliveries come again after the kept cursor.
+    await stop().catch(() => undefined)
+    await activeBatcher?.settled()
+    const failed = await lease.closed.then(
+      () => false,
+      () => true
+    )
+    if (ended || discarded || failed || rebuildRequested || cursor === undefined) {
+      return undefined
+    }
+    // State and cursor only change together, in a batch or at catch-up.
+    const handle = config.transport?.handle?.()
+    const checkpoint = { state, cursor, ...(handle === undefined ? {} : { handle }) }
+    // The last value matches the checkpoint and is no longer live until a resume is ready.
+    try {
+      await publish('replaying')
+    } catch {
+      return undefined
+    }
+    return checkpoint
+  }
   const suspend = () =>
-    (suspension ??= (async () => {
-      const phase = lease.inspect().phase
-      const ended =
-        closing ||
-        config.subscriptionOptions.signal?.aborted === true ||
-        phase === 'closed' ||
-        phase === 'error'
-      // A pending rebuild means the state and cursor are the ones being thrown away.
-      const discarded = rebuildRequested
-      // A partial batch is dropped; its deliveries come again after the kept cursor.
-      await close().catch(() => undefined)
-      await activeBatcher?.settled()
-      const failed = await lease.closed.then(
-        () => false,
-        () => true
-      )
-      if (ended || discarded || failed || rebuildRequested || cursor === undefined) {
-        return undefined
-      }
-      // State and cursor only change together, in a batch or at catch-up.
-      const checkpoint = { state, cursor }
-      // The last value matches the checkpoint and is no longer live until a resume is ready.
-      try {
-        await publish('replaying')
-      } catch {
-        return undefined
-      }
+    (suspension ??= keep().then(async (checkpoint) => {
+      await end(checkpoint ? 'suspend' : 'close')
       return checkpoint
-    })())
+    }))
 
   return {
     ready,
     caughtUp,
-    closed: lease.closed,
+    closed,
     close,
     ...(config.resumable ? { suspend } : {}),
     inspect: () => lease.inspect(),
@@ -2974,10 +3091,12 @@ export function openBatchReducingSession<
  * then publishes every serially reduced live state through the shared session.
  * A brokered `transport` replaces `stream`, `filter`, and `start`.
  */
-export function createReducingJetStreamSessionSource<Value, State>(
+export function createReducingJetStreamSessionSource<Value, State, Side = never>(
   runtime: NatsRuntime,
-  options: ReducingJetStreamSessionOptions<Value> | BrokeredReducingJetStreamSessionOptions<Value>,
-  reducer: JetStreamStateReducer<Value, State>
+  options:
+    | ReducingJetStreamSessionOptions<Value>
+    | BrokeredReducingJetStreamSessionOptions<Value, Side>,
+  reducer: JetStreamStateReducer<Value, State, Side>
 ): (
   accept: (value: JetStreamStateSnapshot<State>) => Promise<void>,
   checkpoint?: JetStreamReducerCheckpoint<State>
@@ -3003,6 +3122,7 @@ export function createReducingJetStreamSessionSource<Value, State>(
   const subscriptionOptions = isBrokered(targetOptions)
     ? brokeredSubscriptionOptions(targetOptions, 'all')
     : targetOptions
+  const reduceSide = reducer.reduceSide
 
   return (accept, checkpoint) =>
     openBatchReducingSession(
@@ -3011,7 +3131,12 @@ export function createReducingJetStreamSessionSource<Value, State>(
         subscriptionOptions,
         ...(brokered
           ? {
-              transport: brokeredJetStreamTransport(runtime, brokered, checkpoint?.cursor.stream),
+              transport: brokeredJetStreamTransport(
+                runtime,
+                brokered as BrokeredJetStreamTransport<unknown>,
+                checkpoint?.cursor.stream,
+                checkpoint?.handle
+              ),
             }
           : {}),
         recovery,
@@ -3030,6 +3155,15 @@ export function createReducingJetStreamSessionSource<Value, State>(
           }
           return nextState
         },
+        ...(reduceSide
+          ? {
+              applySide: async (state: State, side: unknown, work) => {
+                const nextState = await reduceSide(state, side as Side)
+                await work?.checkpoint()
+                return nextState
+              },
+            }
+          : {}),
         buildSnapshot: (base) => base,
       },
       accept
@@ -3038,16 +3172,18 @@ export function createReducingJetStreamSessionSource<Value, State>(
 
 function isBrokered<T extends { readonly transport?: unknown }>(
   options: T
-): options is Extract<T, { transport: BrokeredJetStreamTransport }> {
+): options is Extract<T, { transport: BrokeredJetStreamTransport<unknown> }> {
   return options.transport !== undefined
 }
 
 /** Defines one atomic replay/live reduced state shared by every local projection. */
-export function defineReducingJetStreamSession<Value, State>(
+export function defineReducingJetStreamSession<Value, State, Side = never>(
   runtime: NatsRuntime,
   key: string,
-  options: ReducingJetStreamSessionOptions<Value> | BrokeredReducingJetStreamSessionOptions<Value>,
-  reducer: JetStreamStateReducer<Value, State>
+  options:
+    | ReducingJetStreamSessionOptions<Value>
+    | BrokeredReducingJetStreamSessionOptions<Value, Side>,
+  reducer: JetStreamStateReducer<Value, State, Side>
 ): SessionDefinition<JetStreamStateSnapshot<State>> {
   const effectiveOptions = { ...options, recovery: options.recovery ?? {} }
   const target = isBrokered(effectiveOptions)
@@ -3079,25 +3215,74 @@ export type BrokeredJetStreamSessionSource<T> = (
  * missed heartbeats, a reconnect, or a failed `open` closes the consumer and opens a new one
  * after the last delivered sequence, following `recovery`.
  */
-export function createBrokeredJetStreamSessionSource<T>(
+export function createBrokeredJetStreamSessionSource<T, Side = never>(
   runtime: NatsRuntime,
-  options: BrokeredJetStreamSessionSourceOptions<T>
+  options: BrokeredJetStreamSessionSourceOptions<T, Side>
 ): BrokeredJetStreamSessionSource<T> {
   validateBrokeredJetStreamTransport(options.transport)
   const recovery = options.recovery ?? {}
   validateRecovery(recovery)
-  return (accept, start) => {
+  const accept = options.side
+  if (accept !== undefined && typeof accept !== 'function') {
+    throw new TypeError('A brokered JetStream side option must be a function')
+  }
+  const side: JetStreamSideSink | undefined = accept
+    ? async (value) => {
+        try {
+          await accept(value as Side)
+        } catch (error) {
+          markApplicationDeliveryFailure(error)
+        }
+      }
+    : undefined
+  return (acceptDelivery, start) => {
     const subscriptionOptions = brokeredSubscriptionOptions(
       options,
       start === 'start' ? 'all' : { after: start.after }
     )
-    const transport = brokeredJetStreamTransport(runtime, options.transport)
-    return recoverJetStream(
+    const transport = brokeredJetStreamTransport(
+      runtime,
+      options.transport as BrokeredJetStreamTransport<unknown>
+    )
+    const attemptTransport: JetStreamTransport = {
+      streamReader: () => transport.streamReader(),
+      open: (from, signal) => transport.open(from, signal, side),
+    }
+    const lease = recoverJetStream(
       runtime,
       subscriptionOptions,
       recovery,
-      () => new JetStreamSubscription(runtime, subscriptionOptions, accept, transport)
+      () =>
+        new JetStreamSubscription(runtime, subscriptionOptions, acceptDelivery, attemptTransport)
     )
+    return endingWithLease(lease, transport)
+  }
+}
+
+/** Closes the brokered lease's last consumer before the lease reports that it closed. */
+function endingWithLease<T>(
+  lease: JetStreamLease<T>,
+  transport: BrokeredLeaseTransport
+): JetStreamLease<T> {
+  const closed = lease.closed.then(
+    () => transport.end('close'),
+    async (error: unknown) => {
+      await transport.end('close')
+      throw error
+    }
+  )
+  void closed.catch(() => undefined)
+  return {
+    ready: lease.ready,
+    caughtUp: lease.caughtUp,
+    closed,
+    close: () =>
+      lease.close().then(
+        () => closed,
+        () => closed
+      ),
+    inspect: () => lease.inspect(),
+    subscribe: (listener) => lease.subscribe(listener),
   }
 }
 
@@ -3105,7 +3290,7 @@ export function createBrokeredJetStreamSessionSource<T>(
 const BROKERED_STREAM_LABEL = 'brokered'
 
 function brokeredSubscriptionOptions<T>(
-  options: BrokeredJetStreamSubscriptionOptions<T>,
+  options: BrokeredJetStreamSubscriptionOptions<T, unknown>,
   start: JetStreamStart
 ): JetStreamSubscriptionOptions<T> {
   return {

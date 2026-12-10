@@ -348,13 +348,74 @@ serverConnection.subscribe('views.open.*', {
 The user needs to publish to `views.open.<user>`, `views.close.<user>`, and `$JS.FC.>` (flow control replies), and to subscribe to `views.deliver.<user>.>` and its request inboxes.
 
 - **Catch-up:** the session reports `replaying` until it has received the `pending` messages the broker reported, publishes one snapshot at catch-up, and then reduces live batches, the same as an ordered reducing session. Each delivery carries its stream `cursor`; brokered cursors have no `epoch`.
-- **Recovery:** a gap in the consumer's delivery sequence, a consumer that replaces the one being read, two missed heartbeats, a connection that reconnects, or a failed `open` ends the attempt. The session calls `close` for the old deliver subject and `open` again with `afterSequence` set to the last applied sequence, following `recovery`. The attempt's error is a `BrokeredJetStreamError` whose `code` is `delivery-gap`, `heartbeats-missed`, `reconnected`, `consumer-status`, `subscription-closed`, or `open-failed` (with the rejection as `cause`).
+- **Recovery:** a gap in the consumer's delivery sequence, a consumer that replaces the one being read, two missed heartbeats, a connection that reconnects, or a failed `open` ends the attempt. Once the retry delay has passed, the session calls `close` for the old deliver subject with `reason: 'reopen'`, then `open` again with `afterSequence` set to the last applied sequence, following `recovery`. The attempt's error is a `BrokeredJetStreamError` whose `code` is `delivery-gap`, `heartbeats-missed`, `reconnected`, `consumer-status`, `subscription-closed`, `reopen-requested`, or `open-failed` (with the rejection as `cause`).
 - **Broker contract:** create a new consumer on every `open`, with `AckPolicy.None`, flow control, and an idle heartbeat of `heartbeatMs` (5,000 by default). A redelivered message means the consumer acknowledges, and stops the session with a `TypeError`. A deliver subject can be reused across opens: a late delivery from a consumer the session already closed is ignored. Delete the old consumer on `close`, because its heartbeats on a reused subject cannot be told apart. A heartbeat whose `Nats-Last-Consumer` differs from the last delivery received also ends the attempt, so an idle consumer that takes over the subject is caught too. If the broker reuses consumer names, return `consumer` from `open`. Every delivery after a cursor must come from the stream of that cursor; a consumer on another stream ends the attempt with `JetStreamResumeError('checkpoint-stream-mismatch')`. Give each view its own transport `scope`: it is part of the session contract, so a kept checkpoint is never resumed through a transport that serves a different view.
 - **Flow control:** NATSail answers a flow control request once it has read every earlier delivery, so the server sends no faster than the session applies. A stalled heartbeat's reply waits in the same place, so a session that is behind keeps pacing the server; when nothing is waiting, it is sent at once.
-- **Shutdown:** closing the lease or aborting `signal` calls `close`. Once `runtime.close()` starts, the runtime refuses new requests, so `close` cannot reach the broker; set `inactive_threshold` so the server removes a consumer nobody reads.
+- **Shutdown:** closing the lease or aborting `signal` calls `close` with `reason: 'close'`, as does a failure that ends the lease for good. Once `runtime.close()` starts, the runtime refuses new requests, so `close` cannot reach the broker; set `inactive_threshold` so the server removes a consumer nobody reads.
 - **Failures:** a decode error is terminal, as for ordered consumers. An `open` reply without a concrete `deliverSubject` or a non-negative integer `pending` is a terminal `TypeError`.
 - **Refusals:** reject `open` with `BrokeredJetStreamRefusedError(reason)` when the broker refuses for good, for example because the user may not read the view or lost access to it. The lease ends with that error and is not retried, whatever `recovery` says, so the UI can show why. Any other rejection is an `open-failed` attempt and is retried per `recovery`, which suits a broker that is only unavailable for now.
 - **Lost cursors without a truncation flag:** a broker that cannot say whether retention passed `afterSequence` can still tell. Open at `afterSequence` itself instead of the message after it: that message is known to match the view's filter, so a consumer whose first sequence is later than `afterSequence` means retention removed it. Reject with `JetStreamResumeError('retention-gap', ...)` in that case. Otherwise the message at `afterSequence` arrives again and the session drops it as a duplicate.
+
+### Side subjects and broker sessions
+
+Some brokers send a session more than the stream deliveries: live provisional updates, control messages, or backfill on other subjects. Call `listen(subject, read)` inside `open` for each of them. It subscribes at once, so call it before you send the open request; the broker may publish there before it replies. These subscriptions belong to the attempt and close with it, and `listen` throws a `TypeError` once `open` has settled.
+
+`read` gets `{ subject, reply, data, headers }` and returns `undefined` to ignore the message, or one action:
+
+- `{ side: value }` queues `value` with the stream deliveries, in arrival order. A reducing session folds it with `reduceSide(state, value)`; side values are batched and held during replay like deliveries, but never move the cursor. A side value reaching a session without `reduceSide` (or a source without `side`) is a terminal `TypeError`.
+- `{ refuse: reason }` ends the lease with `BrokeredJetStreamRefusedError(reason)`, without a retry.
+- `{ restart: true }` says the broker lost the session's cursor. A reducing session rebuilds from the start at once, whenever this arrives, without using a recovery attempt. A delivery-level source fails with `JetStreamResumeError('retention-gap')`.
+- `{ reopen: true }` ends the attempt with `BrokeredJetStreamError('reopen-requested')`, which reopens after the cursor following `recovery`.
+
+Actions take effect in arrival order, after every delivery that arrived before them. A `read` that throws ends the lease for good, as a payload the codec rejects does.
+
+A broker that keeps one session across consumers returns a `handle` from `open`. The lease keeps the newest one and passes it back as `request.handle`, so the next `open` can resume that session with a new deliver subject instead of creating one. `close` gets the handle and a `reason`: `'reopen'` when another attempt follows, `'suspend'` when a session registry with `retain` keeps the session, and `'close'` when the lease closes, aborts, or fails for good. A kept checkpoint carries the handle, and the resumed lease passes it to its first `open`.
+
+```ts
+type ViewSide = { readonly provisional: OrderEvent }
+
+const transport: BrokeredJetStreamTransport<ViewSide> = {
+  scope: 'orders',
+  open: async ({ afterSequence, handle, signal, listen }) => {
+    const session = handle ?? crypto.randomUUID()
+    listen(`views.deliver.${user}.${session}.events`, ({ data }) => {
+      const message = JSON.parse(new TextDecoder().decode(data))
+      if (message.type === 'provisional') return { side: { provisional: message.event } }
+      if (message.type === 'revoked') return { refuse: 'revoked' }
+      if (message.type === 'reset') return { restart: true }
+      return undefined
+    })
+    const consumer = await runtime.request({
+      subject: `views.open.${user}`,
+      data: JSON.stringify({ view: 'orders', session, afterSequence }),
+      codec: natsCodecs.json<Omit<BrokeredJetStreamConsumer, 'handle'>>(),
+      signal,
+    })
+    return { ...consumer, handle: session }
+  },
+  close: async ({ deliverSubject, handle, reason }) => {
+    await runtime.request({
+      subject: `views.close.${user}`,
+      data: JSON.stringify({ deliverSubject, session: handle, endSession: reason === 'close' }),
+      codec: natsCodecs.json<unknown>(),
+    })
+  },
+}
+
+const orders = defineReducingJetStreamSession(
+  runtime,
+  'view:orders',
+  { transport, codec: natsCodecs.json<OrderEvent>() },
+  {
+    scope: 'orders-view:v1',
+    initial: () => emptyOrders,
+    reduce: applyOrderEvent,
+    reduceSide: (state, { provisional }) => applyProvisional(state, provisional),
+  }
+)
+```
+
+Keeping a handle across page reloads is the application's job: save it with the reduced state and cursor. A kept checkpoint that the registry evicts never gets a `close`, so the broker should expire sessions that stay idle.
 
 For a delivery-level source that starts after a cursor the application saved, use `createBrokeredJetStreamSessionSource()`. `'start'` opens the broker without `afterSequence`:
 
@@ -369,6 +430,8 @@ const lease = source(
   savedSequence === undefined ? 'start' : { after: savedSequence }
 )
 ```
+
+Pass `side` to receive a transport's side values in order with deliveries; the next delivery waits until it settles, and a rejection ends the lease as a rejected `accept` does.
 
 ## Watching a KV bucket
 
