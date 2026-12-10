@@ -149,7 +149,27 @@ Use [`@natsail/opentelemetry`](../opentelemetry/README.md) to send the same even
 
 `NatsailWorkBudget` combines `yieldAfterMs` with one injectable `NatsailScheduler` (`now`, `schedule`, and `yield`). `createNatsailWorkController()` lets serial reducer loops yield cooperatively without running reducer calls concurrently. `natsailDefaultScheduler` uses the host monotonic clock and timers; tests can provide a manual scheduler.
 
-`runtime.request()` uses the shared connection with a response codec or raw-message decoder and optional timeout, headers, and abort signal. It does not replay a request whose outcome may be ambiguous.
+`runtime.request()` uses the shared connection with a response codec or raw-message decoder and optional timeout, headers, and abort signal. It does not replay a request whose outcome may be ambiguous, and fails immediately when there are no responders.
+
+`requestMany(runtime, options)` sends one scatter-gather request over the runtime's shared connection and returns an `AsyncIterable<T>`. It is a standalone function, so bundles that never import it do not pay for it:
+
+```ts
+import { natsCodecs, requestMany } from '@natsail/core'
+
+for await (const quote of requestMany(runtime, {
+  subject: 'quotes.request',
+  codec: natsCodecs.json<{ price: number; final?: boolean }>(),
+  maxResponses: 10,
+  timeoutMs: 2_000,
+  until: (quote) => quote.final === true,
+})) {
+  console.log(quote.price)
+}
+```
+
+Supply `maxResponses` (required positive integer), optional `timeoutMs` (default 5 seconds), `stallMs` (idle gap after each response, strictly less than `timeoutMs`), `until(value, message)`, `headers`, and `signal`. `until` stops the request at the first matching response and that response is still yielded; if `until` throws, iteration fails with that error. Like `runtime.request()`, it fails immediately with `NoRespondersError` when there are no responders. Aborting `signal` or closing the runtime rejects with `NatsRuntimeRequestAbortedError` (`code: 'request-aborted'`). Breaking out of `for await` or calling `return()` stops the underlying nats.js iterator and cancels its mux subscription and timers immediately, and `runtime.close()` does the same for an iterator whose consumer stopped calling `next()`.
+
+Each iterable sends exactly one request, so it can be iterated once. A second iteration throws `NatsRequestManyReuseError` (`code: 'request-many-reused'`); call `requestMany()` again to send a new request.
 
 `runtime.connection()` exposes the runtime-owned nats.js connection for operations without a managed NATSail seam. Consumers must not close or drain that connection.
 

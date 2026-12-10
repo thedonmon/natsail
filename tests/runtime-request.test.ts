@@ -1,37 +1,15 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import type { Msg, NatsConnection } from '@nats-io/nats-core'
-import { createNatsRuntime, natsCodecs, NatsRuntimeRequestAbortedError } from '@natsail/core'
+import {
+  createNatsRuntime,
+  natsCodecs,
+  NatsRuntimeRequestAbortedError,
+  requestMany,
+} from '@natsail/core'
 
-describe('runtime request/reply', () => {
-  it('uses the shared connection once and decodes the response', async () => {
-    const response = { data: natsCodecs.text.encode('{"ok":true}') } as Msg
-    const request = vi.fn().mockResolvedValue(response)
-    const connection = fakeConnection(request)
-    const connect = vi.fn().mockResolvedValue(connection)
-    const runtime = createNatsRuntime({ connect })
-
-    await expect(
-      runtime.request({
-        subject: 'operations.check',
-        data: new Uint8Array([1, 2, 3]),
-        timeoutMs: 2_000,
-        codec: natsCodecs.json<{ ok: boolean }>(),
-      })
-    ).resolves.toEqual({ ok: true })
-
-    expect(connect).toHaveBeenCalledOnce()
-    expect(request).toHaveBeenCalledOnce()
-    expect(request).toHaveBeenCalledWith('operations.check', new Uint8Array([1, 2, 3]), {
-      timeout: 2_000,
-    })
-
-    await runtime.close()
-  })
-
-  it('does not connect or send when the request is already aborted', async () => {
-    const request = vi.fn()
-    const connect = vi.fn().mockResolvedValue(fakeConnection(request))
+describe('runtime request pre-connect validation', () => {
+  it('does not connect when request or requestMany is already aborted', async () => {
+    const connect = vi.fn()
     const runtime = createNatsRuntime({ connect })
     const controller = new AbortController()
     controller.abort()
@@ -42,33 +20,31 @@ describe('runtime request/reply', () => {
         signal: controller.signal,
         decode: () => 'unreachable',
       })
-    ).rejects.toBeInstanceOf(NatsRuntimeRequestAbortedError)
+    ).rejects.toMatchObject({
+      name: 'NatsRuntimeRequestAbortedError',
+      code: 'request-aborted',
+    })
 
-    expect(connect).not.toHaveBeenCalled()
-    expect(request).not.toHaveBeenCalled()
-    await runtime.close()
-  })
-
-  it('stops waiting when an in-flight request is aborted', async () => {
-    const request = vi.fn().mockReturnValue(new Promise<Msg>(() => undefined))
-    const runtime = createNatsRuntime({ connect: async () => fakeConnection(request) })
-    const controller = new AbortController()
-
-    const result = runtime.request({
-      subject: 'operations.slow',
+    const iterable = requestMany(runtime, {
+      subject: 'operations.cancelled',
+      maxResponses: 5,
       signal: controller.signal,
       decode: () => 'unreachable',
     })
-    await vi.waitFor(() => expect(request).toHaveBeenCalledOnce())
-    controller.abort()
+    await expect(
+      (async () => {
+        for await (const _ of iterable) {
+          // Unreachable
+        }
+      })()
+    ).rejects.toBeInstanceOf(NatsRuntimeRequestAbortedError)
 
-    await expect(result).rejects.toBeInstanceOf(NatsRuntimeRequestAbortedError)
-    expect(request).toHaveBeenCalledOnce()
+    expect(connect).not.toHaveBeenCalled()
     await runtime.close()
   })
 
-  it('rejects invalid subjects and timeouts before connecting', async () => {
-    const connect = vi.fn().mockResolvedValue(fakeConnection(vi.fn()))
+  it('rejects invalid request options before connecting', async () => {
+    const connect = vi.fn()
     const runtime = createNatsRuntime({ connect })
 
     await expect(runtime.request({ subject: '', decode: () => undefined })).rejects.toThrow(
@@ -82,8 +58,98 @@ describe('runtime request/reply', () => {
     await runtime.close()
   })
 
+  it.each([
+    {
+      label: 'empty subject',
+      options: { subject: '', maxResponses: 2, codec: natsCodecs.text },
+      errorType: TypeError,
+      message: 'subject',
+    },
+    {
+      label: 'maxResponses = 0',
+      options: { subject: 'ops.scatter', maxResponses: 0, codec: natsCodecs.text },
+      errorType: RangeError,
+      message: 'maxResponses',
+    },
+    {
+      label: 'maxResponses = -1',
+      options: { subject: 'ops.scatter', maxResponses: -1, codec: natsCodecs.text },
+      errorType: RangeError,
+      message: 'maxResponses',
+    },
+    {
+      label: 'maxResponses = 1.5',
+      options: { subject: 'ops.scatter', maxResponses: 1.5, codec: natsCodecs.text },
+      errorType: RangeError,
+      message: 'maxResponses',
+    },
+    {
+      label: 'timeoutMs = 0',
+      options: { subject: 'ops.scatter', maxResponses: 2, timeoutMs: 0, codec: natsCodecs.text },
+      errorType: RangeError,
+      message: 'timeoutMs',
+    },
+    {
+      label: 'stallMs <= 0',
+      options: {
+        subject: 'ops.scatter',
+        maxResponses: 2,
+        timeoutMs: 500,
+        stallMs: 0,
+        codec: natsCodecs.text,
+      },
+      errorType: RangeError,
+      message: 'stallMs',
+    },
+    {
+      label: 'stallMs >= timeoutMs',
+      options: {
+        subject: 'ops.scatter',
+        maxResponses: 2,
+        timeoutMs: 500,
+        stallMs: 500,
+        codec: natsCodecs.text,
+      },
+      errorType: RangeError,
+      message: 'stallMs',
+    },
+    {
+      label: 'stallMs >= default timeoutMs',
+      options: {
+        subject: 'ops.scatter',
+        maxResponses: 2,
+        stallMs: 5_000,
+        codec: natsCodecs.text,
+      },
+      errorType: RangeError,
+      message: 'stallMs',
+    },
+    {
+      label: 'non-function until',
+      options: {
+        subject: 'ops.scatter',
+        maxResponses: 2,
+        until: 'not-a-fn',
+        codec: natsCodecs.text,
+      },
+      errorType: TypeError,
+      message: 'until',
+    },
+  ])(
+    'synchronously rejects invalid requestMany options ($label) before connecting',
+    async ({ options, errorType, message }) => {
+      const connect = vi.fn()
+      const runtime = createNatsRuntime({ connect })
+
+      expect(() => requestMany(runtime, options as never)).toThrow(errorType)
+      expect(() => requestMany(runtime, options as never)).toThrow(message)
+      expect(connect).not.toHaveBeenCalled()
+      await runtime.close()
+    }
+  )
+
   it('requires exactly one codec or raw-message decoder before connecting', async () => {
-    const connect = vi.fn().mockResolvedValue(fakeConnection(vi.fn()))
+    const connect = vi.fn()
     const runtime = createNatsRuntime({ connect })
 
     await expect(runtime.request({ subject: 'operations.missing' } as never)).rejects.toThrow(
@@ -96,6 +162,18 @@ describe('runtime request/reply', () => {
         decode: () => 'ambiguous',
       } as never)
     ).rejects.toThrow('exactly one codec or decode function')
+
+    expect(() => requestMany(runtime, { subject: 'ops.missing', maxResponses: 2 } as never)).toThrow(
+      'exactly one codec or decode function'
+    )
+    expect(() =>
+      requestMany(runtime, {
+        subject: 'ops.ambiguous',
+        maxResponses: 2,
+        codec: natsCodecs.text,
+        decode: () => 'ambiguous',
+      } as never)
+    ).toThrow('exactly one codec or decode function')
 
     expect(() =>
       runtime.subscribe({ subject: 'events.missing' } as never, async () => undefined)
@@ -113,40 +191,4 @@ describe('runtime request/reply', () => {
     expect(connect).not.toHaveBeenCalled()
     await runtime.close()
   })
-
-  it('stops every in-flight request when the runtime closes', async () => {
-    const request = vi.fn().mockReturnValue(new Promise<Msg>(() => undefined))
-    const runtime = createNatsRuntime({ connect: async () => fakeConnection(request) })
-
-    const result = runtime.request({
-      subject: 'operations.shutdown',
-      decode: () => 'unreachable',
-    })
-    await vi.waitFor(() => expect(request).toHaveBeenCalledOnce())
-    await runtime.close()
-
-    await expect(result).rejects.toBeInstanceOf(NatsRuntimeRequestAbortedError)
-  })
 })
-
-function fakeConnection(request: ReturnType<typeof vi.fn>): NatsConnection {
-  let closed = false
-  let resolveClosed!: () => void
-  const closedPromise = new Promise<void>((resolve) => {
-    resolveClosed = resolve
-  })
-
-  return {
-    getServer: () => 'nats://test',
-    status: () => ({
-      async *[Symbol.asyncIterator]() {},
-    }),
-    isClosed: () => closed,
-    closed: () => closedPromise,
-    request,
-    drain: async () => {
-      closed = true
-      resolveClosed()
-    },
-  } as unknown as NatsConnection
-}

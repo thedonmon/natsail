@@ -125,8 +125,41 @@ export interface CoreRequestBaseOptions {
 
 export type CoreRequestOptions<T> = CoreRequestBaseOptions & PayloadDecoding<T, Msg, T | Promise<T>>
 
+/** Options for scatter-gather requests over Core NATS using `requestMany(runtime, options)`. */
+export interface CoreRequestManyBaseOptions<T> {
+  subject: string
+  data?: Payload
+  /** Required positive safe-integer cap on responses gathered. */
+  maxResponses: number
+  /** Maximum time in milliseconds to gather responses. Defaults to 5 seconds. */
+  timeoutMs?: number
+  /** Optional idle timeout in ms after each response before ending. Must be < `timeoutMs`. */
+  stallMs?: number
+  headers?: MsgHdrs
+  signal?: AbortSignal
+  /**
+   * Stops gathering at the first decoded response where this returns true. That response is
+   * still yielded. If it throws, iteration fails with the thrown error.
+   */
+  until?: (value: T, message: Msg) => boolean
+}
+
+export type CoreRequestManyOptions<T> = CoreRequestManyBaseOptions<T> &
+  PayloadDecoding<T, Msg, T | Promise<T>>
+
+/** Thrown when an iterable returned by `requestMany()` is iterated a second time. */
+export class NatsRequestManyReuseError extends Error {
+  readonly name = 'NatsRequestManyReuseError'
+  readonly code = 'request-many-reused' as const
+
+  constructor() {
+    super('A requestMany() iterable sends one request and can be iterated only once')
+  }
+}
+
 export class NatsRuntimeRequestAbortedError extends Error {
   readonly name = 'NatsRuntimeRequestAbortedError'
+  readonly code = 'request-aborted' as const
 
   constructor() {
     super('The NATS request was aborted')
@@ -215,6 +248,7 @@ export type NatsailTelemetryCounterName =
   | 'natsail.buffer.signals'
   | 'natsail.connection.attempts'
   | 'natsail.connection.transitions'
+  | 'natsail.core.request.responses'
   | 'natsail.jetstream.acknowledgements'
   | 'natsail.jetstream.deliveries'
   | 'natsail.jetstream.recoveries'
@@ -909,6 +943,20 @@ type PayloadDecoder<T, Message> = {
   decode?: (message: Message) => T | Promise<T>
 }
 
+function validateRequestSubjectAndTimeout(options: {
+  subject: string
+  timeoutMs?: number
+}): number {
+  if (options.subject.length === 0) {
+    throw new TypeError('NATS request subject must not be empty')
+  }
+  const timeoutMs = options.timeoutMs ?? 5_000
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
+    throw new RangeError('NATS request timeoutMs must be a positive integer')
+  }
+  return timeoutMs
+}
+
 function validatePayloadDecoder<T, Message>(
   options: PayloadDecoder<T, Message>,
   operation: string
@@ -1589,15 +1637,7 @@ class DefaultNatsRuntime implements NatsRuntime {
   }
 
   async request<T>(options: CoreRequestOptions<T>): Promise<T> {
-    if (options.subject.length === 0) {
-      throw new TypeError('NATS request subject must not be empty')
-    }
-    if (
-      options.timeoutMs !== undefined &&
-      (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs <= 0)
-    ) {
-      throw new RangeError('NATS request timeoutMs must be a positive integer')
-    }
+    const timeoutMs = validateRequestSubjectAndTimeout(options)
     if (options.signal?.aborted) {
       throw new NatsRuntimeRequestAbortedError()
     }
@@ -1613,7 +1653,7 @@ class DefaultNatsRuntime implements NatsRuntime {
           options.subject,
           options.data ?? new Uint8Array(0),
           {
-            timeout: options.timeoutMs ?? 5_000,
+            timeout: timeoutMs,
             ...(options.headers === undefined ? {} : { headers: options.headers }),
           }
         )
@@ -2262,6 +2302,175 @@ class DefaultNatsRuntime implements NatsRuntime {
     if (!Number.isSafeInteger(value) || value < 0) {
       throw new RangeError(`NATS runtime allocation ${name} must be a non-negative integer`)
     }
+  }
+}
+
+type QueuedMessages = AsyncIterable<Msg> & { stop(error?: Error): void }
+
+/**
+ * One scatter-gather request. It is also the runtime resource, so `runtime.close()` and the
+ * shutdown timeout can stop the nats.js iterator and settle at once, even when the consumer
+ * stopped calling `next()` without calling `return()`.
+ */
+class RequestManyIterator<T> implements AsyncIterator<T, undefined>, RuntimeResource {
+  readonly closed: Promise<void>
+
+  private readonly closedState = deferred<void>()
+  private readonly cancellation = new AbortController()
+  private readonly telemetry: NatsailTelemetryReporter
+  private readonly startedAt: number
+  private queue: QueuedMessages | undefined
+  private messages: AsyncIterator<Msg> | undefined
+  private responses = 0
+  private finished = false
+  private stepping: Promise<unknown> = Promise.resolve()
+
+  constructor(
+    private readonly runtime: NatsRuntime,
+    private readonly options: CoreRequestManyOptions<T>,
+    private readonly timeoutMs: number
+  ) {
+    const adapter = runtime[NATS_RUNTIME_ADAPTER]
+    this.telemetry = adapter.telemetry
+    this.startedAt = this.telemetry.enabled ? this.telemetry.now() : 0
+    this.closed = this.closedState.promise
+    adapter.manage(() => this)
+    if (options.signal?.aborted) this.abort()
+    else options.signal?.addEventListener('abort', this.abort, { once: true })
+  }
+
+  next(): Promise<IteratorResult<T, undefined>> {
+    // Serialize next() calls so responses are counted and yielded in arrival order.
+    const result = this.stepping.then(() => this.step())
+    this.stepping = result.catch(() => undefined)
+    return result
+  }
+
+  async return(): Promise<IteratorResult<T, undefined>> {
+    this.finish(false)
+    await this.closed
+    return { done: true, value: undefined }
+  }
+
+  readonly abort = (): void => {
+    if (this.finished) return
+    this.cancellation.abort(new NatsRuntimeRequestAbortedError())
+    this.finish(true)
+  }
+
+  close(): Promise<void> {
+    this.abort()
+    return this.closed
+  }
+
+  private async step(): Promise<IteratorResult<T, undefined>> {
+    const { signal } = this.cancellation
+    const done: IteratorReturnResult<undefined> = { done: true, value: undefined }
+    // Every await races the iterator's close, so return(), abort and runtime close all wake it.
+    // After each await, an abort wins first, then any finish, so no work or value outlives it.
+    const untilClosed = <V>(promise: Promise<V>): Promise<V | undefined> => {
+      promise.catch(() => undefined)
+      return Promise.race([promise, this.closed.then(() => undefined)])
+    }
+    if (signal.aborted) throw signal.reason
+    if (this.finished) return done
+    try {
+      if (this.messages === undefined) {
+        const connection = await untilClosed(this.runtime.connection())
+        if (signal.aborted) throw signal.reason
+        if (this.finished) return done
+        const opening = connection!
+          .requestMany(this.options.subject, this.options.data ?? new Uint8Array(0), {
+            maxWait: this.timeoutMs,
+            strategy: 'count',
+            maxMessages: this.options.maxResponses,
+            ...(this.options.headers === undefined ? {} : { headers: this.options.headers }),
+            ...(this.options.stallMs === undefined ? {} : { stall: this.options.stallMs }),
+          })
+          .then((queue) => {
+            // Also stops a request that opened after an abort or return() raced the open.
+            this.queue = queue as QueuedMessages
+            if (this.finished) this.queue.stop()
+            return this.queue
+          })
+        const queue = await untilClosed(opening)
+        if (signal.aborted) throw signal.reason
+        if (this.finished) return done
+        this.messages = queue![Symbol.asyncIterator]()
+      }
+      const next = await untilClosed(this.messages.next())
+      if (signal.aborted) throw signal.reason
+      if (this.finished) return done
+      if (next!.done) {
+        this.finish(false)
+        await this.closed
+        return done
+      }
+      const message = next!.value
+      let value = decodePayload(this.options, message)
+      if (isPromiseLike(value)) value = (await untilClosed(Promise.resolve(value))) as T
+      // Also covers a synchronous decode that aborts or calls return() re-entrantly.
+      if (signal.aborted) throw signal.reason
+      if (this.finished) return done
+      this.responses += 1
+      if (this.options.until?.(value, message) || this.responses >= this.options.maxResponses) {
+        this.finish(false)
+      }
+      return { done: false, value }
+    } catch (error) {
+      this.finish(true)
+      throw error
+    }
+  }
+
+  private finish(failed: boolean): void {
+    if (this.finished) return
+    this.finished = true
+    this.options.signal?.removeEventListener('abort', this.abort)
+    // stop() resolves the nats.js iterator, which cancels its mux entry and timers.
+    this.queue?.stop()
+    const attributes = Object.freeze({
+      operation: 'request-many',
+      outcome: failed ? 'failure' : 'success',
+      source: 'core',
+    })
+    this.telemetry.counter('natsail.core.request.responses', this.responses, attributes)
+    this.telemetry.duration('natsail.core.request.duration', this.startedAt, attributes)
+    this.closedState.resolve()
+  }
+}
+
+/**
+ * Sends one scatter-gather request over the runtime's shared connection and yields decoded
+ * responses. The returned iterable is single-use: a second iteration throws
+ * `NatsRequestManyReuseError` instead of sending another request.
+ */
+export function requestMany<T>(
+  runtime: NatsRuntime,
+  options: CoreRequestManyOptions<T>
+): AsyncIterable<T> {
+  const timeoutMs = validateRequestSubjectAndTimeout(options)
+  if (!Number.isSafeInteger(options.maxResponses) || options.maxResponses < 1) {
+    throw new RangeError('NATS requestMany maxResponses must be a positive integer')
+  }
+  if (
+    options.stallMs !== undefined &&
+    (!Number.isSafeInteger(options.stallMs) || options.stallMs <= 0 || options.stallMs >= timeoutMs)
+  ) {
+    throw new RangeError('NATS requestMany stallMs must be a positive integer less than timeoutMs')
+  }
+  if (options.until !== undefined && typeof options.until !== 'function') {
+    throw new TypeError('NATS requestMany until must be a function')
+  }
+  validatePayloadDecoder(options, 'NATS request')
+
+  let iterated = false
+  return {
+    [Symbol.asyncIterator]() {
+      if (iterated) throw new NatsRequestManyReuseError()
+      iterated = true
+      return new RequestManyIterator(runtime, options, timeoutMs)
+    },
   }
 }
 
