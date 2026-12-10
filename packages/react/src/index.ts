@@ -139,6 +139,8 @@ interface ResolvedSession<T> {
   key: string
   contract?: string
   source: SessionSource<T>
+  /** The definition's `retain`, passed on to every acquire. */
+  retain?: false
   /** The provider default, when the hook runs inside a provider. */
   pauseWhenHidden: PauseWhenHidden | undefined
 }
@@ -690,6 +692,7 @@ function useResolvedSession<T>(
       key: registryDefinitionOrKey.key,
       contract: registryDefinitionOrKey.contract,
       source: registryDefinitionOrKey.source,
+      ...(registryDefinitionOrKey.retain === false ? { retain: false as const } : {}),
       pauseWhenHidden: context.pauseWhenHidden,
     }
   }
@@ -712,6 +715,7 @@ function useResolvedSession<T>(
       key: definitionKeyOrSource.key,
       contract: definitionKeyOrSource.contract,
       source: definitionKeyOrSource.source,
+      ...(definitionKeyOrSource.retain === false ? { retain: false as const } : {}),
       pauseWhenHidden: context?.pauseWhenHidden,
     }
   }
@@ -748,7 +752,7 @@ interface SelectionNotifications<T> {
 }
 
 function useSessionSelection<T, Selected>(
-  { registry, key, contract, source, pauseWhenHidden: providerPause }: ResolvedSession<T>,
+  { registry, key, contract, source, retain, pauseWhenHidden: providerPause }: ResolvedSession<T>,
   selector: (snapshot: SessionSnapshot<T>) => Selected,
   isEqual: (previous: Selected, next: Selected) => boolean = Object.is,
   {
@@ -765,7 +769,7 @@ function useSessionSelection<T, Selected>(
     pauseWhenHidden ? validPauseDelay(pauseWhenHidden.afterMs) : undefined
   )
   const paused = pausedByCaller || hidden
-  const handle = useSessionHandle(registry, key, contract, source, paused)
+  const handle = useSessionHandle(registry, key, contract, source, retain, paused)
   const selectorRef = useRef(selector)
   const isEqualRef = useRef(isEqual)
   const cacheRef = useRef<SelectionCache<T, Selected> | undefined>(undefined)
@@ -1078,6 +1082,7 @@ function useSessionHandle<T>(
   key: string,
   contract: string | undefined,
   source: SessionSource<T>,
+  retain: false | undefined,
   paused: boolean
 ): SessionHandle<T> | null {
   const sourceRef = useRef(source)
@@ -1090,14 +1095,19 @@ function useSessionHandle<T>(
       return
     }
     const handle = contract
-      ? registry.acquire({ key, contract, source: sourceRef.current })
+      ? registry.acquire({
+          key,
+          contract,
+          source: sourceRef.current,
+          ...(retain === false ? { retain } : {}),
+        })
       : registry.acquire(key, sourceRef.current)
     setActive({ registry, key, handle })
 
     return () => {
       void handle.release().catch(() => undefined)
     }
-  }, [contract, key, paused, registry])
+  }, [contract, key, paused, registry, retain])
 
   return !paused && active?.registry === registry && active.key === key ? active.handle : null
 }

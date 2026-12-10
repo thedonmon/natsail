@@ -247,9 +247,7 @@ RxJS can observe the same reducing definition. Initial history arrives as one st
 ```ts
 import { observeNatsJetStreamState } from '@natsail/rxjs'
 
-const conversation$ = observeNatsJetStreamState(sessions, conversationState, {
-  liveBatchMs: 16,
-})
+const conversation$ = observeNatsJetStreamState(sessions, conversationState)
 ```
 
 ### Effect

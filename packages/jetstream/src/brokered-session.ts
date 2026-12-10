@@ -2,10 +2,12 @@ import {
   NATS_RUNTIME_ADAPTER,
   type NatsConnection,
   type NatsRuntime,
+  type NatsRuntimeDiagnostic,
   type NatsRuntimeEvent,
 } from '@natsail/core'
 
 import type {
+  JetStreamDecodeFailurePolicy,
   JetStreamFeed,
   JetStreamFeedMessage,
   JetStreamSideSink,
@@ -43,6 +45,16 @@ export type BrokeredJetStreamSideAction<Side> =
   | { readonly restart: true }
   | { readonly reopen: true }
 
+/**
+ * How `listen` reads a side subject. `core` (the default) hands every message to `read`.
+ * `push-consumer` reads a broker's push consumer: flow control and stalled heartbeats are answered
+ * in order with the session's other messages, so the server paces to the session, and status
+ * messages never reach `read`.
+ */
+export interface BrokeredJetStreamSideOptions {
+  readonly kind?: 'core' | 'push-consumer'
+}
+
 /** Reads one side subject message. Return `undefined` to ignore it. */
 export type BrokeredJetStreamSideReader<Side> = (
   message: BrokeredJetStreamSideMessage
@@ -63,7 +75,11 @@ export interface BrokeredJetStreamOpenRequest<Side = never> {
    * publish there before it replies. The subscription belongs to this attempt and closes with it.
    * Throws a `TypeError` once `open` has settled.
    */
-  readonly listen: (subject: string, read: BrokeredJetStreamSideReader<Side>) => void
+  readonly listen: (
+    subject: string,
+    read: BrokeredJetStreamSideReader<Side>,
+    options?: BrokeredJetStreamSideOptions
+  ) => void
 }
 
 export interface BrokeredJetStreamCloseRequest {
@@ -86,7 +102,9 @@ export interface BrokeredJetStreamConsumer {
   readonly stream?: string
   /**
    * The consumer's name. When given, a delivery from any other consumer on the deliver subject
-   * fails the attempt, and the consumer is retired even if it delivered nothing.
+   * fails the attempt. Without it, the name of the first delivery is used. A broker that reuses
+   * both the deliver subject and the consumer name must return it, or a late delivery from the
+   * closed consumer cannot be told apart from the new one.
    */
   readonly consumer?: string
   /**
@@ -246,6 +264,12 @@ function streamMismatch(stream: string, expected: string): JetStreamResumeError 
 /** Consumers this lease left behind; a late delivery from one of them is ignored. */
 const RETIRED_CONSUMERS = 16
 
+/** A consumer an attempt closed, on the deliver subject it used. */
+interface RetiredConsumer {
+  readonly deliverSubject: string
+  readonly name: string
+}
+
 /** @internal A brokered transport that also closes the last consumer once its lease ends. */
 export interface BrokeredLeaseTransport extends JetStreamTransport {
   /** Closes the consumer of the last attempt. Runs once the lease has ended. */
@@ -261,13 +285,21 @@ export interface BrokeredLeaseTransport extends JetStreamTransport {
 export function brokeredJetStreamTransport(
   runtime: NatsRuntime,
   transport: BrokeredJetStreamTransport<unknown>,
-  /** The stream of the cursor the lease resumes after, if any. */
-  resumedStream?: string,
-  /** The broker session handle the lease resumes, if any. */
-  resumedHandle?: unknown
+  {
+    resumedStream,
+    resumedHandle,
+    decodeFailurePolicy = 'error',
+  }: {
+    /** The stream of the cursor the lease resumes after, if any. */
+    readonly resumedStream?: string | undefined
+    /** The broker session handle the lease resumes, if any. */
+    readonly resumedHandle?: unknown
+    /** `skip` ignores a side message whose reader throws, with a diagnostic. */
+    readonly decodeFailurePolicy?: JetStreamDecodeFailurePolicy | undefined
+  } = {}
 ): BrokeredLeaseTransport {
   const heartbeatMs = validateBrokeredJetStreamTransport(transport)
-  const retired: string[] = []
+  const retired: RetiredConsumer[] = []
   // The stream every delivery after a cursor must come from: the resumed cursor's stream, then
   // the stream of the newest delivery. It also names a reopened attempt's starting cursor.
   const lastStream: { value?: string } = resumedStream === undefined ? {} : { value: resumedStream }
@@ -328,7 +360,9 @@ export function brokeredJetStreamTransport(
       if (typeof start !== 'object') delete lastStream.value
       const connection = await runtime.connection()
       signal.throwIfAborted()
-      const sides = new SideSubjects(connection, side)
+      const sides = new SideSubjects(connection, side, decodeFailurePolicy, (diagnostic) =>
+        runtime[NATS_RUNTIME_ADAPTER].reportDiagnostic(diagnostic)
+      )
       const closeSides = () => sides.close()
       signal.addEventListener('abort', closeSides, { once: true })
       let consumer: BrokeredJetStreamConsumer
@@ -423,20 +457,35 @@ class SideSubjects {
   private accepting = true
   private closed = false
 
+  /** Flow control subjects already waiting in the queue, so none is queued twice. */
+  private readonly flowControl = new Set<string>()
+
   constructor(
     private readonly connection: NatsConnection,
-    private readonly sink: JetStreamSideSink | undefined
+    private readonly sink: JetStreamSideSink | undefined,
+    private readonly decodeFailurePolicy: JetStreamDecodeFailurePolicy,
+    private readonly report: (diagnostic: NatsRuntimeDiagnostic) => void
   ) {}
 
-  readonly listen = (subject: string, read: BrokeredJetStreamSideReader<unknown>): void => {
+  readonly listen = (
+    subject: string,
+    read: BrokeredJetStreamSideReader<unknown>,
+    options?: BrokeredJetStreamSideOptions
+  ): void => {
     if (!this.accepting) {
       throw new TypeError(
         'A brokered JetStream side subject must be listened to before open settles'
       )
     }
-    if (typeof subject !== 'string' || !/^\S+$/.test(subject) || typeof read !== 'function') {
+    const kind = options?.kind ?? 'core'
+    if (
+      typeof subject !== 'string' ||
+      !/^\S+$/.test(subject) ||
+      typeof read !== 'function' ||
+      (kind !== 'core' && kind !== 'push-consumer')
+    ) {
       this.misuse ??= new TypeError(
-        'A brokered JetStream listen needs a subject and a read function'
+        "A brokered JetStream listen needs a subject, a read function, and a kind of 'core' or 'push-consumer'"
       )
       throw this.misuse
     }
@@ -448,6 +497,8 @@ class SideSubjects {
           this.fail(
             new BrokeredJetStreamError('subscription-closed', error.message, { cause: error })
           )
+        } else if (kind === 'push-consumer' && (message.headers?.code ?? 0) > 0) {
+          this.receiveStatus(message, message.headers!)
         } else {
           this.receive(subject, read, message)
         }
@@ -485,6 +536,24 @@ class SideSubjects {
     })
   }
 
+  /** A side push consumer's status: flow control and stalled heartbeats wait their turn. */
+  private receiveStatus(message: CoreMsg, headers: NonNullable<CoreMsg['headers']>): void {
+    if (headers.code !== 100) return
+    const description = headers.description.toLowerCase()
+    const reply =
+      description === 'flowcontrol request'
+        ? message.reply
+        : description === 'idle heartbeat'
+          ? headers.get('Nats-Consumer-Stalled')
+          : undefined
+    if (!reply || this.flowControl.has(reply)) return
+    this.flowControl.add(reply)
+    this.enqueue(() => {
+      this.flowControl.delete(reply)
+      if (!this.closed) this.connection.publish(reply)
+    })
+  }
+
   private enqueue(step: FeedStep): void {
     if (this.deliver) this.deliver(step)
     else this.steps.push(step)
@@ -504,12 +573,20 @@ class SideSubjects {
         ...(message.headers ? { headers: message.headers } : {}),
       })
     } catch (cause) {
+      const error = new Error(`The brokered JetStream reader for ${subject} failed`, { cause })
+      if (this.decodeFailurePolicy === 'skip') {
+        this.report({
+          source: 'jetstream',
+          code: 'decode-skipped',
+          level: 'warning',
+          message: error.message,
+          error,
+          details: { subject: message.subject },
+        })
+        return
+      }
       // Like a payload the codec rejects, a message the reader cannot read is terminal.
-      this.fail(
-        terminalRecoveryError(
-          new Error(`The brokered JetStream reader for ${subject} failed`, { cause })
-        )
-      )
+      this.fail(terminalRecoveryError(error))
       return
     }
     if (action === undefined) return
@@ -570,6 +647,7 @@ class BrokeredFeed implements JetStreamFeed {
   private readonly consumerStream: string | undefined
   private consumerName: string | undefined
   /** Flow control subjects waiting in `queue` for a reply. */
+  private readonly reportedRetired = new Set<string>()
   private readonly flowControl = new Set<string>()
   private lastDelivery = 0
   private lastActivity = Date.now()
@@ -577,11 +655,11 @@ class BrokeredFeed implements JetStreamFeed {
   private released = false
 
   constructor(
-    runtime: NatsRuntime,
+    private readonly runtime: NatsRuntime,
     private readonly connection: NatsConnection,
     consumer: BrokeredJetStreamConsumer,
     heartbeatMs: number,
-    private readonly retired: string[],
+    private readonly retired: RetiredConsumer[],
     private readonly lastStream: { value?: string },
     private readonly sides: SideSubjects,
     /** Hands the consumer to the lease, which closes it once it knows what follows. */
@@ -594,7 +672,9 @@ class BrokeredFeed implements JetStreamFeed {
     this.stream = consumer.stream ?? lastStream.value
     // A broker may reuse a consumer name; the one it names now is not retired.
     if (consumer.consumer !== undefined) {
-      const index = retired.indexOf(consumer.consumer)
+      const index = retired.findIndex(
+        (entry) => entry.deliverSubject === this.deliverSubject && entry.name === consumer.consumer
+      )
       if (index >= 0) retired.splice(index, 1)
     }
     this.stopped = new Promise((resolve) => (this.stop = resolve))
@@ -654,7 +734,7 @@ class BrokeredFeed implements JetStreamFeed {
     this.released = true
     // A late delivery from this consumer can still reach a reused deliver subject.
     if (this.consumerName !== undefined) {
-      this.retired.push(this.consumerName)
+      this.retired.push({ deliverSubject: this.deliverSubject, name: this.consumerName })
       if (this.retired.length > RETIRED_CONSUMERS) this.retired.shift()
     }
     this.closeConsumer()
@@ -732,7 +812,15 @@ class BrokeredFeed implements JetStreamFeed {
     const info = parseJetStreamAckSubject(message.reply ?? '')
     // Not a consumer delivery.
     if (!info) return
-    if (this.retired.includes(info.consumer)) return
+    // Only a reused deliver subject can carry a late delivery from a consumer already closed.
+    if (
+      this.retired.some(
+        (entry) => entry.deliverSubject === this.deliverSubject && entry.name === info.consumer
+      )
+    ) {
+      this.reportRetired(info.consumer)
+      return
+    }
     if (this.consumerName === undefined) {
       this.consumerName = info.consumer
     } else if (info.consumer !== this.consumerName) {
@@ -787,6 +875,19 @@ class BrokeredFeed implements JetStreamFeed {
         streamSequence: info.streamSequence,
         pending: info.pending,
       },
+    })
+  }
+
+  /** Reports, once per consumer and attempt, deliveries dropped from a closed consumer. */
+  private reportRetired(consumer: string): void {
+    if (this.reportedRetired.has(consumer)) return
+    this.reportedRetired.add(consumer)
+    this.runtime[NATS_RUNTIME_ADAPTER].reportDiagnostic({
+      source: 'jetstream',
+      code: 'brokered-retired-delivery',
+      level: 'warning',
+      message: `Ignoring deliveries from closed consumer ${consumer} on a reused deliver subject; a broker that reuses consumer names there must return consumer from open`,
+      details: { consumer },
     })
   }
 

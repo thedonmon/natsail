@@ -163,8 +163,7 @@ describe('JetStream KV state sessions', () => {
     const lease = createKvSessionSource(runtime, {
       bucket,
       codec,
-      liveBatchMs: 40,
-      batchPolicy: { maxItems: 50 },
+      batchPolicy: { maxItems: 50, maxWaitMs: 40 },
     })(async (snapshot) => {
       snapshots.push(snapshot)
       frozenAtPublish.push(new Map(snapshot.entries))
@@ -224,8 +223,7 @@ describe('JetStream KV state sessions', () => {
     const lease = createKvSessionSource(runtime, {
       bucket,
       codec,
-      batchPolicy: { maxItems: 2 },
-      liveBatchMs: 60_000,
+      batchPolicy: { maxItems: 2, maxWaitMs: 60_000 },
       workBudget,
     })(async (snapshot) => {
       snapshots.push(snapshot)
@@ -858,9 +856,9 @@ describe('JetStream KV state sessions', () => {
       ['overlapping literal and wildcard keys', { keys: ['room1.a', 'room1.*'] }],
       ['missing codec', { codec: undefined as unknown as NatsPayloadCodec<string> }],
       ['incomplete codec', { codec: { encode: () => new Uint8Array() } as unknown as NatsPayloadCodec<string> }],
-      ['zero liveBatchMs', { liveBatchMs: 0 }],
-      ['negative liveBatchMs', { liveBatchMs: -1 }],
-      ['NaN liveBatchMs', { liveBatchMs: Number.NaN }],
+      ['zero maxWaitMs', { batchPolicy: { maxWaitMs: 0 } }],
+      ['negative maxWaitMs', { batchPolicy: { maxWaitMs: -1 } }],
+      ['NaN maxWaitMs', { batchPolicy: { maxWaitMs: Number.NaN } }],
       ['empty scope', { scope: '' }],
     ] as const)('rejects %s synchronously', (_label, patch) => {
       const options = {
@@ -876,7 +874,7 @@ describe('JetStream KV state sessions', () => {
       ['bucket', { bucket: 'bucket_b' }],
       ['keys', { keys: 'other.>' }],
       ['scope', { scope: 'v2' }],
-      ['liveBatchMs', { liveBatchMs: 5 }],
+      ['batchPolicy', { batchPolicy: { maxWaitMs: 5 } }],
     ] as const)('rejects SessionRegistry contract mismatch when %s differs', async (_label, patch) => {
       const { bucket, runtime: activeRuntime } = await kvFixture()
       const registry = createSessionRegistry()
@@ -887,7 +885,6 @@ describe('JetStream KV state sessions', () => {
           bucket,
           keys: 'room1.>',
           scope: 'v1',
-          liveBatchMs: 16,
           codec: natsCodecs.text,
         })
       )
@@ -898,8 +895,7 @@ describe('JetStream KV state sessions', () => {
             bucket,
             keys: 'room1.>',
             scope: 'v1',
-            liveBatchMs: 16,
-            codec: natsCodecs.text,
+              codec: natsCodecs.text,
             ...patch,
           })
         )

@@ -69,7 +69,7 @@ async function reduceAll(delivery: 'replay' | 'live', idleEventsReader: boolean)
         filter: 'events.>',
         start: 'all',
         codec: natsCodecs.text,
-        ...(delivery === 'live' ? { batchPolicy: { maxItems: 1 }, liveBatchMs: 0 } : {}),
+        ...(delivery === 'live' ? { batchPolicy: { maxItems: 1 } } : {}),
       },
       { scope: 'count:v1', initial: () => 0, reduce: (count) => count + 1 }
     )

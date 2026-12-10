@@ -168,8 +168,8 @@ describe('reducing JetStream batch barriers', () => {
         filter: 'events.>',
         start: 'all',
         codec: natsCodecs.text,
-        batchPolicy: { maxBytes: 3, sizeOf: () => 2 },
-        liveBatchMs: 0,
+        // A long time bound, so only the byte bound flushes.
+        batchPolicy: { maxBytes: 3, sizeOf: () => 2, maxWaitMs: 60_000 },
       },
       {
         scope: 'numbers:v1',

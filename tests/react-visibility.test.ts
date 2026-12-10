@@ -266,3 +266,44 @@ it('resumes a remounted panel from its kept value, never from an empty state', a
   expect(shown.slice(shownBeforeResume)).not.toContain('')
   await view.unmount()
 })
+
+it('passes a definition’s retain: false to the registry, so nothing is kept on unmount', async () => {
+  const leases: Array<{ accept(text: string): Promise<void>; ready(): void }> = []
+  let seq = 0
+  const chat = defineSession({
+    key: 'chat',
+    contract: 'chat:v1',
+    retain: false,
+    source: createResumableReducingSessionSource<{ seq: number; text: string }, string[], number>(
+      (accept) => {
+        let ready!: () => void
+        leases.push({ accept: (text) => accept({ seq: ++seq, text }), ready: () => ready() })
+        return {
+          ready: new Promise<void>((resolve) => (ready = resolve)),
+          closed: new Promise<void>(() => undefined),
+          close: async () => undefined,
+        }
+      },
+      {
+        initial: () => [],
+        reduce: (state, message) => [...state, message.text],
+        cursor: (message) => message.seq,
+        cursorLost: () => false,
+      }
+    ),
+  })
+  function Panel() {
+    const snapshot = useNatsSession(chat, { notifications: 'immediate' })
+    return createElement('output', null, snapshot.value?.data.join(',') ?? '')
+  }
+  const view = await renderInProvider(createElement(Panel), {
+    sessions: createSessionRegistry({ retain: {} }),
+  })
+  await act(async () => leases.at(-1)!.ready())
+  await act(async () => void (await leases.at(-1)!.accept('one')))
+  expect(view.container.textContent).toBe('one')
+
+  await view.render(createElement(Fragment))
+  expect(view.sessions.inspect().checkpoints).toEqual([])
+  await view.unmount()
+})

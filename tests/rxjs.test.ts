@@ -12,6 +12,7 @@ import {
   batchWithPolicy,
   observeNatsCoreSubscription,
   observeNatsJetStreamReducer,
+  observeNatsJetStreamReplayProgress,
   observeNatsJetStreamState,
   observeNatsRuntimeEvents,
   observeNatsRuntimeStatus,
@@ -248,7 +249,7 @@ describe('RxJS session adapter', () => {
     })
     const states: Array<JetStreamStateSnapshot<string[]>> = []
     let completions = 0
-    observeNatsJetStreamState(registry, definition, { liveBatchMs: 0 }).subscribe({
+    observeNatsJetStreamState(registry, definition, { batchPolicy: { maxItems: 1 } }).subscribe({
       next: (state) => states.push(state),
       complete: () => {
         completions += 1
@@ -278,6 +279,46 @@ describe('RxJS session adapter', () => {
     await registry.close()
   })
 
+  it('keeps replay progress out of the state stream and emits it on its own', async () => {
+    const registry = createSessionRegistry()
+    const controlled = controllableSource<JetStreamStateSnapshot<string[]>>()
+    const definition = defineSession({
+      key: 'conversation:rxjs-progress',
+      contract: 'conversation:v1',
+      source: controlled.source,
+    })
+    const states: string[] = []
+    const progress: Array<string | undefined> = []
+    observeNatsJetStreamState(registry, definition, { batchPolicy: { maxItems: 1 } }).subscribe(
+      (state) => states.push(state.phase)
+    )
+    observeNatsJetStreamReplayProgress(registry, definition).subscribe((value) =>
+      progress.push(value && `${value.delivered}/${value.remaining}`)
+    )
+    await Promise.resolve()
+
+    const empty: string[] = []
+    const replaying = (delivered: number, remaining?: number) => ({
+      phase: 'replaying' as const,
+      data: empty,
+      restarts: 0,
+      replay: { delivered, ...(remaining === undefined ? {} : { remaining }) },
+    })
+    await controlled.deliver(replaying(0))
+    await controlled.deliver(replaying(4, 6))
+    await controlled.deliver(replaying(8, 2))
+    await controlled.deliver({
+      phase: 'live',
+      data: ['done'],
+      restarts: 0,
+      replay: { delivered: 10, remaining: 0 },
+    })
+
+    expect(states).toEqual(['replaying', 'live'])
+    expect(progress).toEqual([undefined, '4/6', '8/2', undefined])
+    await registry.close()
+  })
+
   it('emits hydration immediately and coalesces cumulative live state to one render window', async () => {
     vi.useFakeTimers()
     try {
@@ -290,7 +331,7 @@ describe('RxJS session adapter', () => {
       })
       const states: Array<JetStreamStateSnapshot<number>> = []
       let completions = 0
-      observeNatsJetStreamState(registry, definition, { liveBatchMs: 16 }).subscribe({
+      observeNatsJetStreamState(registry, definition).subscribe({
         next: (state) => states.push(state),
         complete: () => {
           completions += 1
@@ -360,9 +401,7 @@ describe('RxJS session adapter', () => {
         source: controlled.source,
       })
       const states: Array<{ phase: string; data: number }> = []
-      const subscription = observeNatsJetStreamState(registry, definition, {
-        liveBatchMs: 16,
-      }).subscribe((state) => states.push({ phase: state.phase, data: state.data }))
+      const subscription = observeNatsJetStreamState(registry, definition).subscribe((state) => states.push({ phase: state.phase, data: state.data }))
       await Promise.resolve()
 
       await controlled.deliver({
@@ -416,9 +455,7 @@ describe('RxJS session adapter', () => {
         source: controlled.source,
       })
       const rendered: number[] = []
-      const subscription = observeNatsJetStreamState(registry, definition, {
-        liveBatchMs: 16,
-      }).subscribe((state) => rendered.push(state.data))
+      const subscription = observeNatsJetStreamState(registry, definition).subscribe((state) => rendered.push(state.data))
       await Promise.resolve()
 
       await controlled.deliver({
@@ -493,7 +530,7 @@ describe('RxJS session adapter', () => {
       })
       const states: number[] = []
       let failure: unknown
-      observeNatsJetStreamState(registry, definition, { liveBatchMs: 16 }).subscribe({
+      observeNatsJetStreamState(registry, definition).subscribe({
         next: (state) => states.push(state.data),
         error: (error) => (failure = error),
       })
@@ -530,12 +567,12 @@ describe('RxJS session adapter', () => {
       source: controlled.source,
     })
 
-    expect(() => observeNatsJetStreamState(registry, definition, { liveBatchMs: -1 })).toThrow(
-      'liveBatchMs'
-    )
     expect(() =>
-      observeNatsJetStreamState(registry, definition, { liveBatchMs: Number.NaN })
-    ).toThrow('liveBatchMs')
+      observeNatsJetStreamState(registry, definition, { batchPolicy: { maxWaitMs: -1 } })
+    ).toThrow('maxWaitMs')
+    expect(() =>
+      observeNatsJetStreamState(registry, definition, { batchPolicy: { maxWaitMs: Number.NaN } })
+    ).toThrow('maxWaitMs')
   })
 
   it('converts runtime events to a cancellable Observable and distinct status stream', async () => {
