@@ -27,6 +27,8 @@ function deferred<T = void>() {
   return { promise, resolve, reject }
 }
 
+// nats.js exposes no public view of its request mux, and a released entry has no observable
+// effect besides this map shrinking, so the leak checks read it directly.
 function muxReqCount(connection: NatsConnection): number {
   return (
     connection as unknown as { protocol: { muxSubscriptions: { reqs: Map<string, unknown> } } }
@@ -618,66 +620,41 @@ describe('Core NATS request and requestMany', () => {
         })()
       ).rejects.toBeInstanceOf(NatsRuntimeRequestAbortedError)
 
-      expect(telemetryEvents).toContainEqual(
-        expect.objectContaining({
-          type: 'counter',
-          name: 'natsail.core.request.responses',
-          value: 2,
-          attributes: { operation: 'request-many', outcome: 'success', source: 'core' },
-        })
-      )
-      expect(telemetryEvents).toContainEqual(
-        expect.objectContaining({
-          type: 'counter',
-          name: 'natsail.core.request.responses',
-          value: 1,
-          attributes: { operation: 'request-many', outcome: 'failure', source: 'core' },
-        })
-      )
-      expect(telemetryEvents).toContainEqual(
-        expect.objectContaining({
-          type: 'duration',
-          name: 'natsail.core.request.duration',
-          attributes: { operation: 'request-many', outcome: 'success', source: 'core' },
-        })
-      )
-      expect(telemetryEvents).toContainEqual(
-        expect.objectContaining({
-          type: 'duration',
-          name: 'natsail.core.request.duration',
-          attributes: { operation: 'request-many', outcome: 'failure', source: 'core' },
-        })
-      )
-      expect(telemetryEvents).toContainEqual(
-        expect.objectContaining({
-          type: 'counter',
-          name: 'natsail.runtime.resource.operations',
-          value: 1,
-          attributes: { action: 'allocated', resource: 'managed', source: 'runtime' },
-        })
-      )
-      expect(telemetryEvents).toContainEqual(
-        expect.objectContaining({
-          type: 'counter',
-          name: 'natsail.runtime.resource.operations',
-          value: 1,
-          attributes: { action: 'released', resource: 'managed', source: 'runtime' },
-        })
-      )
-      expect(telemetryEvents).toContainEqual(
-        expect.objectContaining({
-          type: 'gauge',
-          name: 'natsail.runtime.resources.active',
-          value: 1,
-        })
-      )
-      expect(telemetryEvents).toContainEqual(
-        expect.objectContaining({
-          type: 'gauge',
-          name: 'natsail.runtime.resources.active',
-          value: 0,
-        })
-      )
+      // Exact sequences, so a double emission from finish() or the resource lifecycle fails.
+      const success = { operation: 'request-many', outcome: 'success', source: 'core' }
+      const failure = { operation: 'request-many', outcome: 'failure', source: 'core' }
+      const named = (name: string) => telemetryEvents.filter((event) => event.name === name)
+      const valueOf = (event: NatsailTelemetryEvent) => ('value' in event ? event.value : undefined)
+      expect(
+        named('natsail.core.request.responses').map((event) => ({
+          type: event.type,
+          value: valueOf(event),
+          attributes: event.attributes,
+        }))
+      ).toEqual([
+        { type: 'counter', value: 2, attributes: success },
+        { type: 'counter', value: 1, attributes: failure },
+      ])
+      expect(
+        named('natsail.core.request.duration').map(({ type, attributes }) => ({ type, attributes }))
+      ).toEqual([
+        { type: 'duration', attributes: success },
+        { type: 'duration', attributes: failure },
+      ])
+      expect(
+        named('natsail.runtime.resource.operations').map((event) => [
+          valueOf(event),
+          event.attributes?.action,
+        ])
+      ).toEqual([
+        [1, 'allocated'],
+        [1, 'released'],
+        [1, 'allocated'],
+        [1, 'released'],
+      ])
+      expect(named('natsail.runtime.resources.active').map(valueOf)).toEqual([
+        1, 0, 1, 0,
+      ])
       expect(JSON.stringify(telemetryEvents)).not.toContain('secret.scatter.subject')
       for (const sub of subs) sub.unsubscribe()
     })
@@ -851,6 +828,92 @@ describe('Core NATS request and requestMany', () => {
       expect(performance.now() - started).toBeLessThan(1_000)
       expect(runtime.inspect().activeResources).toBe(0)
       expect(muxReqCount(connection)).toBe(0)
+      sub.unsubscribe()
+    })
+
+    it('sends no request when return() runs while the connection is still opening', async () => {
+      const connection = await connectToTestNats()
+      const peer = await connectToTestNats()
+      const connectGate = deferred()
+      const connectStarted = deferred()
+      const runtime = createNatsRuntime({
+        connect: async () => {
+          connectStarted.resolve()
+          await connectGate.promise
+          return connection
+        },
+      })
+      closeAfterTest.push(
+        () => runtime.close(),
+        () => peer.close()
+      )
+
+      const subject = uniqueSubject('core.request-many.return-connecting')
+      let requests = 0
+      const sub = peer.subscribe(subject, {
+        callback: (err, message) => {
+          if (err) return
+          requests += 1
+          message.respond('late')
+        },
+      })
+      await peer.flush()
+
+      const iterator = requestMany(runtime, {
+        subject,
+        codec: natsCodecs.text,
+        maxResponses: 5,
+        timeoutMs: 2_000,
+      })[Symbol.asyncIterator]()
+      const pending = iterator.next()
+      await connectStarted.promise
+      await expect(iterator.return!()).resolves.toEqual({ done: true, value: undefined })
+
+      connectGate.resolve()
+      await expect(pending).resolves.toEqual({ done: true, value: undefined })
+      // Round-trip both connections so a request sent after return() would have arrived.
+      await connection.flush()
+      await peer.flush()
+      expect(requests).toBe(0)
+      expect(runtime.inspect().activeResources).toBe(0)
+      sub.unsubscribe()
+    })
+
+    it('delivers no value and skips until when return() runs during an async decode', async () => {
+      const { peer, runtime } = await setupRuntimeAndPeer()
+      const subject = uniqueSubject('core.request-many.return-decoding')
+      const sub = peer.subscribe(subject, {
+        callback: (err, message) => {
+          if (!err) message.respond('a')
+        },
+      })
+      await peer.flush()
+
+      const decodeStarted = deferred()
+      const decodeGate = deferred()
+      const untilCalls: string[] = []
+      const iterator = requestMany(runtime, {
+        subject,
+        maxResponses: 5,
+        timeoutMs: 2_000,
+        decode: async (message) => {
+          decodeStarted.resolve()
+          await decodeGate.promise
+          return natsCodecs.text.decode(message.data)
+        },
+        until: (value) => {
+          untilCalls.push(value)
+          return false
+        },
+      })[Symbol.asyncIterator]()
+      const pending = iterator.next()
+      await decodeStarted.promise
+      await expect(iterator.return!()).resolves.toEqual({ done: true, value: undefined })
+
+      decodeGate.resolve()
+      await expect(pending).resolves.toEqual({ done: true, value: undefined })
+      expect(untilCalls).toEqual([])
+      expect(runtime.inspect().activeResources).toBe(0)
       sub.unsubscribe()
     })
 
