@@ -1462,8 +1462,8 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease, JetStreamProcess
         const managed = this.controller.inspect()
         if (managed.state !== undefined) this.consumerState = managed.state
         this.consumer = await client.consumers.get(this.options.stream, this.options.consumer.name)
+        // A consumer replaced after reconcile is not ours, so the reconciled instance stays recorded.
         consumerInfo = await this.consumer.info()
-        this.consumerCreated = consumerInfo.created
       } finally {
         release()
       }
@@ -1731,17 +1731,17 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease, JetStreamProcess
   }
 
   /**
-   * Deletes the consumer instance created at `created`, by default the one this attempt
-   * opened. Another controller can replace it under the same durable name, with the same
-   * ownership marker, while this lease is open; that replacement is kept.
+   * Deletes the consumer instance this attempt reconciled. Another controller can replace it
+   * under the same durable name, with the same ownership marker, while this lease is open;
+   * that replacement is kept.
    */
-  async deleteOwnedConsumer(created = this.consumerCreated): Promise<void> {
+  async deleteOwnedConsumer(): Promise<void> {
     if (this.options.consumer.mode !== 'owned' || this.ownedConsumerDeleted) {
       return
     }
     // An attempt that never reconciled a consumer has nothing of its own to delete.
-    if (created === undefined) return
-    await this.controller.deleteInstance(created)
+    if (this.consumerCreated === undefined) return
+    await this.controller.deleteInstance(this.consumerCreated)
     this.ownedConsumerDeleted = true
   }
 
@@ -1997,8 +1997,11 @@ class RecoveringJetStreamProcessor<T>
 {
   private readonly initialInspection: JetStreamProcessorReconciliationInspection
   private resetBoundary: number | undefined
-  /** The consumer the latest attempt that reconciled one opened, kept across failed attempts. */
-  private openedCreated: string | undefined
+  /**
+   * The latest attempt that reconciled a consumer. It deletes that consumer with its own
+   * controller, whose JetStream API stays usable while the runtime shuts down.
+   */
+  private owner: JetStreamProcessor<T> | undefined
   private readonly unregisterReset: () => void
 
   constructor(
@@ -2051,7 +2054,7 @@ class RecoveringJetStreamProcessor<T>
   }
 
   protected openAttempt(): JetStreamProcessor<T> {
-    this.openedCreated = this.retained?.openedConsumerCreated() ?? this.openedCreated
+    if (this.retained?.openedConsumerCreated() !== undefined) this.owner = this.retained
     const resumeAfter = this.resetBoundary ?? this.retained?.recoveryResumeAfter()
     this.resetBoundary = undefined
     return new JetStreamProcessor(this.runtime, this.options, this.handler, false, resumeAfter)
@@ -2061,9 +2064,9 @@ class RecoveringJetStreamProcessor<T>
     this.unregisterReset()
     if (this.options.consumer.mode !== 'owned' || this.abandoned) return failure
     try {
-      await this.retained?.deleteOwnedConsumer(
-        this.retained.openedConsumerCreated() ?? this.openedCreated
-      )
+      const owner =
+        this.retained?.openedConsumerCreated() === undefined ? this.owner : this.retained
+      await owner?.deleteOwnedConsumer()
       return failure
     } catch (cleanupError) {
       return combineOperationFailures(failure, cleanupError)
