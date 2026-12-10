@@ -291,6 +291,103 @@ describe('JetStream KV state sessions', () => {
       .toEqual({ b: 'b4' })
   })
 
+  it('rebuilds after a retention gap even when the gap lands on the last recovery attempt', async () => {
+    const { kv, bucket, manager, stream, runtime, streamConsumers } = await kvFixture()
+    const codec = natsCodecs.text
+    await kv.put('a', 'a1')
+    await kv.put('b', 'b1')
+
+    const snapshots: KvSessionSnapshot<string>[] = []
+    const lease = createKvSessionSource(runtime, {
+      bucket,
+      codec,
+      recovery: { maxAttempts: 2, delayMs: 500 },
+    })(async (snapshot) => {
+      snapshots.push(snapshot)
+    })
+    cleanups.unshift(() => lease.close().catch(() => undefined))
+    await lease.ready
+
+    // Losing the consumer uses the first retry. While it waits, retention drops the cursor.
+    for (const name of await streamConsumers()) await manager.consumers.delete(stream, name)
+    await expect.poll(() => lease.inspect().phase, { timeout: 5_000 }).toBe('reconnecting')
+    for (let revision = 2; revision <= 4; revision += 1) {
+      await kv.put('a', `a${revision}`)
+      await kv.put('b', `b${revision}`)
+    }
+
+    await expect
+      .poll(() => snapshots.at(-1) && Object.fromEntries(snapshots.at(-1)!.entries), {
+        timeout: 5_000,
+      })
+      .toEqual({ a: 'a4', b: 'b4' })
+    expect(snapshots.at(-1)?.phase).toBe('live')
+    expect(lease.inspect().phase).toBe('live')
+  })
+
+  it('does not publish live when the session closes while catch-up waits to publish', async () => {
+    const { kv, bucket, runtime } = await kvFixture()
+    await kv.put('a', '1')
+
+    const replaying = gate()
+    const phases: string[] = []
+    const lease = createKvSessionSource(runtime, { bucket, codec: natsCodecs.text })(
+      async (snapshot) => {
+        phases.push(snapshot.phase)
+        if (snapshot.phase === 'replaying') await replaying.opened
+      }
+    )
+    cleanups.unshift(() => lease.close().catch(() => undefined))
+
+    // Replay has caught up, but the replaying snapshot is still being accepted.
+    await expect.poll(() => lease.inspect().phase).toBe('live')
+    await lease.close()
+    replaying.open()
+    await lease.caughtUp.catch(() => undefined)
+    await macrotask()
+
+    expect(phases).toEqual(['replaying'])
+  })
+
+  it('does not publish live when a rebuilt session fails while catch-up waits to publish', async () => {
+    const { kv, bucket, manager, stream, runtime, streamConsumers } = await kvFixture()
+    const codec = natsCodecs.json<string>()
+    await kv.put('a', codec.encode('a1'))
+    await kv.put('b', codec.encode('b1'))
+
+    const reconnecting = gate()
+    let holdReconnecting = false
+    const phases: string[] = []
+    const lease = createKvSessionSource(runtime, { bucket, codec, recovery: { delayMs: 500 } })(
+      async (snapshot) => {
+        phases.push(snapshot.phase)
+        if (holdReconnecting && snapshot.phase === 'reconnecting') await reconnecting.opened
+      }
+    )
+    cleanups.unshift(() => lease.close().catch(() => undefined))
+    await lease.ready
+
+    // The reconnecting snapshot stays unaccepted, so the rebuilt attempt's catch-up waits on it.
+    holdReconnecting = true
+    for (const name of await streamConsumers()) await manager.consumers.delete(stream, name)
+    await expect.poll(() => lease.inspect().phase, { timeout: 5_000 }).toBe('reconnecting')
+    for (let revision = 2; revision <= 4; revision += 1) {
+      await kv.put('a', codec.encode(`a${revision}`))
+      await kv.put('b', codec.encode(`b${revision}`))
+    }
+    await expect.poll(() => lease.inspect().restarts, { timeout: 5_000 }).toBe(2)
+    await expect.poll(() => lease.inspect().phase, { timeout: 5_000 }).toBe('live')
+
+    // A malformed value then fails the rebuilt attempt terminally.
+    await kv.put('a', 'not json')
+    await expect(lease.closed).rejects.toBeInstanceOf(JetStreamDecodeError)
+    reconnecting.open()
+    await lease.caughtUp.catch(() => undefined)
+    await macrotask()
+
+    expect(phases).toEqual(['replaying', 'live', 'reconnecting'])
+  })
+
   it('replays last-per-subject again when an attempt fails before any batch commits', async () => {
     const { kv, bucket } = await kvFixture({ history: 5 })
     for (let revision = 1; revision <= 3; revision += 1) {
