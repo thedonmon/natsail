@@ -39,14 +39,20 @@ export class NatsSubjectTemplateError extends Error {
   }
 }
 
-type SubjectTokens<Template extends string> = Template extends `${infer Head}.${infer Rest}`
-  ? [Head, ...SubjectTokens<Rest>]
-  : [Template]
+// Tail-recursive with accumulators so long templates stay under TypeScript's recursion limit.
+type SubjectTokens<
+  Template extends string,
+  Tokens extends string[] = [],
+> = Template extends `${infer Head}.${infer Rest}`
+  ? SubjectTokens<Rest, [...Tokens, Head]>
+  : [...Tokens, Template]
 
-type SubjectParamList<Template extends string> =
-  Template extends `${string}{${infer Param}}${infer Rest}`
-    ? [Param, ...SubjectParamList<Rest>]
-    : []
+type SubjectParamList<
+  Template extends string,
+  Params extends string[] = [],
+> = Template extends `${string}{${infer Param}}${infer Rest}`
+  ? SubjectParamList<Rest, [...Params, Param]>
+  : Params
 
 type SubjectParamNames<Template extends string> = SubjectParamList<Template>[number]
 
@@ -58,6 +64,26 @@ type IsPartialParamToken<Token extends string> = Token extends `${string}${'{' |
     : true
   : false
 
+// Token checks walk the tuple one element at a time: indexing with [number] would collapse to
+// `string` as soon as one interpolated segment is `string`, hiding the literal tokens.
+type HasPartialParamToken<Tokens extends string[]> = Tokens extends [
+  infer Head extends string,
+  ...infer Rest extends string[],
+]
+  ? IsPartialParamToken<Head> extends true
+    ? true
+    : HasPartialParamToken<Rest>
+  : false
+
+type HasWildcardToken<Tokens extends string[]> = Tokens extends [
+  infer Head extends string,
+  ...infer Rest extends string[],
+]
+  ? Head extends '*' | '>'
+    ? true
+    : HasWildcardToken<Rest>
+  : false
+
 type HasDuplicate<Names extends readonly string[]> = Names extends [
   infer Head,
   ...infer Rest extends string[],
@@ -67,11 +93,7 @@ type HasDuplicate<Names extends readonly string[]> = Names extends [
     : HasDuplicate<Rest>
   : false
 
-type HasLiteralWildcard<Template extends string> = [
-  Extract<SubjectTokens<Template>[number], '*' | '>'>,
-] extends [never]
-  ? false
-  : true
+type HasLiteralWildcard<Template extends string> = HasWildcardToken<SubjectTokens<Template>>
 
 interface SubjectTemplateTypeError<Message extends string> {
   readonly 'NATS subject template error': Message
@@ -83,7 +105,7 @@ interface SubjectTemplateTypeError<Message extends string> {
  */
 type SubjectTemplateCheck<Template extends string> = string extends Template
   ? SubjectTemplateTypeError<'template must be a string literal type'>
-  : true extends IsPartialParamToken<SubjectTokens<Template>[number]>
+  : HasPartialParamToken<SubjectTokens<Template>> extends true
     ? SubjectTemplateTypeError<'parameters must be whole {name} tokens'>
     : HasDuplicate<SubjectParamList<Template>> extends true
       ? SubjectTemplateTypeError<'parameter names must be unique'>

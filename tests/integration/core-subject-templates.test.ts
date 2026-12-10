@@ -335,7 +335,14 @@ describe('Core NATS subject templates', () => {
     const _prefixed: string = defineSubject(`${prefix}.room.{roomId}`, natsCodecs.text).subject({
       roomId: 'general',
     })
+    // Long templates must not hit TypeScript's recursion limit (TS2589).
+    const deep = defineSubject(
+      'a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.r.s.t.u.v.w.x.y.z.a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.r.s.t.u.v.w.x.y.z.{id}',
+      natsCodecs.text
+    )
+    const _deep: string = deep.subject({ id: 'x' })
     void [_concrete, _pub, _subStar, _subTail, _zeroPub, _literalSub, _literalOnlySub, _prefixed]
+    void _deep
 
     const typeChecks = () => {
       // @ts-expect-error missing roomId
@@ -377,6 +384,12 @@ describe('Core NATS subject templates', () => {
 
       // @ts-expect-error a literal '*' template has no concrete subject, even with no parameters
       literalOnly.subject({})
+
+      // @ts-expect-error an interpolated segment must not hide a literal wildcard
+      defineSubject(`${prefix}.*.{roomId}`, natsCodecs.text).publish({ roomId: 'lobby' }, 'hi')
+
+      // @ts-expect-error an interpolated segment must not hide a partial-token parameter
+      defineSubject(`${prefix}.{roomId}x`, natsCodecs.text)
     }
     void typeChecks
   })
