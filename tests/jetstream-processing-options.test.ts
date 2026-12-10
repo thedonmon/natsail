@@ -1,7 +1,12 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import { createNatsRuntime, natsCodecs } from '@natsail/core'
-import { processJetStream, type JetStreamProcessorOptions } from '@natsail/jetstream'
+import {
+  consumeJetStream,
+  processJetStream,
+  type JetStreamProcessorOptions,
+  type JetStreamStart,
+} from '@natsail/jetstream'
 
 describe('JetStream processor option validation', () => {
   it.each([
@@ -76,6 +81,27 @@ describe('JetStream processor option validation', () => {
         async () => undefined
       )
     ).toThrow('exactly one codec or decode function')
+    expect(connect).not.toHaveBeenCalled()
+  })
+})
+
+describe('ordered JetStream consumer option validation', () => {
+  it('rejects an unknown start mode before acquiring a connection', () => {
+    const connect = vi.fn()
+    const runtime = createNatsRuntime({ connect })
+
+    expect(() =>
+      consumeJetStream(
+        runtime,
+        {
+          stream: 'EVENTS',
+          filter: 'events.>',
+          start: 'latest' as unknown as JetStreamStart,
+          codec: natsCodecs.text,
+        },
+        () => undefined
+      )
+    ).toThrow(TypeError)
     expect(connect).not.toHaveBeenCalled()
   })
 })
