@@ -4,7 +4,9 @@ import { headers, type NatsConnection } from '@nats-io/nats-core'
 import {
   createNatsRuntime,
   natsCodecs,
+  NatsRequestManyReuseError,
   NatsRuntimeRequestAbortedError,
+  requestMany,
   type NatsailTelemetryEvent,
 } from '@natsail/core'
 
@@ -203,7 +205,7 @@ describe('Core NATS request and requestMany', () => {
     })
   })
 
-  describe('runtime.requestMany', () => {
+  describe('requestMany', () => {
     it('gathers decoded responses from multiple responders with payload and headers', async () => {
       const { peer, runtime } = await setupRuntimeAndPeer()
       const subject = uniqueSubject('core.request-many.multi')
@@ -225,7 +227,7 @@ describe('Core NATS request and requestMany', () => {
       await peer.flush()
 
       const results: ScatterReply[] = []
-      for await (const item of runtime.requestMany({
+      for await (const item of requestMany(runtime, {
         subject,
         data: natsCodecs.text.encode('go'),
         headers: reqHeaders,
@@ -261,7 +263,7 @@ describe('Core NATS request and requestMany', () => {
 
       const started = performance.now()
       const results: ScatterReply[] = []
-      for await (const r of runtime.requestMany({
+      for await (const r of requestMany(runtime, {
         subject,
         codec,
         maxResponses: 500,
@@ -295,7 +297,7 @@ describe('Core NATS request and requestMany', () => {
 
       const started = performance.now()
       const results: ScatterReply[] = []
-      for await (const r of runtime.requestMany({
+      for await (const r of requestMany(runtime, {
         subject,
         codec,
         maxResponses: 2,
@@ -316,7 +318,7 @@ describe('Core NATS request and requestMany', () => {
       const subject = uniqueSubject('core.request-many.no-responders')
 
       const failure = await (async () => {
-        for await (const _ of runtime.requestMany({
+        for await (const _ of requestMany(runtime, {
           subject,
           codec: natsCodecs.text,
           maxResponses: 5,
@@ -347,17 +349,20 @@ describe('Core NATS request and requestMany', () => {
       })
       await peer.flush()
 
+      // The timeout is wide enough that a slow runner still sees the fast reply first.
+      const started = performance.now()
       const results: string[] = []
-      for await (const item of runtime.requestMany({
+      for await (const item of requestMany(runtime, {
         subject,
         codec: natsCodecs.text,
         maxResponses: 5,
-        timeoutMs: 120,
+        timeoutMs: 1_000,
       })) {
         results.push(item)
       }
 
       expect(results).toEqual(['fast'])
+      expect(performance.now() - started).toBeGreaterThanOrEqual(900)
       expect(runtime.inspect().activeResources).toBe(0)
       fastSub.unsubscribe()
       slowSub.unsubscribe()
@@ -381,12 +386,14 @@ describe('Core NATS request and requestMany', () => {
 
       const started = performance.now()
       const results: string[] = []
-      for await (const item of runtime.requestMany({
+      for await (const item of requestMany(runtime, {
         subject,
         codec: natsCodecs.text,
         maxResponses: 10,
         timeoutMs: 3_000,
-        stallMs: 80,
+        // The stall timer arms only after the first response, so it cannot end the scatter
+        // before 'first' arrives; 200ms keeps the early end well below timeoutMs.
+        stallMs: 200,
       })) {
         results.push(item)
       }
@@ -419,7 +426,7 @@ describe('Core NATS request and requestMany', () => {
       const started = performance.now()
 
       const failure = await (async () => {
-        for await (const item of runtime.requestMany({
+        for await (const item of requestMany(runtime, {
           subject,
           codec: natsCodecs.text,
           maxResponses: 5,
@@ -463,7 +470,7 @@ describe('Core NATS request and requestMany', () => {
       const started = performance.now()
 
       const failure = await (async () => {
-        for await (const item of runtime.requestMany({
+        for await (const item of requestMany(runtime, {
           subject,
           codec: natsCodecs.text,
           maxResponses: 5,
@@ -502,7 +509,7 @@ describe('Core NATS request and requestMany', () => {
 
       const started = performance.now()
       const failure = await (async () => {
-        for await (const _ of runtime.requestMany({
+        for await (const _ of requestMany(runtime, {
           subject,
           codec: natsCodecs.json<ScatterReply>(),
           maxResponses: 5,
@@ -534,7 +541,7 @@ describe('Core NATS request and requestMany', () => {
       await peer.flush()
 
       const received: string[] = []
-      for await (const item of runtime.requestMany({
+      for await (const item of requestMany(runtime, {
         subject,
         codec: natsCodecs.text,
         maxResponses: 10,
@@ -585,7 +592,7 @@ describe('Core NATS request and requestMany', () => {
       await peer.flush()
 
       const collected: string[] = []
-      for await (const value of runtime.requestMany({
+      for await (const value of requestMany(runtime, {
         subject,
         codec: natsCodecs.text,
         maxResponses: 2,
@@ -599,7 +606,7 @@ describe('Core NATS request and requestMany', () => {
       const controller = new AbortController()
       await expect(
         (async () => {
-          for await (const _ of runtime.requestMany({
+          for await (const _ of requestMany(runtime, {
             subject,
             codec: natsCodecs.text,
             maxResponses: 5,
@@ -675,17 +682,212 @@ describe('Core NATS request and requestMany', () => {
       for (const sub of subs) sub.unsubscribe()
     })
 
-    it('rejects calling requestMany after runtime.close()', async () => {
+    it('rejects iterating requestMany after runtime.close()', async () => {
       const { runtime } = await setupRuntimeAndPeer()
       await runtime.close()
 
-      expect(() =>
-        runtime.requestMany({
-          subject: uniqueSubject('core.request-many.closed'),
-          codec: natsCodecs.text,
-          maxResponses: 1,
-        })
-      ).toThrow('The NATS runtime is closed')
+      const iterable = requestMany(runtime, {
+        subject: uniqueSubject('core.request-many.closed'),
+        codec: natsCodecs.text,
+        maxResponses: 1,
+      })
+      await expect(
+        (async () => {
+          for await (const _ of iterable) {
+            // Unreachable
+          }
+        })()
+      ).rejects.toThrow('The NATS runtime is closed')
+    })
+
+    it('yields responses up to and including the first one until matches', async () => {
+      const { connection, peer, runtime } = await setupRuntimeAndPeer()
+      const subject = uniqueSubject('core.request-many.until-later')
+      // One responder replies four times in order, so arrival order is deterministic.
+      const sub = peer.subscribe(subject, {
+        callback: (err, message) => {
+          if (err) return
+          for (const value of ['a', 'b', 'c', 'd']) message.respond(value)
+        },
+      })
+      await peer.flush()
+
+      const seen: string[] = []
+      const results: string[] = []
+      const started = performance.now()
+      for await (const item of requestMany(runtime, {
+        subject,
+        codec: natsCodecs.text,
+        maxResponses: 10,
+        timeoutMs: 3_000,
+        until: (value) => {
+          seen.push(value)
+          return value === 'c'
+        },
+      })) {
+        results.push(item)
+      }
+
+      expect(results).toEqual(['a', 'b', 'c'])
+      expect(seen).toEqual(['a', 'b', 'c'])
+      expect(performance.now() - started).toBeLessThan(1_000)
+      expect(runtime.inspect().activeResources).toBe(0)
+      expect(muxReqCount(connection)).toBe(0)
+      sub.unsubscribe()
+    })
+
+    it('fails with the error thrown by until and releases the request', async () => {
+      const { connection, peer, runtime } = await setupRuntimeAndPeer()
+      const subject = uniqueSubject('core.request-many.until-throws')
+      const sub = peer.subscribe(subject, {
+        callback: (err, message) => {
+          if (err) return
+          message.respond('a')
+          message.respond('b')
+        },
+      })
+      await peer.flush()
+
+      const failure = new Error('until failed')
+      const received: string[] = []
+      const started = performance.now()
+      await expect(
+        (async () => {
+          for await (const item of requestMany(runtime, {
+            subject,
+            codec: natsCodecs.text,
+            maxResponses: 10,
+            timeoutMs: 3_000,
+            until: (value) => {
+              if (value === 'b') throw failure
+              return false
+            },
+          })) {
+            received.push(item)
+          }
+        })()
+      ).rejects.toBe(failure)
+
+      expect(received).toEqual(['a'])
+      expect(performance.now() - started).toBeLessThan(1_000)
+      expect(runtime.inspect().activeResources).toBe(0)
+      expect(muxReqCount(connection)).toBe(0)
+      sub.unsubscribe()
+    })
+
+    it('lets runtime.close() drain promptly when a manually driven iterator is abandoned', async () => {
+      const connection = await connectToTestNats()
+      const peer = await connectToTestNats()
+      const runtime = createNatsRuntime({
+        connect: async () => connection,
+        shutdownTimeoutMs: 2_000,
+      })
+      closeAfterTest.push(
+        () => runtime.close(),
+        () => peer.close()
+      )
+      const events: string[] = []
+      void (async () => {
+        for await (const event of runtime.events) {
+          if (event.type === 'diagnostic') events.push(event.code)
+        }
+      })()
+
+      const subject = uniqueSubject('core.request-many.abandoned')
+      const sub = peer.subscribe(subject, {
+        callback: (err, message) => {
+          if (err) return
+          message.respond('a')
+          message.respond('b')
+        },
+      })
+      await peer.flush()
+
+      // Take one value and keep only that value: no further next() and no return().
+      const iterator = requestMany(runtime, {
+        subject,
+        codec: natsCodecs.text,
+        maxResponses: 5,
+        timeoutMs: 5_000,
+      })[Symbol.asyncIterator]()
+      await expect(iterator.next()).resolves.toEqual({ done: false, value: 'a' })
+      expect(runtime.inspect().activeResources).toBe(1)
+      expect(muxReqCount(connection)).toBe(1)
+
+      const started = performance.now()
+      await expect(runtime.close()).resolves.toBeUndefined()
+      expect(performance.now() - started).toBeLessThan(1_000)
+      expect(runtime.inspect().activeResources).toBe(0)
+      expect(connection.isClosed()).toBe(true)
+      await expect.poll(() => events).toContain('disposal-completed')
+      expect(events).not.toContain('disposal-timed-out')
+
+      // The abandoned iterator reports the shutdown if it is ever resumed.
+      await expect(iterator.next()).rejects.toBeInstanceOf(NatsRuntimeRequestAbortedError)
+      sub.unsubscribe()
+    })
+
+    it('releases the request when return() is called while next() is waiting', async () => {
+      const { connection, peer, runtime } = await setupRuntimeAndPeer()
+      const subject = uniqueSubject('core.request-many.return-pending')
+      const received = deferred()
+      const sub = peer.subscribe(subject, {
+        callback: () => received.resolve(),
+      })
+      await peer.flush()
+
+      const iterator = requestMany(runtime, {
+        subject,
+        codec: natsCodecs.text,
+        maxResponses: 5,
+        timeoutMs: 5_000,
+      })[Symbol.asyncIterator]()
+      const pending = iterator.next()
+      await received.promise
+
+      const started = performance.now()
+      await expect(iterator.return!()).resolves.toEqual({ done: true, value: undefined })
+      await expect(pending).resolves.toEqual({ done: true, value: undefined })
+      expect(performance.now() - started).toBeLessThan(1_000)
+      expect(runtime.inspect().activeResources).toBe(0)
+      expect(muxReqCount(connection)).toBe(0)
+      sub.unsubscribe()
+    })
+
+    it('rejects a second iteration of the same iterable without sending another request', async () => {
+      const { peer, runtime } = await setupRuntimeAndPeer()
+      const subject = uniqueSubject('core.request-many.reuse')
+      let requests = 0
+      const sub = peer.subscribe(subject, {
+        callback: (err, message) => {
+          if (err) return
+          requests += 1
+          message.respond('a')
+        },
+      })
+      await peer.flush()
+
+      const iterable = requestMany(runtime, {
+        subject,
+        codec: natsCodecs.text,
+        maxResponses: 1,
+        timeoutMs: 2_000,
+      })
+      const first: string[] = []
+      for await (const item of iterable) first.push(item)
+      expect(first).toEqual(['a'])
+
+      const second = (async () => {
+        for await (const _ of iterable) {
+          // Unreachable
+        }
+      })()
+      await expect(second).rejects.toBeInstanceOf(NatsRequestManyReuseError)
+      await expect(second).rejects.toMatchObject({ code: 'request-many-reused' })
+      await peer.flush()
+      expect(requests).toBe(1)
+      expect(runtime.inspect().activeResources).toBe(0)
+      sub.unsubscribe()
     })
   })
 })
