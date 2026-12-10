@@ -8,7 +8,9 @@ Core NATS delivers live messages. It does not replay messages that arrive while 
 
 The runtime uses one connection for Core subscriptions, publish, and request/reply. Each subscription handler runs serially. `runtime.subscribe()` returns a `CoreSubscriptionLease` whose `inspect()` method reports `{ pending, dropped }`. When `maxPending` is set, unread deliveries are buffered in a queue of at most `maxPending` messages, and `overflow` is required: `'close'` fails `closed` with `NatsSubscriptionOverflowError`, and `'drop-oldest'` keeps the newest `maxPending` messages. Both emit `'core-subscription-overflow'` diagnostics and `'natsail.buffer.signals'` telemetry.
 
-`runtime.request()` supports a payload codec, timeout, headers, and an abort signal. NATSail never retries an ambiguous request after it can reach a responder.
+`runtime.request()` supports a payload codec, timeout, headers, and an abort signal. NATSail never retries an ambiguous request after it can reach a responder, and fails immediately when there are no responders.
+
+`runtime.requestMany()` performs scatter-gather over the shared connection and returns an `AsyncIterable<T>`. It requires `maxResponses` and accepts `timeoutMs` (default 5 seconds), `stallMs` (strictly less than `timeoutMs`), `until(value, message)`, `headers`, and `signal`. It shares `runtime.request()`'s fail-on-no-responders semantics (`NoRespondersError`), aborts with `NatsRuntimeRequestAbortedError` (`code: 'request-aborted'`) on `signal` or `runtime.close()`, and stops the underlying nats.js iterator and mux subscription immediately on `until`, `maxResponses`, error, abort, or early `break`.
 
 Core subscriptions, requests, ordered consumers, and explicit-ack processors accept the same `NatsPayloadCodec<T>` interface. The built-in codecs support text, JSON, and bytes.
 
