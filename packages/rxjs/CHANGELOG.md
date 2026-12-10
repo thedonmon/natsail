@@ -1,5 +1,12 @@
 # @natsail/rxjs
 
+## 0.7.3
+
+### Patch Changes
+
+- Updated dependencies [92cd13b]
+  - @natsail/jetstream@0.12.0
+
 ## 0.7.2
 
 ### Patch Changes
