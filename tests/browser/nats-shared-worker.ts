@@ -2,9 +2,23 @@
 
 import { wsconnect } from '@nats-io/nats-core'
 
-import { createBrowserBrokerWorker } from '@natsail/browser-broker'
+import {
+  BrowserBrokerResumeRequiredError,
+  createBrowserBrokerWorker,
+  type BrowserBrokerCursor,
+  type BrowserBrokerDelivery,
+} from '@natsail/browser-broker'
 import { createNatsRuntime, natsCodecs, type NatsRuntime } from '@natsail/core'
-import { createCoreSessionSource, createSessionRegistry } from '@natsail/session'
+import {
+  createJetStreamSessionSource,
+  JetStreamCatchUpCancelledError,
+  JetStreamResumeError,
+} from '@natsail/jetstream'
+import {
+  createCoreSessionSource,
+  createSessionRegistry,
+  type SessionSource,
+} from '@natsail/session'
 
 declare const __NATS_WS_URL__: string
 
@@ -21,6 +35,68 @@ const mappedSubject = (mapping: ReadonlyMap<string, string>, logicalName: string
   const subject = mapping.get(logicalName)
   if (!subject) throw new Error(`Browser broker operation ${logicalName} is not allowed`)
   return subject
+}
+
+/**
+ * `jetstream:<STREAM>` reads `tests.browser-broker.<STREAM>` from a stream the spec created, from
+ * its first message or after `resumeAfter`. A cursor the stream no longer holds fails the source
+ * with `BrowserBrokerResumeRequiredError`.
+ */
+const jetStreamSource = (
+  stream: string,
+  resumeAfter: BrowserBrokerCursor | undefined
+): SessionSource<BrowserBrokerDelivery> => {
+  if (!/^BROKER_[A-Z0-9_]+$/.test(stream)) throw new Error(`Stream ${stream} is not allowed`)
+  let checkpoint =
+    resumeAfter?.epoch === undefined
+      ? undefined
+      : { stream: resumeAfter.stream, epoch: resumeAfter.epoch, sequence: resumeAfter.sequence }
+  const source = createJetStreamSessionSource(runtimeForWorker(), {
+    stream,
+    filter: `tests.browser-broker.${stream}`,
+    start: 'all',
+    codec: natsCodecs.bytes,
+    resume: {
+      key: 'tab',
+      store: {
+        load: async () => checkpoint,
+        save: async (_key, next) => {
+          checkpoint = next
+        },
+        clear: async () => {
+          checkpoint = undefined
+        },
+      },
+    },
+  })
+  const resumeRequired = (error: unknown): never => {
+    throw error instanceof JetStreamResumeError && error.code === 'retention-gap'
+      ? new BrowserBrokerResumeRequiredError(resumeAfter)
+      : error
+  }
+  return (accept) => {
+    const lease = source(({ value, cursor }) =>
+      accept({
+        data: value,
+        cursor: {
+          stream: cursor.stream,
+          sequence: cursor.sequence,
+          ...(cursor.epoch === undefined ? {} : { epoch: cursor.epoch }),
+        },
+      })
+    )
+    return {
+      // Ready once the stream's backlog is delivered, so a tab goes live only after its catch-up.
+      ready: lease.caughtUp.then(
+        () => undefined,
+        (error: unknown) => {
+          if (!(error instanceof JetStreamCatchUpCancelledError)) resumeRequired(error)
+        }
+      ),
+      closed: lease.closed.catch(resumeRequired),
+      close: () => lease.close(),
+    }
+  }
 }
 
 const runtimeForWorker = (): NatsRuntime => {
@@ -42,7 +118,10 @@ const runtimeForWorker = (): NatsRuntime => {
 
 const broker = createBrowserBrokerWorker({
   sessions,
-  createSource: ({ descriptor }) => {
+  createSource: ({ descriptor, resumeAfter }) => {
+    if (descriptor.key.startsWith('jetstream:')) {
+      return jetStreamSource(descriptor.key.slice('jetstream:'.length), resumeAfter)
+    }
     const source = createCoreSessionSource(runtimeForWorker(), {
       subject: mappedSubject(sourceSubjects, descriptor.key),
       codec: natsCodecs.text,
@@ -82,6 +161,9 @@ const broker = createBrowserBrokerWorker({
     await activeRuntime?.close()
   },
   idleTeardownMs: 50,
+  // Small enough that a spec can publish past the log, and replay takes several batches.
+  maxRetainedItems: 8,
+  maxBatchItems: 2,
   clientTimeoutMs: 3_000,
   sweepIntervalMs: 250,
 })

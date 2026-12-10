@@ -6,6 +6,7 @@ import type {
   NatsailTelemetrySink,
   SubscriptionLease,
 } from '@natsail/core'
+import type { SessionSourceStart } from '@natsail/session'
 
 import {
   BrowserBrokerError,
@@ -17,6 +18,7 @@ import {
   envelope,
   parseBrowserBrokerMessage,
   parseCredentialSnapshot,
+  parseCursor,
   parseIdentity,
   parseSource,
   parseStats,
@@ -77,8 +79,15 @@ export interface BrowserBrokerSubscriptionLease extends SubscriptionLease {
   restart(): Promise<void>
 }
 
+/**
+ * A `CursorSessionSource`: each lease starts from the source's start, or after a cursor one of its
+ * deliveries carried. Called with only `accept`, it starts from the start. It keeps no cursor between
+ * leases; keep it with the state built from the deliveries, for example with
+ * `createResumableReducingSessionSource()`.
+ */
 export type BrowserBrokerSessionSource = (
-  accept: (value: BrowserBrokerDelivery) => Promise<void>
+  accept: (value: BrowserBrokerDelivery) => Promise<void>,
+  start?: SessionSourceStart<BrowserBrokerCursor>
 ) => BrowserBrokerSubscriptionLease
 
 type Deferred<T> = {
@@ -108,6 +117,7 @@ class ClientSourceLease implements BrowserBrokerSubscriptionLease {
   readonly closed: Promise<void>
   readonly subscriptionId: string
   readonly descriptor: BrowserBrokerSourceDescriptor
+  /** The newest cursor this lease applied, so a replaced worker resumes after it. */
   lastCursor: BrowserBrokerCursor | undefined
 
   private readonly readyState = deferred<void>()
@@ -116,14 +126,18 @@ class ClientSourceLease implements BrowserBrokerSubscriptionLease {
   private readySettled = false
   private closedSettled = false
   private terminal = false
+  private attachAnswered = false
+  private liveReported = false
 
   constructor(
     private readonly client: DefaultBrowserBrokerClient,
     descriptor: BrowserBrokerSourceDescriptor,
-    private readonly accept: (value: BrowserBrokerDelivery) => Promise<void>
+    private readonly accept: (value: BrowserBrokerDelivery) => Promise<void>,
+    resumeAfter: BrowserBrokerCursor | undefined
   ) {
     this.subscriptionId = `subscription-${client.nextSubscriptionNumber()}`
     this.descriptor = Object.freeze({ ...descriptor })
+    this.lastCursor = resumeAfter
     this.ready = this.readyState.promise
     this.closed = this.closedState.promise
     void this.closed.catch(() => undefined)
@@ -131,6 +145,8 @@ class ClientSourceLease implements BrowserBrokerSubscriptionLease {
   }
 
   close(): Promise<void> {
+    // Nothing is applied after close starts, so a closing lease never moves past what it returned.
+    this.terminal = true
     return this.client.detachLease(this)
   }
 
@@ -138,11 +154,23 @@ class ClientSourceLease implements BrowserBrokerSubscriptionLease {
     return this.client.restart(this.subscriptionId)
   }
 
-  attached(): void {
-    if (!this.readySettled) {
-      this.readySettled = true
-      this.readyState.resolve()
-    }
+  /**
+   * The worker reports live only after this lease acknowledged every batch queued ahead of it, and
+   * acknowledgements follow the accepts on this chain, so ready never passes a catch-up delivery.
+   */
+  live(generation: number): void {
+    this.acceptChain = this.acceptChain.then(() => {
+      if (this.terminal || !this.client.isCurrentGeneration(generation)) return
+      this.liveReported = true
+      this.settleReady()
+    })
+  }
+
+  // The worker reports live before it answers the attach, and ready needs both.
+  private settleReady(): void {
+    if (this.readySettled || !this.attachAnswered || !this.liveReported) return
+    this.readySettled = true
+    this.readyState.resolve()
   }
 
   receive(batch: BrowserBrokerBatchMessage, generation: number): void {
@@ -156,9 +184,10 @@ class ClientSourceLease implements BrowserBrokerSubscriptionLease {
             data: new Uint8Array(item.data),
             ...(cursor === undefined ? {} : { cursor }),
           })
+          // A replaced worker resumes after the newest applied delivery, not the newest whole batch.
+          if (cursor !== undefined) this.lastCursor = copyCursor(cursor)
           if (this.terminal || !this.client.isCurrentGeneration(generation)) return
         }
-        this.lastCursor = copyCursor(cursor)
         await this.client.ack(this, batch.batchId, cursor, generation)
       })
       .catch((error) => {
@@ -200,7 +229,8 @@ class ClientSourceLease implements BrowserBrokerSubscriptionLease {
   private async attach(): Promise<void> {
     try {
       await this.client.attachLease(this)
-      this.attached()
+      this.attachAnswered = true
+      this.settleReady()
     } catch (error) {
       this.client.failLease(this, error)
     }
@@ -250,7 +280,13 @@ class DefaultBrowserBrokerClient implements BrowserBrokerClient {
   createSource(descriptor: BrowserBrokerSourceDescriptor): BrowserBrokerSessionSource {
     this.assertOpen()
     const parsed = Object.freeze(parseSource(descriptor))
-    return (accept) => new ClientSourceLease(this, parsed, accept)
+    return (accept, start = 'start') =>
+      new ClientSourceLease(
+        this,
+        parsed,
+        accept,
+        start === 'start' ? undefined : parseCursor(start.after)
+      )
   }
 
   async refreshCredentials(): Promise<void> {
@@ -553,10 +589,12 @@ class DefaultBrowserBrokerClient implements BrowserBrokerClient {
         pending.resolve(message.result)
       } else {
         pending.reject(
-          new BrowserBrokerError(
-            message.error?.code ?? 'invalid-state',
-            message.error?.message ?? 'Browser broker request failed'
-          )
+          message.error?.code === 'resume-required'
+            ? new BrowserBrokerResumeRequiredError()
+            : new BrowserBrokerError(
+                message.error?.code ?? 'invalid-state',
+                message.error?.message ?? 'Browser broker request failed'
+              )
         )
       }
       return
@@ -569,9 +607,9 @@ class DefaultBrowserBrokerClient implements BrowserBrokerClient {
       return
     }
     if (message.state === 'live') {
-      return
+      lease.live(generation)
     } else if (message.state === 'resume-required') {
-      this.telemetryEvent('tab-lagged')
+      if (message.reason === 'lagged') this.telemetryEvent('tab-lagged')
       this.failLease(lease, new BrowserBrokerResumeRequiredError(message.cursor))
     } else if (message.state === 'error') {
       this.failLease(

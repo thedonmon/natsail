@@ -65,7 +65,7 @@ What the page receives when it comes back depends on the source:
 - A session from a registry created with `retain`, whose source is resumable, such as one built with `createResumableReducingSessionSource()`, shows its kept value from the hook's first render, even in a newly mounted component, and resumes after its checkpoint. Nothing is replayed from the start and the panel never shows an empty state. See [keeping closed sessions](https://github.com/thedonmon/natsail/blob/main/packages/session/README.md#keeping-closed-sessions-to-resume). Pass a definition with a contract; a bare key is never kept.
 - A Core subscription, or any other source without a checkpoint, misses every message published while it was released. That is fine for presence, typing indicators and other live state. Do not use it for chat history or anything else where a missed message matters.
 
-Through `@natsail/browser-broker`, a hidden tab detaches its leases the same way, but a returning tab attaches a new lease without a cursor and misses what was published while it was hidden. See the [browser broker guide](https://github.com/thedonmon/natsail/blob/main/packages/browser-broker/README.md).
+Through `@natsail/browser-broker`, a hidden tab detaches its leases the same way. With a registry that has `retain` and a resumable source, a returning tab continues after the cursor it kept; see [leaving and returning](https://github.com/thedonmon/natsail/blob/main/packages/browser-broker/README.md#leaving-and-returning).
 
 For chats inside one page, pass `paused` in the hook's options. While it is true the hook releases its session handle and keeps returning its last snapshot, exactly as above. When it turns false, the hook acquires the session again:
 

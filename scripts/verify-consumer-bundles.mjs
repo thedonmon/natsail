@@ -13,7 +13,7 @@ const budgets = {
   '@natsail/react': 21_610,
   '@natsail/rxjs': 10_120,
   '@natsail/effect': 22_690,
-  '@natsail/browser-broker': 12_000,
+  '@natsail/browser-broker': 12_010,
   '@natsail/opentelemetry': 600,
 }
 

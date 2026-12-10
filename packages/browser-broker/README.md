@@ -96,11 +96,9 @@ A timeout or worker replacement can reject a publish or request after the worker
 
 Queue limits apply independently to each tab and include its pending items plus its one in-flight batch. If either its item or encoded-byte limit is exceeded, only that tab receives `resume-required` with reason `lagged`; the broker never silently drops a reliable delivery. Recreate the application session from its last accepted cursor. Other tabs continue normally.
 
-`client.reconnect()` opens a replacement worker port, repeats credential bootstrap, and reattaches every active source after its last acknowledged cursor. One source-specific reattach failure closes only that lease; transport/bootstrap failures close every lease because no replacement worker is usable. Message decoding or source failures remain explicit. The client also attempts this path after a MessagePort `messageerror`. The worker heartbeat sweep releases references for tabs that stop responding.
+`client.reconnect()` opens a replacement worker port, repeats credential bootstrap, and reattaches every active source after the last cursor it applied. One source-specific reattach failure closes only that lease; transport/bootstrap failures close every lease because no replacement worker is usable. Message decoding or source failures remain explicit. The client also attempts this path after a MessagePort `messageerror`. The worker heartbeat sweep releases references for tabs that stop responding.
 
 If source attachment or a tab's downstream handler fails, the client detaches that subscription instead of leaving an unacknowledged host reference behind. Credential updates notify every listener with a separate byte copy. If any listener rejects the revision, the broker invalidates only that tenant/auth identity and leaves other identities live.
-
-A hidden tab can give up its sources with `pauseWhenHidden` from `@natsail/react`. When the tab's own session closes, its lease detaches from the worker. The worker keeps the physical source while another tab is attached, and tears it down `idleTeardownMs` after the last tab detaches. When the tab is visible again, its hook acquires the session and the client attaches a new lease. That lease starts without a cursor: it receives deliveries from the moment it attaches, so the tab misses what was published while it was hidden, even when another tab kept the source open. The exception is a physical source that was torn down and is recreated for this tab, if the worker's `createSource` resumes it from its own checkpoint. Use it for presence and other live state, not for history the tab must not miss.
 
 SharedWorker is not available in every browser or embedding mode. Non-strict applications can supply an explicit tab-local fallback that uses the same protocol and SessionSource contract:
 
@@ -117,9 +115,70 @@ const client = await createBrowserBrokerClient({
 
 Use `strict: true` when opening a separate per-tab runtime would violate connection, consumer, or cost limits.
 
+## Leaving and returning
+
+`client.createSource()` returns a `CursorSessionSource<BrowserBrokerDelivery, BrowserBrokerCursor>`. Each lease starts from the source's start, or after a cursor one of its deliveries carried: `source(accept, { after: cursor })`. Called with only `accept`, a lease starts from the start, so a plain `defineSession()` works as before. The source keeps no cursor between leases. Keep the cursor with the state built from the deliveries, in a session registry with `retain`, so a tab that hides or unmounts a chat continues from its own state when it returns:
+
+```ts
+import { BrowserBrokerResumeRequiredError } from '@natsail/browser-broker'
+import {
+  createResumableReducingSessionSource,
+  createSessionRegistry,
+  defineSession,
+} from '@natsail/session'
+
+const sessions = createSessionRegistry({ retain: { maxEntries: 8 } })
+
+const chat = defineSession({
+  key: 'chat:123',
+  contract: 'chat-messages:v1',
+  source: createResumableReducingSessionSource(
+    client.createSource({ key: 'chat:123', contract: 'chat-messages:v1' }),
+    {
+      initial: () => [] as ChatMessage[],
+      reduce: (messages, delivery) => [...messages, decodeMessage(delivery.data)],
+      cursor: (delivery) => delivery.cursor,
+      cursorLost: (error) => error instanceof BrowserBrokerResumeRequiredError,
+    }
+  ),
+})
+```
+
+When a lease attaches, the worker serves it from the physical source other tabs share if that source's retained log holds everything the lease needs: the entries after its cursor, or, for a lease from the start, every entry the source delivered since it opened from its own start. Otherwise the worker opens a private physical source for that lease alone, calling `createSource` with the cursor as `resumeAfter`, or without one for a lease from the start. No other tab can attach to a private source, and it closes when its lease detaches. When no physical source exists, the first lease opens the shared one with its `resumeAfter`. A source without cursors, such as a Core subscription, has nothing to reopen from, so a lease from the start joins it live when its log is incomplete.
+
+A lease is ready, and `createResumableReducingSessionSource()` publishes `live`, only after the tab applied and acknowledged every batch the worker queued for it before the physical source was ready. A source should become ready once it has delivered its backlog. For a JetStream source, resolve `ready` with the lease's `caughtUp`.
+
+When `createSource` cannot continue after `resumeAfter`, for example because stream retention removed that sequence, its source should fail with `BrowserBrokerResumeRequiredError`. The worker then sends `resume-required` to that source's tabs, each lease fails with `BrowserBrokerResumeRequiredError`, and the resumable reducer rebuilds once from the start:
+
+```ts
+createSource: ({ descriptor, resumeAfter }) => {
+  const source = createJetStreamSessionSource(runtime, {
+    ...streamOptionsFor(descriptor),
+    start: 'all',
+    // A store whose load() returns `resumeAfter` as the checkpoint.
+    resume: { key: descriptor.key, store: checkpointFrom(resumeAfter) },
+  })
+  const resumeRequired = (error: unknown): never => {
+    throw error instanceof JetStreamResumeError && error.code === 'retention-gap'
+      ? new BrowserBrokerResumeRequiredError(resumeAfter)
+      : error
+  }
+  return (accept) => {
+    const lease = source((delivery) => accept({ data: delivery.value, cursor: delivery.cursor }))
+    return {
+      ready: lease.caughtUp.then(() => undefined, resumeRequired),
+      closed: lease.closed.catch(resumeRequired),
+      close: () => lease.close(),
+    }
+  }
+}
+```
+
+A private source is a second physical subscription, and it replays everything after the cursor into the tab queue. Size `maxRetainedItems` so the shared log covers how long tabs usually stay hidden, and keep the tab queue limits above the backlog a returning tab can have.
+
 ## Protocol v1
 
-Every message carries `protocol: 'natsail.browser-broker'` and `version: 1`. Tab commands are `hello`, `attach`, `detach`, `ack`, `refresh-credentials`, `publish`, `request`, `restart`, `stats`, `heartbeat`, and `close`. Each `attach` includes a required `reattach` boolean. A reattach replays complete retained unacknowledged history; truncated history produces `resume-required` instead of a partial replay. Worker messages are `result`, `state`, and `batch`. Both sides validate every message. The worker answers a malformed command with `invalid-command`, or `protocol-version` for another protocol version, and keeps serving the port; a command without a positive integer `requestId` gets no answer. The client fails every lease on its port with `invalid-state`, or `protocol-version`, when the worker sends a malformed message, rejects a malformed `stats()` result with `invalid-state`, and stays usable for new leases and requests.
+Every message carries `protocol: 'natsail.browser-broker'` and `version: 1`. Tab commands are `hello`, `attach`, `detach`, `ack`, `refresh-credentials`, `publish`, `request`, `restart`, `stats`, `heartbeat`, and `close`. Each `attach` includes a required `reattach` boolean and an optional `resumeAfter` cursor. Every attach, including a reattach after worker replacement, is served from the retained log when it holds everything after `resumeAfter`, and from a private source otherwise. The worker sends the `live` state only after the tab acknowledged every batch queued before the source was ready. Worker messages are `result`, `state`, and `batch`. Both sides validate every message. The worker answers a malformed command with `invalid-command`, or `protocol-version` for another protocol version, and keeps serving the port; a command without a positive integer `requestId` gets no answer. The client fails every lease on its port with `invalid-state`, or `protocol-version`, when the worker sends a malformed message, rejects a malformed `stats()` result with `invalid-state`, and stays usable for new leases and requests.
 
 The protocol is same-origin transport, not authorization. The worker source factory must still enforce the authenticated tenant's allowed source mapping. Never accept an arbitrary NATS subject, stream, or consumer name from an untrusted page.
 
