@@ -9,7 +9,7 @@ const budgets = {
   '@natsail/core': 12_000,
   '@natsail/checkpoints': 1_600,
   '@natsail/session': 4_080,
-  '@natsail/jetstream': 23_200,
+  '@natsail/jetstream': 24_780,
   '@natsail/react': 20_830,
   '@natsail/rxjs': 9_810,
   '@natsail/effect': 22_400,
@@ -69,6 +69,16 @@ export async function verifyConsumerBundles(consumerRoot) {
       !packages[name].code.includes('JetStreamKvBucketNotFoundError') &&
         !packages[name].code.includes('Nats-Marker-Reason'),
       `${name} retained KV session code`
+    )
+  }
+  assert(
+    packages['@natsail/jetstream'].code.includes('does not allow direct get'),
+    'The JetStream bundle must carry loadEarlierJetStreamMessages'
+  )
+  for (const name of ['@natsail/react', '@natsail/rxjs', '@natsail/effect']) {
+    assert(
+      !packages[name].code.includes('does not allow direct get'),
+      `${name} retained loadEarlierJetStreamMessages`
     )
   }
   const codecs = await bundle(
