@@ -6,12 +6,12 @@ import { build } from 'vite'
 
 // Gzipped NATSail code, including workspace dependencies but excluding host libraries/transports.
 const budgets = {
-  '@natsail/core': 8_500,
+  '@natsail/core': 8_670,
   '@natsail/checkpoints': 1_600,
   '@natsail/session': 4_000,
   '@natsail/jetstream': 18_000,
   '@natsail/react': 18_500,
-  '@natsail/rxjs': 8_700,
+  '@natsail/rxjs': 8_900,
   '@natsail/effect': 20_000,
   '@natsail/browser-broker': 12_000,
   '@natsail/opentelemetry': 600,

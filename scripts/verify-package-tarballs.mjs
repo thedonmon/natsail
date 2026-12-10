@@ -106,11 +106,18 @@ try {
           react: '^19.0.0',
           rxjs: '^7.8.0',
         },
-        pnpm: { overrides: localPackages },
       },
       null,
       2
     )}\n`
+  )
+  // pnpm 10+ reads overrides from pnpm-workspace.yaml; pnpm 11+ ignores the package.json `pnpm` field.
+  // JSON strings are valid YAML double-quoted scalars, so any temporary path stays quoted safely.
+  await writeFile(
+    join(consumerRoot, 'pnpm-workspace.yaml'),
+    `overrides:\n${Object.entries(localPackages)
+      .map(([name, specifier]) => `  ${JSON.stringify(name)}: ${JSON.stringify(specifier)}\n`)
+      .join('')}`
   )
   await writeFile(
     join(consumerRoot, 'smoke.mjs'),

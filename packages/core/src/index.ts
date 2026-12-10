@@ -398,6 +398,83 @@ function defineNatsailWorkBudget(budget: NatsailWorkBudget): Readonly<NatsailWor
   return Object.freeze({ ...budget })
 }
 
+/** Count and byte accounting for one pending batch. The caller owns values and timers. */
+export interface NatsailBatchWindow<T> {
+  /**
+   * Measures and counts one value. `flush-then-append` means the caller must
+   * flush the values it already holds before storing this one; the `reset()`
+   * that flush performs keeps this value counted. Throws `TypeError` for an
+   * invalid `sizeOf` result and `NatsailBatchItemTooLargeError` above
+   * `maxBytes`, without counting the value.
+   */
+  admit(value: T): 'append' | 'flush-then-append'
+  /** The bound the counted values reached, or undefined while the batch has room. */
+  full(): 'count' | 'bytes' | undefined
+  /** Number of values counted since the last reset. */
+  pending(): number
+  /** Starts the next batch after a flush, keeping a value admitted with `flush-then-append`. */
+  reset(): void
+  /** Drops every counted value, including one admitted with `flush-then-append`. */
+  clear(): void
+}
+
+/** Creates the shared count/byte rule used by every NATSail batching adapter. */
+export function createNatsailBatchWindow<T>(
+  policyInput: NatsailBatchPolicy<T>
+): NatsailBatchWindow<T> {
+  const policy = defineNatsailBatchPolicy(policyInput)
+  let items = 0
+  let bytes = 0
+  let carried: number | undefined
+
+  return {
+    admit: (value) => {
+      let size = 0
+      if (policy.maxBytes !== undefined) {
+        size = policy.sizeOf!(value)
+        if (!Number.isFinite(size) || size < 0) {
+          throw new TypeError('NATSail batch sizeOf must return a finite non-negative number')
+        }
+        if (size > policy.maxBytes) throw new NatsailBatchItemTooLargeError(size, policy.maxBytes)
+        if (items > 0 && bytes + size > policy.maxBytes) {
+          carried = size
+          return 'flush-then-append'
+        }
+      }
+      items += 1
+      bytes += size
+      return 'append'
+    },
+    full: () => {
+      if (policy.maxItems !== undefined && items >= policy.maxItems) return 'count'
+      if (policy.maxBytes !== undefined && bytes >= policy.maxBytes) return 'bytes'
+      return undefined
+    },
+    pending: () => items,
+    reset: () => {
+      items = carried === undefined ? 0 : 1
+      bytes = carried ?? 0
+      carried = undefined
+    },
+    clear: () => {
+      items = 0
+      bytes = 0
+      carried = undefined
+    },
+  }
+}
+
+/**
+ * Decides how a cumulative state change reaches observers: phase changes and the
+ * first live state after another phase are immediate, later live states coalesce.
+ */
+export function classifyStateNotification(
+  previousPhase: string | undefined,
+  nextPhase: string
+): 'immediate' | 'coalesce' {
+  return previousPhase === 'live' && nextPhase === 'live' ? 'coalesce' : 'immediate'
+}
+
 export interface NatsailBatcher<T> {
   /** Resolves only after the batch containing this value was applied. */
   add(value: T): Promise<void>
@@ -426,7 +503,6 @@ export interface NatsailBatcherOptions {
 
 type PendingBatchValue<T> = {
   readonly value: T
-  readonly size: number
   readonly resolve: () => void
   readonly reject: (error: unknown) => void
 }
@@ -442,8 +518,8 @@ export function createNatsailBatcher<T>(
 ): NatsailBatcher<T> {
   const policy = defineNatsailBatchPolicy(policyInput)
   const scheduler = options.scheduler ?? natsailDefaultScheduler
+  const window = createNatsailBatchWindow(policy)
   let pending: PendingBatchValue<T>[] = []
-  let pendingBytes = 0
   let timer: NatsailScheduledTask | undefined
   let applications = Promise.resolve()
   let queuedApplications = 0
@@ -470,7 +546,7 @@ export function createNatsailBatcher<T>(
     clearTimer()
     const batch = pending
     pending = []
-    pendingBytes = 0
+    window.reset()
     queuedApplications += 1
     const operation = applications.then(async () => {
       try {
@@ -492,10 +568,14 @@ export function createNatsailBatcher<T>(
   }
   const armTimer = () => {
     if (timer !== undefined || policy.maxWaitMs === undefined) return
-    timer = scheduler.schedule(() => {
+    let ran = false
+    const task = scheduler.schedule(() => {
+      ran = true
       timer = undefined
       void drain('time')
     }, policy.maxWaitMs)
+    // A synchronous scheduler already drained; keeping its task would block later timers.
+    if (!ran) timer = task
   }
 
   return {
@@ -503,36 +583,16 @@ export function createNatsailBatcher<T>(
       if (cancelled || completed) {
         return Promise.reject(new NatsailBatchCancelledError())
       }
-      let size = 0
-      if (policy.maxBytes !== undefined) {
-        try {
-          size = policy.sizeOf!(value)
-        } catch (error) {
-          return Promise.reject(error)
-        }
-        if (!Number.isFinite(size) || size < 0) {
-          return Promise.reject(
-            new TypeError('NATSail batch sizeOf must return a finite non-negative number')
-          )
-        }
-        if (size > policy.maxBytes) {
-          return Promise.reject(new NatsailBatchItemTooLargeError(size, policy.maxBytes))
-        }
-      }
-      if (
-        policy.maxBytes !== undefined &&
-        pending.length > 0 &&
-        pendingBytes + size > policy.maxBytes
-      ) {
-        void drain('bytes')
+      try {
+        if (window.admit(value) === 'flush-then-append') void drain('bytes')
+      } catch (error) {
+        return Promise.reject(error)
       }
       const promise = new Promise<void>((resolve, reject) => {
-        pending.push({ value, size, resolve, reject })
+        pending.push({ value, resolve, reject })
       })
-      pendingBytes += size
-      const countReached = policy.maxItems !== undefined && pending.length >= policy.maxItems
-      const bytesReached = policy.maxBytes !== undefined && pendingBytes >= policy.maxBytes
-      if (countReached || bytesReached) void drain(countReached ? 'count' : 'bytes')
+      const reached = window.full()
+      if (reached) void drain(reached)
       else armTimer()
       return promise
     },
@@ -559,7 +619,7 @@ export function createNatsailBatcher<T>(
       const error = new NatsailBatchCancelledError()
       for (const entry of pending) entry.reject(error)
       pending = []
-      pendingBytes = 0
+      window.clear()
     },
   }
 }

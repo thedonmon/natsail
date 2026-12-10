@@ -4,7 +4,7 @@ import { TestClock } from 'effect/testing'
 import { headers as natsHeaders, type MsgHdrs } from '@nats-io/nats-core'
 import { beforeEach, describe, expect, vi } from 'vitest'
 
-import type { NatsRuntime, SubscriptionLease } from '@natsail/core'
+import { NatsailBatchItemTooLargeError, type NatsRuntime, type SubscriptionLease } from '@natsail/core'
 import {
   makeNatsail,
   materializeNatsJetStreamEvents,
@@ -429,6 +429,44 @@ describe('Effect JetStream adapter', () => {
     })
   )
 
+  it.each([
+    ['maxItems: 1', { batchPolicy: { maxItems: 1 } }],
+    ['a batch that fills by count', { batchPolicy: { maxItems: 2, maxWaitMs: 60_000 } }],
+    ['a batch that fills maxBytes exactly', { batchPolicy: { maxBytes: 4, sizeOf: () => 2 } }],
+  ] as const)('emits live state when %s ends a chunk', async (_case, options) => {
+    const controlled = controlledJetStreamSource<number>()
+    const service = makeNatsail({ runtime: runtimeStub(), sessions: createSessionRegistry() })
+    const states: Array<{ phase: string; data: number }> = []
+    const fiber = Effect.runFork(
+      service
+        .materializeJetStream(
+          sourceOptions,
+          {
+            initial: () => 0,
+            reduceBatch: (state, deliveries) =>
+              Effect.succeed(state + deliveries.reduce((sum, event) => sum + event.value, 0)),
+          },
+          options
+        )
+        .pipe(Stream.runForEach(({ phase, data }) => Effect.sync(() => states.push({ phase, data }))))
+    )
+
+    await vi.waitFor(() => expect(controlled.source).toHaveBeenCalledOnce())
+    await controlled.deliver(delivery(1, 1, 'initial'))
+    await controlled.deliver(delivery(2, 2, 'initial'))
+    controlled.catchUp({ cursor: { stream: 'ORDERS', sequence: 2 }, delivered: 2 })
+    await vi.waitFor(() => expect(states.at(-1)).toEqual({ phase: 'live', data: 3 }))
+    await controlled.deliver(delivery(4, 3, 'live'))
+    await controlled.deliver(delivery(5, 4, 'live'))
+
+    await vi.waitFor(() => expect(states.at(-1)).toEqual({ phase: 'live', data: 12 }))
+    expect(states.filter((state) => state.phase === 'live').map((state) => state.data)).toEqual(
+      expect.arrayContaining([3, 12])
+    )
+    await Effect.runPromise(Fiber.interrupt(fiber))
+    expect(controlled.close).toHaveBeenCalledOnce()
+  })
+
   it('partitions materializer work at the shared byte bound', async () => {
     const controlled = controlledJetStreamSource<number>()
     const service = makeNatsail({
@@ -468,6 +506,41 @@ describe('Effect JetStream adapter', () => {
       },
     ])
     expect(reduced).toEqual([[1], [2]])
+    expect(controlled.close).toHaveBeenCalledOnce()
+  })
+
+  it('dies with the shared oversize error and closes the consumer', async () => {
+    const controlled = controlledJetStreamSource<number>()
+    const service = makeNatsail({ runtime: runtimeStub(), sessions: createSessionRegistry() })
+    const reduced: number[][] = []
+    const fiber = Effect.runFork(
+      service
+        .materializeJetStream(
+          sourceOptions,
+          {
+            initial: () => 0,
+            reduceBatch: (state, deliveries) =>
+              Effect.sync(() => {
+                reduced.push(deliveries.map((event) => event.value))
+                return state
+              }),
+          },
+          { batchPolicy: { maxBytes: 3, sizeOf: (event) => event.value } }
+        )
+        .pipe(Stream.runDrain, Effect.exit)
+    )
+
+    await vi.waitFor(() => expect(controlled.source).toHaveBeenCalledOnce())
+    await controlled.deliver(delivery(2, 1, 'initial'))
+    void controlled.deliver(delivery(4, 2, 'initial')).catch(() => undefined)
+    const exit = await Effect.runPromise(Fiber.join(fiber))
+
+    if (!Exit.isFailure(exit)) throw new Error('Expected the oversized delivery to fail')
+    expect(Cause.hasDies(exit.cause)).toBe(true)
+    const defect = exit.cause.reasons.find(Cause.isDieReason)?.defect
+    expect(defect).toBeInstanceOf(NatsailBatchItemTooLargeError)
+    expect(defect).toMatchObject({ size: 4, limit: 3 })
+    expect(reduced).toEqual([])
     expect(controlled.close).toHaveBeenCalledOnce()
   })
 

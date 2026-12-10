@@ -8,13 +8,14 @@ import {
   Exit,
   Layer,
   Option,
+  Pull,
   Queue,
   Schedule,
   Sink,
   Stream,
 } from 'effect'
 import { Headers, HttpTraceContext } from 'effect/http'
-import type { Pull, Tracer } from 'effect'
+import type { Tracer } from 'effect'
 
 import type {
   CoreRequestOptions,
@@ -29,6 +30,8 @@ import type {
   NatsailWorkBudget,
 } from '@natsail/core'
 import {
+  classifyStateNotification,
+  createNatsailBatchWindow,
   createNatsailWorkController,
   defineNatsailBatchPolicy,
   NATS_RUNTIME_ADAPTER,
@@ -693,8 +696,9 @@ function materializeJetStreamEventStream<Value, State, E, R, SourceError, Source
             let cursor = previous.cursor
             let replayDelivered = previous.replayDelivered
             let pending: Array<JetStreamDelivery<Value>> = []
-            let pendingBytes = 0
+            const window = createNatsailBatchWindow(batchPolicy)
             const snapshots: Array<NatsailJetStreamMaterializedState<State>> = []
+            let deliveredSinceSnapshot = false
 
             const snapshot = (): NatsailJetStreamMaterializedState<State> => ({
               phase: 'live',
@@ -708,7 +712,7 @@ function materializeJetStreamEventStream<Value, State, E, R, SourceError, Source
 
               const deliveries = pending
               pending = []
-              pendingBytes = 0
+              window.reset()
               work?.reset()
               return materializer.reduceBatch(data, deliveries).pipe(
                 Effect.tap((nextData) =>
@@ -727,32 +731,12 @@ function materializeJetStreamEventStream<Value, State, E, R, SourceError, Source
 
             for (const event of events) {
               if (event.type === 'delivery') {
-                if (batchPolicy.maxBytes !== undefined) {
-                  const size = batchPolicy.sizeOf!(event.delivery)
-                  if (!Number.isFinite(size) || size < 0) {
-                    return yield* Effect.die(
-                      new TypeError('NATSail batch sizeOf must return a finite non-negative number')
-                    )
-                  }
-                  if (size > batchPolicy.maxBytes) {
-                    return yield* Effect.die(
-                      new RangeError(
-                        `NATSail Effect delivery size ${size} exceeds maxBytes ${batchPolicy.maxBytes}`
-                      )
-                    )
-                  }
-                  if (pending.length > 0 && pendingBytes + size > batchPolicy.maxBytes) {
-                    yield* reducePending()
-                  }
-                  pendingBytes += size
-                }
+                // A throwing admission (bad sizeOf, item above maxBytes) is a defect.
+                const admission = yield* Effect.sync(() => window.admit(event.delivery))
+                if (admission === 'flush-then-append') yield* reducePending()
                 pending.push(event.delivery)
-                if (
-                  (batchPolicy.maxItems !== undefined && pending.length >= batchPolicy.maxItems) ||
-                  (batchPolicy.maxBytes !== undefined && pendingBytes >= batchPolicy.maxBytes)
-                ) {
-                  yield* reducePending()
-                }
+                deliveredSinceSnapshot = true
+                if (window.full()) yield* reducePending()
                 continue
               }
 
@@ -761,10 +745,10 @@ function materializeJetStreamEventStream<Value, State, E, R, SourceError, Source
               replayDelivered = event.catchUp.delivered
               cursor = event.catchUp.cursor ?? cursor
               snapshots.push(snapshot())
+              deliveredSinceSnapshot = false
             }
-            const hasDeliveriesAfterLastSnapshot = pending.length > 0
             yield* reducePending()
-            if (phase === 'live' && hasDeliveriesAfterLastSnapshot) snapshots.push(snapshot())
+            if (phase === 'live' && deliveredSinceSnapshot) snapshots.push(snapshot())
 
             const next: JetStreamMaterializerAccumulator<State> = {
               phase,
@@ -1025,7 +1009,7 @@ function coalesceJetStreamStates<State, E, R>(
 
       let buffered: Snapshot[] = []
       let bufferedIndex = 0
-      let seenLive = false
+      let previousPhase: string | undefined
       let pendingLive: Snapshot | undefined
       let flushAt: number | undefined
       let terminal: Cause.Cause<E | Cause.Done<void>> | undefined
@@ -1045,15 +1029,10 @@ function coalesceJetStreamStates<State, E, R>(
             while (true) {
               while (bufferedIndex < buffered.length) {
                 const value = buffered[bufferedIndex++]!
-                if (value.phase !== 'live') {
+                const notification = classifyStateNotification(previousPhase, value.phase)
+                previousPhase = value.phase
+                if (notification === 'immediate') {
                   flushPending(output)
-                  seenLive = false
-                  output.push(value)
-                  continue
-                }
-
-                if (!seenLive) {
-                  seenLive = true
                   output.push(value)
                   continue
                 }
@@ -1069,7 +1048,8 @@ function coalesceJetStreamStates<State, E, R>(
               }
 
               if (terminal !== undefined) {
-                if (pendingLive !== undefined) {
+                // Normal completion delivers the latest live state; a failure drops it.
+                if (pendingLive !== undefined && Pull.isDoneCause(terminal)) {
                   flushPending(output)
                   return output as [Snapshot, ...Snapshot[]]
                 }

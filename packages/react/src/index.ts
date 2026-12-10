@@ -19,7 +19,12 @@ import type {
   NatsRuntime,
   NatsRuntimeStatusEvent,
 } from '@natsail/core'
-import { defineNatsailBatchPolicy } from '@natsail/core'
+import {
+  classifyStateNotification,
+  createNatsailBatchWindow,
+  defineNatsailBatchPolicy,
+  natsailDefaultScheduler,
+} from '@natsail/core'
 import {
   createJetStreamSessionSource,
   processJetStream,
@@ -106,6 +111,11 @@ interface ResolvedSession<T> {
   key: string
   contract?: string
   source: SessionSource<T>
+}
+
+interface SelectionFailure<T> {
+  handle: SessionHandle<T>
+  snapshot: SessionSnapshot<T>
 }
 
 interface SelectionCache<T, Selected> {
@@ -617,13 +627,15 @@ function useSessionSelection<T, Selected>(
   const selectorRef = useRef(selector)
   const isEqualRef = useRef(isEqual)
   const cacheRef = useRef<SelectionCache<T, Selected> | undefined>(undefined)
+  const failureRef = useRef<SelectionFailure<T> | undefined>(undefined)
   selectorRef.current = selector
   isEqualRef.current = isEqual
 
-  const getSnapshot = useCallback(
-    () => handle?.getSnapshot() ?? (CONNECTING_SNAPSHOT as SessionSnapshot<T>),
-    [handle]
-  )
+  const getSnapshot = useCallback(() => {
+    if (!handle) return CONNECTING_SNAPSHOT as SessionSnapshot<T>
+    const failure = failureRef.current
+    return failure?.handle === handle ? failure.snapshot : handle.getSnapshot()
+  }, [handle])
   const getSelection = useCallback(() => {
     const snapshot = getSnapshot()
     const activeSelector = selectorRef.current
@@ -643,121 +655,114 @@ function useSessionSelection<T, Selected>(
   }, [getSnapshot])
   const subscribe = useCallback(
     (listener: () => void) => {
-      if (!handle) return () => undefined
+      // A failed hook keeps its error snapshot until the handle changes or it remounts.
+      if (!handle || failureRef.current?.handle === handle) return () => undefined
 
       let selected = getSelection()
       let cancelled = false
-      let scheduled = false
+      let failed = false
+      let unsubscribe: () => void = () => undefined
       let cancelScheduled: (() => void) | undefined
-      let pendingCount = 0
-      let pendingBytes = 0
-      let previousValuePhase = cumulativeStatePhase(getSnapshot().value)
-      const notify = (immediate: boolean, snapshot: SessionSnapshot<T>) => {
-        const valuePhase = cumulativeStatePhase(snapshot.value)
-        const phaseTransition =
-          valuePhase !== undefined &&
-          (valuePhase !== 'live' ||
-            (previousValuePhase !== undefined && valuePhase !== previousValuePhase))
-        previousValuePhase = valuePhase
-        if (notifications === 'immediate' || immediate || phaseTransition) {
-          cancelScheduled?.()
-          scheduled = false
+      const window = batchPolicy ? createNatsailBatchWindow(batchPolicy) : undefined
+      let previousPhase = notificationPhase(getSnapshot())
+      const cancelPending = () => {
+        cancelScheduled?.()
+        cancelScheduled = undefined
+      }
+      // A render reads the latest snapshot, so every flush shows all counted values.
+      const flush = () => {
+        cancelPending()
+        window?.clear()
+        if (!cancelled) listener()
+      }
+      // This hook's own policy failure is rendered as its error; the shared session is untouched.
+      const fail = (error: unknown) => {
+        failed = true
+        cancelPending()
+        unsubscribe()
+        failureRef.current = {
+          handle,
+          snapshot: { ...handle.getSnapshot(), phase: 'error', error },
+        }
+        if (!cancelled) listener()
+      }
+      const schedule = () => {
+        if (cancelScheduled) return
+        let active = true
+        let ran = false
+        const run = () => {
+          if (!active) return
+          ran = true
           cancelScheduled = undefined
-          pendingCount = 0
-          pendingBytes = 0
-          listener()
-          return
+          flush()
         }
-        pendingCount += 1
-        if (batchPolicy?.maxBytes !== undefined && snapshot.value !== undefined) {
-          const size = batchPolicy.sizeOf!(snapshot.value)
-          if (!Number.isFinite(size) || size < 0) {
-            throw new TypeError('NATSail batch sizeOf must return a finite non-negative number')
-          }
-          if (size > batchPolicy.maxBytes) {
-            throw new RangeError(
-              `NATSail React selection size ${size} exceeds maxBytes ${batchPolicy.maxBytes}`
-            )
-          }
-          if (pendingBytes > 0 && pendingBytes + size > batchPolicy.maxBytes) {
-            cancelScheduled?.()
-            scheduled = false
-            cancelScheduled = undefined
-            pendingCount = 0
-            pendingBytes = 0
-            listener()
-            return
-          }
-          pendingBytes += size
-        }
-        const countReached =
-          batchPolicy?.maxItems !== undefined && pendingCount >= batchPolicy.maxItems
-        const bytesReached =
-          batchPolicy?.maxBytes !== undefined && pendingBytes >= batchPolicy.maxBytes
-        if (countReached || bytesReached) {
-          cancelScheduled?.()
-          scheduled = false
-          cancelScheduled = undefined
-          pendingCount = 0
-          pendingBytes = 0
-          listener()
-          return
-        }
-        if (scheduled) return
-        scheduled = true
         if (batchPolicy?.maxWaitMs !== undefined) {
-          const scheduledTask = (
-            batchScheduler ?? {
-              now: () => globalThis.performance?.now() ?? Date.now(),
-              schedule: (task: () => void, delayMs: number) => {
-                const timer = setTimeout(task, delayMs)
-                return { cancel: () => clearTimeout(timer) }
-              },
-              yield: () => Promise.resolve(),
-            }
-          ).schedule(() => {
-            scheduled = false
-            pendingCount = 0
-            pendingBytes = 0
-            if (!cancelled) listener()
-          }, batchPolicy.maxWaitMs)
-          cancelScheduled = () => scheduledTask.cancel()
-          return
-        }
-        if (notifications === 'microtask') {
-          queueMicrotask(() => {
-            scheduled = false
-            if (!cancelled) listener()
-          })
-          return
-        }
-
-        if (typeof requestAnimationFrame === 'function') {
-          const frame = requestAnimationFrame(() => {
-            scheduled = false
-            if (!cancelled) listener()
-          })
-          cancelScheduled = () => cancelAnimationFrame(frame)
+          const task = (batchScheduler ?? natsailDefaultScheduler).schedule(
+            run,
+            batchPolicy.maxWaitMs
+          )
+          // A synchronous scheduler already flushed; leave nothing pending.
+          if (ran) return
+          cancelScheduled = () => {
+            active = false
+            task.cancel()
+          }
+        } else if (notifications === 'microtask') {
+          queueMicrotask(run)
+          cancelScheduled = () => {
+            active = false
+          }
+        } else if (typeof requestAnimationFrame === 'function') {
+          const frame = requestAnimationFrame(run)
+          cancelScheduled = () => {
+            active = false
+            cancelAnimationFrame(frame)
+          }
         } else {
-          const timer = setTimeout(() => {
-            scheduled = false
-            if (!cancelled) listener()
-          }, 16)
-          cancelScheduled = () => clearTimeout(timer)
+          const timer = setTimeout(run, 16)
+          cancelScheduled = () => {
+            active = false
+            clearTimeout(timer)
+          }
         }
       }
-      const unsubscribe = handle.subscribe(() => {
+      const notify = (notification: 'immediate' | 'coalesce', snapshot: SessionSnapshot<T>) => {
+        if (notifications === 'immediate' || notification === 'immediate') {
+          flush()
+          return
+        }
+        if (window && snapshot.value !== undefined) {
+          let admission: 'append' | 'flush-then-append'
+          try {
+            admission = window.admit(snapshot.value)
+          } catch (error) {
+            fail(error)
+            return
+          }
+          if (admission === 'flush-then-append' || window.full()) {
+            flush()
+            return
+          }
+        }
+        schedule()
+      }
+      unsubscribe = handle.subscribe(() => {
+        if (failed) return
         const snapshot = getSnapshot()
+        // Follow every phase change, even one the selection ignores.
+        const phase = notificationPhase(snapshot)
+        const notification = classifyStateNotification(previousPhase, phase)
+        previousPhase = phase
         const next = getSelection()
         if (!isEqualRef.current(selected, next)) {
           selected = next
-          notify(false, snapshot)
+          notify(notification, snapshot)
         }
       })
 
       return () => {
         cancelled = true
-        cancelScheduled?.()
+        cancelPending()
         unsubscribe()
       }
     },
@@ -767,10 +772,17 @@ function useSessionSelection<T, Selected>(
   return useSyncExternalStore(subscribe, getSelection, getSelection)
 }
 
-function cumulativeStatePhase(value: unknown): string | undefined {
-  if (typeof value !== 'object' || value === null || !('phase' in value)) return undefined
+/**
+ * Session phase changes notify at once; inside a live session the state phase decides,
+ * so the first value after an empty live session is immediate too.
+ */
+function notificationPhase(snapshot: SessionSnapshot<unknown>): string {
+  if (snapshot.phase !== 'live') return snapshot.phase
+  const value = snapshot.value
+  if (value === undefined) return 'empty'
+  if (typeof value !== 'object' || value === null || !('phase' in value)) return 'live'
   const phase = (value as { phase?: unknown }).phase
-  return typeof phase === 'string' ? phase : undefined
+  return typeof phase === 'string' ? phase : 'live'
 }
 
 function useSessionHandle<T>(

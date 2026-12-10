@@ -26,7 +26,9 @@ Default managed cleanup uses `closeNatsResources({ runtime, sessions })` from `@
 
 `useNatsJetStreamReducer()` accepts a validated reducing definition and returns its atomic replay/live snapshot. `useNatsJetStreamReducerSelector()` can schedule React notifications immediately, in a microtask, or on the next animation frame (the default for both reducer hooks, set with `notifications`). The underlying session still reduces every delivery serially; only rendering is coalesced.
 
-Both reducer hooks also accept the shared `batchPolicy` and an optional `NatsailScheduler`. Count, byte, and time bounds affect React notification delivery only. Replay and recovery phase changes bypass live coalescing.
+Both reducer hooks also accept the shared `batchPolicy` and an optional `NatsailScheduler`. Count, byte, and time bounds affect React notification delivery only, and the counts start again after every render flush. Session error, close, and restart, replay and recovery phase changes, and the first live state render right away; later live states are coalesced.
+
+If `sizeOf` returns a negative or non-finite number, or a live state is larger than `maxBytes`, only that hook fails: it returns an `error` snapshot with the `TypeError` or `NatsailBatchItemTooLargeError` until its key changes or it remounts. The shared session and other hooks keep running.
 
 `useNatsConnection()` follows the runtime-owned connection for advanced nats.js operations without adding an application connection effect.
 
