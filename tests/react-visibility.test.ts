@@ -212,7 +212,7 @@ it('keeps the source while another panel on the same key is selected', async () 
   await view.unmount()
 })
 
-it('resumes a paused panel from its kept value, never from an empty state', async () => {
+it('resumes a remounted panel from its kept value, never from an empty state', async () => {
   const leases: Array<{ start: unknown; accept(text: string): Promise<void>; ready(): void }> = []
   let seq = 0
   const chat = defineSession({
@@ -251,7 +251,8 @@ it('resumes a paused panel from its kept value, never from an empty state', asyn
   await act(async () => lease().ready())
   await act(async () => void (await lease().accept('one')))
 
-  await view.render(createElement(Panel, { paused: true }))
+  // Unmount the panel, so the remounted one can only get the value from the registry's cache.
+  await view.render(createElement(Fragment))
   expect(view.sessions.inspect().checkpoints).toMatchObject([{ key: 'chat' }])
   const shownBeforeResume = shown.length
 

@@ -227,6 +227,23 @@ describe('resumable reducing session source', () => {
     expect(chat.leases).toHaveLength(2)
     await expect(lease.suspend()).resolves.toBeUndefined()
   })
+
+  it('fails the lease instead of hanging when cursorLost throws', async () => {
+    const chat = cursorSource()
+    const broken = new Error('cursorLost threw')
+    const reduced = createResumableReducingSessionSource(chat.source, {
+      ...appendText,
+      cursorLost: () => {
+        throw broken
+      },
+    })
+    const lease = reduced(async () => undefined, { state: ['a'], cursor: 1 })
+
+    chat.lease().fail(new CursorLost('gone'))
+
+    await expect(lease.ready).rejects.toBe(broken)
+    await expect(lease.closed).rejects.toBe(broken)
+  })
 })
 
 const chatDefinition = (source: CursorSessionSource<Message, number>, contract = 'chat:v1') =>
@@ -280,7 +297,8 @@ describe('session registry retain', () => {
     const second = registry.acquire(chatDefinition(chat.source))
     expect(second.getSnapshot()).toMatchObject({
       phase: 'connecting',
-      value: { phase: 'live', data: ['a', 'b'], cursor: 2 },
+      // The kept data shows at once, marked as replaying until the resumed source is ready.
+      value: { phase: 'replaying', data: ['a', 'b'], cursor: 2 },
     })
     expect(chat.lease().start).toEqual({ after: 2 })
     expect(registry.inspect().checkpoints).toEqual([])
@@ -338,7 +356,10 @@ describe('session registry retain', () => {
     await first.release()
 
     const other = registry.acquire(chatDefinition(chat.source, 'chat:v2'))
-    expect(other.getSnapshot()).toMatchObject({ phase: 'connecting', valueRevision: 0 })
+    expect(other.getSnapshot()).toMatchObject({
+      phase: 'connecting',
+      value: { phase: 'replaying', data: [] },
+    })
     expect(chat.lease().start).toBe('start')
     await flush()
     expect(events.checkpoints()).toEqual([
@@ -395,6 +416,81 @@ describe('session registry retain', () => {
       phase: 'connecting',
       value: { data: ['a'], cursor: 1 },
     })
+    await registry.close()
+  })
+
+  it('never shows a session as live when its source closes before it is ready', async () => {
+    const chat = cursorSource()
+    const registry = createSessionRegistry({ retain: {} })
+    const handle = registry.acquire(chatDefinition(chat.source))
+    const phases: string[] = []
+    handle.subscribe(() => phases.push(handle.getSnapshot().phase))
+
+    await chat.lease().close()
+    await flush()
+
+    expect(phases).not.toContain('live')
+    expect(handle.getSnapshot().phase).toBe('closed')
+    await registry.close()
+  })
+
+  it('keeps nothing from a session whose source already closed', async () => {
+    const chat = cursorSource()
+    const registry = createSessionRegistry({ retain: {} })
+    const first = await openLive(registry, chat)
+    await chat.lease().deliver({ seq: 1, text: 'a' })
+    await chat.lease().close()
+    await flush()
+    expect(first.getSnapshot().phase).toBe('closed')
+
+    await first.release()
+    expect(registry.inspect().checkpoints).toEqual([])
+    registry.acquire(chatDefinition(chat.source))
+    expect(chat.lease().start).toBe('start')
+    await registry.close()
+  })
+
+  it('drops what a closing session kept when the reacquired session restarts first', async () => {
+    const chat = cursorSource()
+    const registry = createSessionRegistry({ retain: {} })
+    const first = await openLive(registry, chat)
+    await chat.lease().deliver({ seq: 1, text: 'a' })
+    const closing = gate()
+    chat.lease().close.mockImplementationOnce(() => closing.opened)
+
+    const released = first.release()
+    const second = registry.acquire(chatDefinition(chat.source))
+    const restarted = second.restart()
+    chat.lease().ready()
+    closing.open()
+    await released
+    await restarted
+    await flush()
+
+    // The restart opened fresh, and the closed session's checkpoint is not left behind.
+    expect(chat.lease().start).toBe('start')
+    expect(registry.inspect().checkpoints).toEqual([])
+    await registry.close()
+  })
+
+  it('peeks the active or kept snapshot for a matching contract without claiming it', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const chat = cursorSource()
+    const registry = createSessionRegistry({ retain: { maxAgeMs: 1_000 } })
+    const first = await openLive(registry, chat)
+    await chat.lease().deliver({ seq: 1, text: 'a' })
+    expect(registry.peek('chat', 'chat:v1')).toBe(first.getSnapshot())
+    expect(registry.peek('chat', 'chat:v2')).toBeUndefined()
+
+    await first.release()
+    const kept = registry.peek<Chat>('chat', 'chat:v1')
+    expect(kept).toMatchObject({ phase: 'connecting', value: { data: ['a'] } })
+    // The same object until it changes, and peeking does not claim it.
+    expect(registry.peek('chat', 'chat:v1')).toBe(kept)
+    expect(registry.inspect().checkpoints).toHaveLength(1)
+
+    vi.advanceTimersByTime(1_000)
+    expect(registry.peek('chat', 'chat:v1')).toBeUndefined()
     await registry.close()
   })
 

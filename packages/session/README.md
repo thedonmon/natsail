@@ -78,7 +78,11 @@ const chat = defineSession({
 })
 ```
 
-`retain` is off by default. `maxEntries` defaults to 8 and `maxAgeMs` to five minutes. The oldest kept session is evicted first. Only validated definitions are kept, because the contract is what proves a checkpoint belongs to the source that reads it. An acquire with another contract, or after `maxAgeMs`, discards the entry and starts from the beginning. A session that failed keeps nothing. `registry.close()` drops every kept session.
+`retain` is off by default. `maxEntries` defaults to 8 and `maxAgeMs` to five minutes. The oldest kept session is evicted first. Only validated definitions are kept, because the contract is what proves a checkpoint belongs to the source that reads it. An acquire with another contract, or after `maxAgeMs`, discards the entry and starts from the beginning. A session that failed or whose source already closed keeps nothing. `registry.close()` drops every kept session.
+
+While a resumed session is not ready yet, its kept value is published with phase `replaying`, so it never shows as live before the resume catches up.
+
+`registry.peek(key, contract)` returns the snapshot a new acquire would start from without acquiring anything: the active session's snapshot, or a kept one. It returns the same object until that changes, so a renderer can show a kept value on its very first render, before it holds a handle. The React hooks do this.
 
 While the resumed source catches up, the session phase stays `connecting`, so adapters that keep their last snapshot keep working. If an acquire arrives while the same key is still closing, the new session waits for that close and then resumes from what it kept.
 

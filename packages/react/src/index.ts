@@ -740,7 +740,11 @@ function useSessionSelection<T, Selected>(
     const shown = shownRef.current
     const sameSession = shown?.registry === registry && shown.key === key
     // A paused hook, and one waiting to acquire again, keeps the last snapshot it returned.
-    if (!handle) return sameSession ? shown.snapshot : (CONNECTING_SNAPSHOT as SessionSnapshot<T>)
+    if (!handle) {
+      if (sameSession) return shown.snapshot
+      // Before the hook holds a handle, show what the registry would resume, such as a kept value.
+      return registry.peek<T>(key, contract) ?? (CONNECTING_SNAPSHOT as SessionSnapshot<T>)
+    }
     const failure = failureRef.current
     const snapshot = failure?.handle === handle ? failure.snapshot : handle.getSnapshot()
     // A reacquired session that is still connecting or replaying would erase the value on screen.
@@ -755,7 +759,7 @@ function useSessionSelection<T, Selected>(
     }
     shownRef.current = { registry, key, handle, snapshot }
     return snapshot
-  }, [handle, key, registry, statePhase])
+  }, [contract, handle, key, registry, statePhase])
   const getSelection = useCallback(() => {
     const snapshot = getSnapshot()
     const activeSelector = selectorRef.current
