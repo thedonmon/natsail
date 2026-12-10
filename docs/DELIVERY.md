@@ -6,7 +6,7 @@ This document describes where NATSail starts and stops. It also explains which d
 
 Core NATS delivers live messages. It does not replay messages that arrive while a subscriber is offline.
 
-The runtime uses one connection for Core subscriptions, publish, and request/reply. Each subscription handler runs serially. `runtime.subscribe()` returns a `CoreSubscriptionLease` whose `inspect()` method reports `{ pending, dropped }`. When `maxPending` is set, unread deliveries are buffered in a fixed-capacity ring buffer with `overflow: 'close'` (default, failing `closed` with `NatsSubscriptionOverflowError`) or `overflow: 'drop-oldest'` (keeping the newest `maxPending` messages). Both emit `'core-subscription-overflow'` diagnostics and `'natsail.buffer.signals'` telemetry.
+The runtime uses one connection for Core subscriptions, publish, and request/reply. Each subscription handler runs serially. `runtime.subscribe()` returns a `CoreSubscriptionLease` whose `inspect()` method reports `{ pending, dropped }`. When `maxPending` is set, unread deliveries are buffered in a queue of at most `maxPending` messages, and `overflow` is required: `'close'` fails `closed` with `NatsSubscriptionOverflowError`, and `'drop-oldest'` keeps the newest `maxPending` messages. Both emit `'core-subscription-overflow'` diagnostics and `'natsail.buffer.signals'` telemetry.
 
 `runtime.request()` supports a payload codec, timeout, headers, and an abort signal. NATSail never retries an ambiguous request after it can reach a responder.
 
