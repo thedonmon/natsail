@@ -1398,8 +1398,8 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease, JetStreamProcess
   applyReset(after: number, info: ConsumerInfo): void {
     this.recoveryBoundary = after
     this.retryGap = false
+    // A reset keeps the consumer instance, and a processor still starting has not reconciled it.
     this.controller.applyResetState(after, info)
-    this.consumerCreated = info.created
     this.consumerState = inspectJetStreamProcessorConsumerState(info)
     this.notify()
   }
