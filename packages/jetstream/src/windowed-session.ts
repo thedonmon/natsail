@@ -6,8 +6,14 @@ import type {
 } from '@natsail/core'
 import { defineSession, type SessionDefinition } from '@natsail/session'
 
-import { readEarlierMessages, validateScanLimit, type JetStreamMessage } from './load-earlier.js'
 import {
+  JetStreamDirectGetError,
+  readEarlierMessages,
+  validateScanLimit,
+  type JetStreamMessage,
+} from './load-earlier.js'
+import {
+  isStreamNotFoundError,
   JetStreamResumeError,
   openBatchReducingSession,
   reducingBatchContractSuffix,
@@ -135,8 +141,16 @@ function prepareWindowedSession<T>(options: WindowedJetStreamSessionOptions<T>) 
     ...rest
   } = options
   const scanLimit = validateScanLimit(configuredScanLimit)
-  if (start === 'tail' && typeof options.filter !== 'string') {
-    throw new TypeError("A windowed JetStream session with start 'tail' needs a single filter")
+  if ((options as { resume?: unknown }).resume !== undefined) {
+    throw new TypeError(
+      'A windowed JetStream session cannot resume an event cursor without restoring its window'
+    )
+  }
+  // Direct get treats an empty filter as every subject.
+  if (start === 'tail' && (typeof options.filter !== 'string' || options.filter.length === 0)) {
+    throw new TypeError(
+      "A windowed JetStream session with start 'tail' needs a single non-empty filter"
+    )
   }
   if (codec === null || typeof codec !== 'object' || typeof codec.decode !== 'function') {
     throw new TypeError('A windowed JetStream session requires a NatsPayloadCodec')
@@ -188,6 +202,14 @@ export function createWindowedJetStreamSessionSource<T>(
             rebuild()
             return new Error(`${error.message}; rebuilding the window`, { cause: error })
           }
+          // The consumer reads stream info alongside the tail scan, so either can see it missing.
+          if (start === 'tail' && isStreamNotFoundError(error)) {
+            return new JetStreamDirectGetError(
+              'stream-not-found',
+              subscriptionOptions.stream,
+              error
+            )
+          }
           return error
         },
         initialState: () => new MessageWindow<T>([], 0, 0),
@@ -204,6 +226,7 @@ export function createWindowedJetStreamSessionSource<T>(
                   scanLimit,
                   codec,
                   signal,
+                  confirmRetained: true,
                 })
                 const messages = [...page.messages]
                 return {

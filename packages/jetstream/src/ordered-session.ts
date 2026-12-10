@@ -2531,6 +2531,7 @@ export function openBatchReducingSession<
   const stopSeeding = () => seeding.abort(new JetStreamCatchUpCancelledError())
   config.subscriptionOptions.signal?.addEventListener('abort', stopSeeding, { once: true })
   if (config.subscriptionOptions.signal?.aborted) stopSeeding()
+  let latestSeed: AbortController | undefined
   /** A memory store that seeds state and its first checkpoint when an attempt finds none. */
   const seededStore = (seed: NonNullable<typeof config.seed>): CheckpointStore => {
     const store = createMemoryCheckpointStore()
@@ -2541,16 +2542,31 @@ export function openBatchReducingSession<
       load: async (key) => {
         const saved = await store.load(key)
         if (saved !== undefined) return saved
-        const seeded = await seed(seeding.signal)
-        const checkpoint: StreamCheckpoint = {
-          stream: config.subscriptionOptions.stream,
-          epoch: seeded.epoch,
-          sequence: seeded.after,
+        // A failed attempt can leave its seed running; the next seed cancels it.
+        latestSeed?.abort(new JetStreamCatchUpCancelledError())
+        const run = new AbortController()
+        latestSeed = run
+        const stop = () => run.abort(seeding.signal.reason)
+        seeding.signal.addEventListener('abort', stop, { once: true })
+        if (seeding.signal.aborted) stop()
+        try {
+          const seeded = await seed(run.signal)
+          // Only the newest seed of the current generation may write state.
+          if (latestSeed !== run || generation !== rebuilds) {
+            throw new JetStreamCatchUpCancelledError()
+          }
+          const checkpoint: StreamCheckpoint = {
+            stream: config.subscriptionOptions.stream,
+            epoch: seeded.epoch,
+            sequence: seeded.after,
+          }
+          state = seeded.state
+          await store.save(key, checkpoint)
+          return checkpoint
+        } finally {
+          seeding.signal.removeEventListener('abort', stop)
+          if (latestSeed === run) latestSeed = undefined
         }
-        // A rebuild owns the state; a stale attempt's seed must not replace it.
-        if (generation === rebuilds) state = seeded.state
-        await store.save(key, checkpoint)
-        return checkpoint
       },
     }
   }
