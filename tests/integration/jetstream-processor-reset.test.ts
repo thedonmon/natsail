@@ -1173,13 +1173,17 @@ describe('durable JetStream processor reset', () => {
       await client.publish(subject, `m${seq}`)
     }
 
+    const ctrl = controller('owned')
+    await expect(ctrl.reconcile()).resolves.toMatchObject({ status: 'created' })
+
+    // A bound processor never deletes the consumer, so the replacement outlives its failure.
     const entered = deferred<void>()
     const release = deferred<void>()
     const lease = processJetStream(
       runtime,
       {
         stream,
-        consumer: { mode: 'owned', name: consumer },
+        consumer: { mode: 'bind', name: consumer },
         filter: subject,
         start: 'all',
         acknowledgement: { mode: 'confirmed', timeoutMs: 2_000 },
@@ -1222,7 +1226,6 @@ describe('durable JetStream processor reset', () => {
       return reply
     }
 
-    const ctrl = controller('owned')
     const paused = pullStopped()
     const failed = ctrl.reset({ after: 0 })
     const replaced = ctrl.delete().then(() => ctrl.reconcile())
@@ -1252,13 +1255,17 @@ describe('durable JetStream processor reset', () => {
       await client.publish(subject, `m${seq}`)
     }
 
+    const ctrl = controller('owned')
+    await expect(ctrl.reconcile()).resolves.toMatchObject({ status: 'created' })
+
+    // A bound processor never deletes the consumer, so the replacement outlives its failure.
     const entered = deferred<void>()
     const release = deferred<void>()
     const lease = processJetStream(
       runtime,
       {
         stream,
-        consumer: { mode: 'owned', name: consumer },
+        consumer: { mode: 'bind', name: consumer },
         filter: subject,
         start: 'all',
         acknowledgement: { mode: 'confirmed', timeoutMs: 2_000 },
@@ -1297,7 +1304,6 @@ describe('durable JetStream processor reset', () => {
       return reply
     }
 
-    const ctrl = controller('owned')
     const abort = new AbortController()
     const paused = pullStopped()
     const reset = ctrl.reset({ after: 0, signal: abort.signal })
