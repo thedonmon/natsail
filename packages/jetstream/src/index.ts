@@ -80,3 +80,17 @@ export {
   type KvSessionOptions,
   type KvSessionSnapshot,
 } from './kv-session.js'
+
+export {
+  createWindowedJetStreamSessionSource,
+  defineWindowedJetStreamSession,
+  type JetStreamMessageWindow,
+  type WindowedJetStreamSessionOptions,
+} from './windowed-session.js'
+
+export {
+  loadEarlierJetStreamMessages,
+  type JetStreamMessage,
+  type JetStreamMessagePage,
+  type LoadEarlierJetStreamMessagesOptions,
+} from './load-earlier.js'
