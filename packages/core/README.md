@@ -149,7 +149,9 @@ Use [`@natsail/opentelemetry`](../opentelemetry/README.md) to send the same even
 
 `NatsailWorkBudget` combines `yieldAfterMs` with one injectable `NatsailScheduler` (`now`, `schedule`, and `yield`). `createNatsailWorkController()` lets serial reducer loops yield cooperatively without running reducer calls concurrently. `natsailDefaultScheduler` uses the host monotonic clock and timers; tests can provide a manual scheduler.
 
-`runtime.request()` uses the shared connection with a response codec or raw-message decoder and optional timeout, headers, and abort signal. It does not replay a request whose outcome may be ambiguous.
+`runtime.request()` uses the shared connection with a response codec or raw-message decoder and optional timeout, headers, and abort signal. It does not replay a request whose outcome may be ambiguous, and fails immediately when there are no responders.
+
+`runtime.requestMany()` sends one scatter-gather request over the shared connection and returns an `AsyncIterable<T>`. Supply `maxResponses` (required positive integer), optional `timeoutMs` (default 5 seconds), `stallMs` (idle gap after each response, strictly less than `timeoutMs`), `until(value, message)` to stop after yielding a matching response, `headers`, and `signal`. Like `runtime.request()`, it fails immediately with `NoRespondersError` when there are no responders. Aborting `signal` or closing the runtime rejects with `NatsRuntimeRequestAbortedError` (`code: 'request-aborted'`), and breaking out of `for await` stops the underlying nats.js iterator and cancels its mux subscription and timers immediately.
 
 `runtime.connection()` exposes the runtime-owned nats.js connection for operations without a managed NATSail seam. Consumers must not close or drain that connection.
 
