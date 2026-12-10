@@ -1236,6 +1236,80 @@ describe('durable JetStream processor reset', () => {
     expect(resyncedConsumers).toEqual([original.created])
   })
 
+  it('finishes an aborted reset before operations queued behind it delete and recreate the consumer', async () => {
+    const {
+      client,
+      consumer,
+      controller,
+      manager,
+      pullStopped,
+      runtime,
+      runtimeConnection,
+      stream,
+      subject,
+    } = await fixture('reset-abort-then-replace')
+    for (let seq = 1; seq <= 3; seq += 1) {
+      await client.publish(subject, `m${seq}`)
+    }
+
+    const entered = deferred<void>()
+    const release = deferred<void>()
+    const lease = processJetStream(
+      runtime,
+      {
+        stream,
+        consumer: { mode: 'owned', name: consumer },
+        filter: subject,
+        start: 'all',
+        acknowledgement: { mode: 'confirmed', timeoutMs: 2_000 },
+        codec: natsCodecs.text,
+      },
+      async ({ cursor }) => {
+        if (cursor.sequence === 1) {
+          entered.resolve()
+          await release.promise
+        }
+      }
+    )
+    closeAfterTest.push(() => lease.close().catch(() => undefined))
+    await lease.ready
+    await entered.promise
+    const original = await manager.consumers.info(stream, consumer)
+
+    // The paused processor finishes its handler, and so starts the abandoned reset's resync,
+    // once the replacement consumer exists or, if the queued operations wait as they should,
+    // once a moment has passed.
+    const fallback = setTimeout(() => release.resolve(), 500)
+    closeAfterTest.push(async () => clearTimeout(fallback))
+    const resetPrefix = `$JS.API.CONSUMER.RESET.${stream}.${consumer}`
+    const createPrefix = `$JS.API.CONSUMER.CREATE.${stream}.${consumer}`
+    const resyncedConsumers: string[] = []
+    const request = runtimeConnection.request
+    closeAfterTest.push(async () => {
+      runtimeConnection.request = request
+    })
+    runtimeConnection.request = async function (requested, ...rest) {
+      if (requested.startsWith(createPrefix)) release.resolve()
+      const reply = await request.call(runtimeConnection, requested, ...rest)
+      if (requested.startsWith(resetPrefix)) {
+        resyncedConsumers.push(reply.json<{ created: string }>().created)
+      }
+      return reply
+    }
+
+    const ctrl = controller('owned')
+    const abort = new AbortController()
+    const paused = pullStopped()
+    const reset = ctrl.reset({ after: 0, signal: abort.signal })
+    const replaced = ctrl.delete().then(() => ctrl.reconcile())
+    await paused
+    abort.abort(new Error('operator cancelled'))
+    await expect(reset).rejects.toThrow('operator cancelled')
+
+    await expect(replaced).resolves.toMatchObject({ status: 'created' })
+    expect(resyncedConsumers).toEqual([original.created])
+  })
+
   it('does not hold the recovery boundary of a processor that had not started pulling when a reset failed', async () => {
     const { client, consumer, controller, manager, runtime, runtimeConnection, stream, subject } =
       await fixture('reset-failure-unstarted')
