@@ -36,7 +36,20 @@ import {
   type RuntimeResourceAllocation,
   type SubscriptionLease,
 } from '@natsail/core'
-import { defineSession, type SessionDefinition, type SessionReducer } from '@natsail/session'
+import {
+  JetStreamResumeError,
+  type JetStreamResumeErrorCode,
+  type JetStreamResumeErrorDetails,
+} from './resume-error.js'
+
+export { JetStreamResumeError, type JetStreamResumeErrorCode, type JetStreamResumeErrorDetails }
+import {
+  defineSession,
+  type ResumableSubscriptionLease,
+  type SessionDefinition,
+  type SessionReducer,
+  type SessionSourceStart,
+} from '@natsail/session'
 import {
   brokeredJetStreamTransport,
   validateBrokeredJetStreamTransport,
@@ -267,37 +280,6 @@ export interface JetStreamCheckpointCoalescing {
   readonly maxWaitMs?: number
   /** Timer host for `maxWaitMs`. Defaults to the host scheduler. */
   readonly scheduler?: NatsailScheduler
-}
-
-export type JetStreamResumeErrorCode =
-  | 'checkpoint-stream-mismatch'
-  | 'checkpoint-epoch-mismatch'
-  | 'checkpoint-scope-mismatch'
-  | 'retention-gap'
-
-export interface JetStreamResumeErrorDetails {
-  checkpointSequence?: number
-  firstAvailableSequence?: number
-}
-
-export class JetStreamResumeError extends Error {
-  readonly name = 'JetStreamResumeError'
-  readonly checkpointSequence?: number
-  readonly firstAvailableSequence?: number
-
-  constructor(
-    readonly code: JetStreamResumeErrorCode,
-    message: string,
-    details: JetStreamResumeErrorDetails = {}
-  ) {
-    super(message)
-    if (details.checkpointSequence !== undefined) {
-      this.checkpointSequence = details.checkpointSequence
-    }
-    if (details.firstAvailableSequence !== undefined) {
-      this.firstAvailableSequence = details.firstAvailableSequence
-    }
-  }
 }
 
 export class JetStreamDuplicateError extends Error {
@@ -2609,6 +2591,16 @@ export function reducingBatchContractSuffix<T>(
   return `batch:${JSON.stringify(batchContract)}|work:${JSON.stringify(workContract)}`
 }
 
+/** A reduced state and the cursor of the newest delivery folded into it. */
+export interface JetStreamReducerCheckpoint<State> {
+  readonly state: State
+  readonly cursor: StreamCursor
+}
+
+/** A reducing session lease that a session registry can suspend and later resume. */
+export type ResumableJetStreamLease<Value, State> = JetStreamLease<Value> &
+  ResumableSubscriptionLease<JetStreamReducerCheckpoint<State>>
+
 /** @internal */
 export interface JetStreamSeed<State> {
   readonly state: State
@@ -2644,7 +2636,7 @@ export interface BatchReducingSessionConfig<
    * sequence its consumer starts after. It replaces `subscriptionOptions.start` and runs when that
    * attempt loads its in-memory checkpoint, so its time counts as checkpoint load time.
    */
-  readonly seed?: (signal: AbortSignal) => Promise<JetStreamSeed<State>>
+  readonly seed?: (signal: AbortSignal) => Promise<JetStreamSeed<State> | undefined>
   readonly applyBatch: (
     state: State,
     deliveries: readonly JetStreamDelivery<Value>[],
@@ -2652,6 +2644,13 @@ export interface BatchReducingSessionConfig<
   ) => State | Promise<State>
   /** Runs each time replay catches up, before that state is published. */
   readonly onCatchUp?: (state: State) => State
+  /**
+   * A kept state and the cursor folded into it. The first attempt starts from it, after its
+   * cursor; a rebuild never does.
+   */
+  readonly resumeFrom?: JetStreamReducerCheckpoint<State> | undefined
+  /** Adds `suspend()` to the lease, so a session registry can keep and resume it. */
+  readonly resumable?: boolean
   readonly buildSnapshot: (base: JetStreamStateSnapshot<State>) => Snapshot
 }
 
@@ -2667,8 +2666,23 @@ export function openBatchReducingSession<
 >(
   config: BatchReducingSessionConfig<Value, State, Snapshot>,
   accept: (value: Snapshot) => Promise<void>
-): JetStreamLease<Value> {
+): JetStreamLease<Value> & Partial<ResumableJetStreamLease<Value, State>> {
   const { runtime, batchPolicy } = config
+  // Used by the first attempt only, so a rebuild replays from the configured start.
+  let resumeFrom = config.resumeFrom
+  const seed: BatchReducingSessionConfig<Value, State, Snapshot>['seed'] =
+    resumeFrom || config.seed
+      ? async (signal) => {
+          const from = resumeFrom
+          if (from === undefined) return config.seed?.(signal)
+          resumeFrom = undefined
+          return {
+            state: from.state,
+            after: from.cursor.sequence,
+            epoch: from.cursor.epoch ?? UNREAD_STREAM_EPOCH,
+          }
+        }
+      : undefined
   // Create the memory checkpoint with each logical source lease. It survives
   // package-owned retries, but a registry restart rebuilds state from replay.
   // Saves coalesce per batch; every attempt flushes its applied cursor before it ends.
@@ -2700,6 +2714,8 @@ export function openBatchReducingSession<
           if (latestSeed !== run || generation !== rebuilds) {
             throw new JetStreamCatchUpCancelledError()
           }
+          // No seed: the attempt starts from the configured start.
+          if (seeded === undefined) return undefined
           const checkpoint: StreamCheckpoint = {
             stream: config.subscriptionOptions.stream,
             epoch: seeded.epoch,
@@ -2719,17 +2735,18 @@ export function openBatchReducingSession<
     ...config.subscriptionOptions,
     resume: {
       key: 'logical-session',
-      store: config.seed ? seededStore(config.seed) : createMemoryCheckpointStore(),
+      store: seed ? seededStore(seed) : createMemoryCheckpointStore(),
       coalesce: { maxItems: batchPolicy.maxItems! },
     },
   })
   let rebuilds = 0
   let effectiveOptions = withCheckpoint()
-  let state = config.initialState()
+  // A resumed session shows its kept state from the first snapshot, never an empty one.
+  let state = resumeFrom ? resumeFrom.state : config.initialState()
   let hydrated = false
   let hydrating: Promise<void> | undefined
   let rebuildRequested = false
-  let cursor: StreamCursor | undefined
+  let cursor: StreamCursor | undefined = resumeFrom?.cursor
   let replayDelivered = 0
   let restarts = 0
   let publishedPhase: JetStreamStatePhase = 'replaying'
@@ -2767,12 +2784,28 @@ export function openBatchReducingSession<
     return update
   }
 
-  const transformError =
-    config.transformError &&
-    ((error: unknown) =>
-      config.transformError!(error, () => {
-        rebuildRequested = true
-      }))
+  const requestRebuild = () => {
+    rebuildRequested = true
+  }
+  // A kept cursor the stream can no longer serve, or one from another stream or stream
+  // incarnation, rebuilds once from the configured start. Only before the resumed session first
+  // catches up; later, the same errors mean what they mean for a fresh session.
+  let resumeRebuildable = config.resumeFrom !== undefined
+  const transformError = (error: unknown) => {
+    if (
+      resumeRebuildable &&
+      !hydrated &&
+      error instanceof JetStreamResumeError &&
+      (error.code === 'retention-gap' ||
+        error.code === 'checkpoint-epoch-mismatch' ||
+        error.code === 'checkpoint-stream-mismatch')
+    ) {
+      resumeRebuildable = false
+      requestRebuild()
+      return new Error(`${error.message}; rebuilding from the start`, { cause: error })
+    }
+    return config.transformError ? config.transformError(error, requestRebuild) : error
+  }
 
   let closing = false
   /** The phase to publish now, or nothing once the session is closing or has failed. */
@@ -2893,16 +2926,50 @@ export function openBatchReducingSession<
     })
     .catch(() => undefined)
 
+  const close = () => {
+    closing = true
+    stopSeeding()
+    activeBatcher?.cancel()
+    return lease.close()
+  }
+  let suspension: Promise<JetStreamReducerCheckpoint<State> | undefined> | undefined
+  const suspend = () =>
+    (suspension ??= (async () => {
+      const phase = lease.inspect().phase
+      const ended =
+        closing ||
+        config.subscriptionOptions.signal?.aborted === true ||
+        phase === 'closed' ||
+        phase === 'error'
+      // A pending rebuild means the state and cursor are the ones being thrown away.
+      const discarded = rebuildRequested
+      // A partial batch is dropped; its deliveries come again after the kept cursor.
+      await close().catch(() => undefined)
+      await activeBatcher?.settled()
+      const failed = await lease.closed.then(
+        () => false,
+        () => true
+      )
+      if (ended || discarded || failed || rebuildRequested || cursor === undefined) {
+        return undefined
+      }
+      // State and cursor only change together, in a batch or at catch-up.
+      const checkpoint = { state, cursor }
+      // The last value matches the checkpoint and is no longer live until a resume is ready.
+      try {
+        await publish('replaying')
+      } catch {
+        return undefined
+      }
+      return checkpoint
+    })())
+
   return {
     ready,
     caughtUp,
     closed: lease.closed,
-    close: () => {
-      closing = true
-      stopSeeding()
-      activeBatcher?.cancel()
-      return lease.close()
-    },
+    close,
+    ...(config.resumable ? { suspend } : {}),
     inspect: () => lease.inspect(),
     subscribe: (listener) => lease.subscribe(listener),
   } satisfies JetStreamLease<Value>
@@ -2917,7 +2984,10 @@ export function createReducingJetStreamSessionSource<Value, State>(
   runtime: NatsRuntime,
   options: ReducingJetStreamSessionOptions<Value> | BrokeredReducingJetStreamSessionOptions<Value>,
   reducer: JetStreamStateReducer<Value, State>
-): (accept: (value: JetStreamStateSnapshot<State>) => Promise<void>) => JetStreamLease<Value> {
+): (
+  accept: (value: JetStreamStateSnapshot<State>) => Promise<void>,
+  checkpoint?: JetStreamReducerCheckpoint<State>
+) => ResumableJetStreamLease<Value, State> {
   if (reducer.scope.length === 0) throw new TypeError('JetStream reducer scope must not be empty')
   if ('resume' in options && options.resume) {
     throw new TypeError(
@@ -2940,16 +3010,22 @@ export function createReducingJetStreamSessionSource<Value, State>(
     ? brokeredSubscriptionOptions(targetOptions, 'all')
     : targetOptions
 
-  return (accept) =>
+  return (accept, checkpoint) =>
     openBatchReducingSession(
       {
         runtime,
         subscriptionOptions,
-        ...(brokered ? { transport: brokeredJetStreamTransport(runtime, brokered) } : {}),
+        ...(brokered
+          ? {
+              transport: brokeredJetStreamTransport(runtime, brokered, checkpoint?.cursor.stream),
+            }
+          : {}),
         recovery,
         batchPolicy,
         scheduler,
         workBudget,
+        resumable: true,
+        resumeFrom: checkpoint,
         initialState: () => reducer.initial(),
         applyBatch: async (state, deliveries, work) => {
           work?.reset()
@@ -2963,7 +3039,7 @@ export function createReducingJetStreamSessionSource<Value, State>(
         buildSnapshot: (base) => base,
       },
       accept
-    )
+    ) as ResumableJetStreamLease<Value, State>
 }
 
 function isBrokered<T extends { readonly transport?: unknown }>(
@@ -2984,6 +3060,7 @@ export function defineReducingJetStreamSession<Value, State>(
     ? JSON.stringify({
         kind: 'jetstream-brokered',
         heartbeatMs: validateBrokeredJetStreamTransport(effectiveOptions.transport),
+        scope: effectiveOptions.transport.scope,
         recovery: recoveryContract(effectiveOptions.recovery),
       })
     : sessionContract(effectiveOptions)
@@ -2994,17 +3071,8 @@ export function defineReducingJetStreamSession<Value, State>(
   })
 }
 
-/** Where a cursor session source starts: fresh, or after a cursor the caller already applied. */
-export type SessionSourceStart<Cursor> = 'start' | { readonly after: Cursor }
-
-/** A session source that can start after a known cursor. */
-export type CursorSessionSource<Value, Cursor> = (
-  accept: (value: Value) => Promise<void>,
-  start: SessionSourceStart<Cursor>
-) => SubscriptionLease
-
 /**
- * A {@link CursorSessionSource} whose cursor is the stream sequence in `delivery.cursor.sequence`.
+ * A `CursorSessionSource` from @natsail/session whose cursor is the stream sequence in `delivery.cursor.sequence`.
  * `'start'` opens the broker with no `afterSequence`.
  */
 export type BrokeredJetStreamSessionSource<T> = (

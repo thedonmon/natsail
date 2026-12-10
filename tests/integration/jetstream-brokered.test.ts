@@ -6,13 +6,14 @@ import {
   createNatsRuntime,
   natsCodecs,
   type NatsRuntimeEvent,
-  type SubscriptionLease,
 } from '@natsail/core'
 import {
   BrokeredJetStreamError,
   createBrokeredJetStreamSessionSource,
   createReducingJetStreamSessionSource,
+  defineReducingJetStreamSession,
   JetStreamDecodeError,
+  JetStreamResumeError,
   type BrokeredJetStreamConsumer,
   type BrokeredJetStreamSessionSourceOptions,
   type BrokeredJetStreamTransport,
@@ -20,20 +21,19 @@ import {
   type JetStreamStateSnapshot,
 } from '@natsail/jetstream'
 
-import { connectToTestNats, uniqueSubject } from './helpers.js'
+import {
+  createSessionRegistry,
+  type CursorSessionSource,
+  type SessionSourceStart,
+} from '@natsail/session'
 
-// The shared resume contract, declared where it is consumed; the brokered source must fit it.
-type SessionSourceStart<Cursor> = 'start' | { readonly after: Cursor }
-type CursorSessionSource<Value, Cursor> = (
-  accept: (value: Value) => Promise<void>,
-  start: SessionSourceStart<Cursor>
-) => SubscriptionLease
+import { connectToTestNats, uniqueSubject } from './helpers.js'
 
 const HEARTBEAT_MS = 500
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const json = natsCodecs.json<number>()
 
-type OpenReply = BrokeredJetStreamConsumer | { error: string }
+type OpenReply = BrokeredJetStreamConsumer | { error: string; retentionGap?: true }
 
 describe('brokered JetStream push consumers', () => {
   const cleanups: Array<() => Promise<void>> = []
@@ -46,13 +46,18 @@ describe('brokered JetStream push consumers', () => {
    * A tiny trusted broker: a Core responder that creates a real push consumer (flow control,
    * idle heartbeats, AckNone) for each open and deletes it on close.
    */
-  async function fixture(prefix: string, heartbeatMs = HEARTBEAT_MS) {
+  async function fixture(prefix: string, heartbeatMs = HEARTBEAT_MS, maxMessages?: number) {
     const admin = await connectToTestNats()
     const manager = await jetstreamManager(admin)
     const client = jetstream(admin)
     const stream = `BROKERED_${crypto.randomUUID().replaceAll('-', '_').toUpperCase()}`
     const subject = uniqueSubject(prefix)
-    await manager.streams.add({ name: stream, subjects: [subject], storage: StorageType.Memory })
+    await manager.streams.add({
+      name: stream,
+      subjects: [subject],
+      storage: StorageType.Memory,
+      ...(maxMessages === undefined ? {} : { max_msgs: maxMessages }),
+    })
     const runtime = createNatsRuntime({ connect: () => connectToTestNats() })
     const events: NatsRuntimeEvent[] = []
     void (async () => {
@@ -73,10 +78,13 @@ describe('brokered JetStream push consumers', () => {
       keepClosed: false,
       /** Name the stream and consumer in each open reply. */
       named: false,
+      /** Serve another stream than the fixture's from the next open. */
+      stream: undefined as string | undefined,
     }
     const openSubject = uniqueSubject(`${prefix}-open`)
     const closeSubject = uniqueSubject(`${prefix}-close`)
     const reply = (message: Msg, value: unknown) => message.respond(JSON.stringify(value))
+    const consumerStreams = new Map<string, string>()
     const openResponder = admin.subscribe(openSubject, {
       callback: (_error, message) => void open(message),
     })
@@ -88,8 +96,16 @@ describe('brokered JetStream push consumers', () => {
         reply(message, { error: 'broker unavailable' })
         return
       }
+      const served = broker.stream ?? stream
+      if (afterSequence !== undefined) {
+        const { state } = await manager.streams.info(served)
+        if (afterSequence + 1 < state.first_seq) {
+          reply(message, { error: `sequence ${afterSequence + 1} is gone`, retentionGap: true })
+          return
+        }
+      }
       const deliverSubject = broker.deliverSubject ?? createInbox()
-      const info = await manager.consumers.add(stream, {
+      const info = await manager.consumers.add(served, {
         deliver_subject: deliverSubject,
         ack_policy: AckPolicy.None,
         flow_control: true,
@@ -99,10 +115,11 @@ describe('brokered JetStream push consumers', () => {
           : { deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: afterSequence + 1 }),
       })
       broker.consumers.set(deliverSubject, info.name)
+      consumerStreams.set(deliverSubject, served)
       reply(message, {
         deliverSubject,
         pending: info.num_pending,
-        ...(broker.named ? { stream, consumer: info.name } : {}),
+        ...(broker.named ? { stream: served, consumer: info.name } : {}),
       })
     }
     const closeResponder = admin.subscribe(closeSubject, {
@@ -113,11 +130,14 @@ describe('brokered JetStream push consumers', () => {
       broker.closes.push(deliverSubject)
       const name = broker.consumers.get(deliverSubject)
       if (name && !broker.keepClosed) {
-        await manager.consumers.delete(stream, name).catch(() => undefined)
+        await manager.consumers
+          .delete(consumerStreams.get(deliverSubject) ?? stream, name)
+          .catch(() => undefined)
       }
       reply(message, {})
     }
     const transport: BrokeredJetStreamTransport = {
+      scope: 'values',
       heartbeatMs,
       async open({ afterSequence, signal }) {
         const response = await runtime.request<OpenReply>({
@@ -126,7 +146,11 @@ describe('brokered JetStream push consumers', () => {
           codec: natsCodecs.json<OpenReply>(),
           signal,
         })
-        if ('error' in response) throw new Error(response.error)
+        if ('error' in response) {
+          throw response.retentionGap
+            ? new JetStreamResumeError('retention-gap', response.error)
+            : new Error(response.error)
+        }
         return response
       },
       async close({ deliverSubject }) {
@@ -232,6 +256,103 @@ describe('brokered JetStream push consumers', () => {
     ])
     expect(snapshots.at(-1)?.cursor).toEqual({ stream: setup.stream, sequence: 4 })
     expect(setup.broker.opens).toEqual([undefined])
+  })
+
+  it('resumes a kept session after its cursor through a session registry', async () => {
+    const setup = await fixture('brokered-retained')
+    await setup.publish(1, 2, 3)
+    const registry = createSessionRegistry({ retain: {} })
+    cleanups.unshift(() => registry.close())
+    const definition = defineReducingJetStreamSession(
+      setup.runtime,
+      'values',
+      { transport: setup.transport, codec: json },
+      { scope: 'values', initial: (): readonly number[] => [], reduce: (state, { value }) => [...state, value] }
+    )
+    const first = registry.acquire(definition)
+    await first.ready
+    await first.release()
+
+    await setup.publish(4)
+    const second = registry.acquire(definition)
+    expect(second.getSnapshot().value).toMatchObject({ phase: 'replaying', data: [1, 2, 3] })
+    await second.ready
+    expect(second.getSnapshot().value).toMatchObject({ phase: 'live', data: [1, 2, 3, 4] })
+    expect(setup.broker.opens).toEqual([undefined, 3])
+  })
+
+  it('rebuilds once from the start when the broker no longer has the kept cursor', async () => {
+    const setup = await fixture('brokered-retained-gap', HEARTBEAT_MS, 2)
+    await setup.publish(1, 2)
+    const registry = createSessionRegistry({ retain: {} })
+    cleanups.unshift(() => registry.close())
+    const definition = defineReducingJetStreamSession(
+      setup.runtime,
+      'values',
+      { transport: setup.transport, codec: json },
+      { scope: 'values', initial: (): readonly number[] => [], reduce: (state, { value }) => [...state, value] }
+    )
+    const first = registry.acquire(definition)
+    await first.ready
+    await first.release()
+
+    // The stream keeps two messages, so sequence 3 is gone before the resume.
+    await setup.publish(3, 4, 5)
+    const second = registry.acquire(definition)
+    await second.ready
+    expect(second.getSnapshot().value).toMatchObject({ phase: 'live', data: [4, 5] })
+    expect(setup.broker.opens).toEqual([undefined, 2, undefined])
+  })
+
+  it('never resumes a kept checkpoint through a transport with another scope', async () => {
+    const setup = await fixture('brokered-retained-scope')
+    await setup.publish(1, 2)
+    const registry = createSessionRegistry({ retain: {} })
+    cleanups.unshift(() => registry.close())
+    const define = (scope: string) =>
+      defineReducingJetStreamSession(
+        setup.runtime,
+        'values',
+        { transport: { ...setup.transport, scope }, codec: json },
+        { scope: 'values', initial: (): readonly number[] => [], reduce: (state, { value }) => [...state, value] }
+      )
+    const first = registry.acquire(define('values'))
+    await first.ready
+    await first.release()
+
+    const second = registry.acquire(define('other-view'))
+    await second.ready
+    expect(second.getSnapshot().value).toMatchObject({ data: [1, 2] })
+    expect(setup.broker.opens).toEqual([undefined, undefined])
+  })
+
+  it('rebuilds once when the broker now serves another stream than the kept cursor', async () => {
+    const setup = await fixture('brokered-retained-stream')
+    await setup.publish(1, 2)
+    const registry = createSessionRegistry({ retain: {} })
+    cleanups.unshift(() => registry.close())
+    const definition = defineReducingJetStreamSession(
+      setup.runtime,
+      'values',
+      { transport: setup.transport, codec: json },
+      { scope: 'values', initial: (): readonly number[] => [], reduce: (state, { value }) => [...state, value] }
+    )
+    const first = registry.acquire(definition)
+    await first.ready
+    await first.release()
+
+    // The broker now serves another stream, which has messages after the kept sequence.
+    const other = `${setup.stream}_OTHER`
+    const otherSubject = `${setup.subject}.other`
+    await setup.manager.streams.add({ name: other, subjects: [otherSubject], storage: StorageType.Memory })
+    cleanups.push(() => setup.manager.streams.delete(other).then(() => undefined))
+    for (const value of [7, 8, 9, 10]) await setup.client.publish(otherSubject, JSON.stringify(value))
+    setup.broker.stream = other
+
+    const second = registry.acquire(definition)
+    await second.ready
+    expect(second.getSnapshot().value).toMatchObject({ phase: 'live', data: [7, 8, 9, 10] })
+    expect(setup.broker.opens).toEqual([undefined, 2, undefined])
   })
 
   it('starts after a cursor and reports replay until it catches up', async () => {
