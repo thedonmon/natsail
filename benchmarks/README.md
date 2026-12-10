@@ -51,3 +51,12 @@ The per-tab cost should stay flat as tabs grow. A rising per-tab cost means some
 pnpm exec vitest bench --run --reporter=verbose tests/reducing-session-replay.bench.ts
 ```
 
+## Core subscription loop
+
+`benchmarks/core-subscription-loop.mjs` measures the per-message overhead of `runtime.subscribe()` with synchronous `natsCodecs.text` decoding and a synchronous handler across in-memory unbounded (`for await`) and bounded (`maxPending`) deliveries:
+
+```sh
+pnpm --silent --filter @natsail/core build
+node benchmarks/core-subscription-loop.mjs --messages=200000 --iterations=5
+```
+

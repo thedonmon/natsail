@@ -66,10 +66,39 @@ type PayloadDecoding<T, Message, Decoded = T> =
   | { codec: NatsPayloadCodec<T>; decode?: never }
   | { codec?: never; decode: (message: Message) => Decoded }
 
+export type CoreSubscriptionOverflowPolicy = 'drop-oldest' | 'close'
+
 export interface CoreSubscriptionBaseOptions {
   subject: string
   queue?: string
   signal?: AbortSignal
+  /** Maximum unread messages buffered for this subscription. Counts against `limits.maxBufferedMessages`. */
+  maxPending?: number
+  /** Policy when `maxPending` is full. Required with `maxPending`, and only valid with it. */
+  overflow?: CoreSubscriptionOverflowPolicy
+}
+
+export interface CoreSubscriptionInspection {
+  readonly pending: number
+  /** Received messages that will never reach the handler. Always 0 without `maxPending`. */
+  readonly dropped: number
+}
+
+export interface CoreSubscriptionLease extends SubscriptionLease {
+  /** Returns current queued message count and total dropped messages. */
+  inspect(): CoreSubscriptionInspection
+}
+
+export class NatsSubscriptionOverflowError extends Error {
+  readonly name = 'NatsSubscriptionOverflowError'
+  readonly code = 'core-subscription-overflow' as const
+
+  constructor(
+    readonly subject: string,
+    readonly maxPending: number
+  ) {
+    super(`Core NATS subscription on "${subject}" exceeded maxPending limit (${maxPending})`)
+  }
 }
 
 export type CoreSubscriptionOptions<T> = CoreSubscriptionBaseOptions & PayloadDecoding<T, Msg>
@@ -736,7 +765,10 @@ export interface NatsRuntime {
   /** Sends one request through the shared connection without replaying an ambiguous attempt. */
   request<T>(options: CoreRequestOptions<T>): Promise<T>
   /** Creates an ephemeral Core NATS subscription. */
-  subscribe<T>(options: CoreSubscriptionOptions<T>, handler: MessageHandler<T>): SubscriptionLease
+  subscribe<T>(
+    options: CoreSubscriptionOptions<T>,
+    handler: MessageHandler<T>
+  ): CoreSubscriptionLease
   /** Returns a point-in-time view of owned connection and resource state. */
   inspect(): NatsRuntimeInspection
   /** Stops every subscription and drains the owned NATS connection. */
@@ -895,6 +927,10 @@ function decodePayload<T, Message extends { data: Uint8Array }>(
   return options.codec ? options.codec.decode(message.data) : options.decode!(message)
 }
 
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return typeof (value as Partial<PromiseLike<unknown>> | null | undefined)?.then === 'function'
+}
+
 function rejectWhenAborted<T>(
   operation: Promise<T>,
   signal: AbortSignal,
@@ -1047,12 +1083,25 @@ class RuntimeEventStream implements AsyncIterable<NatsRuntimeEvent> {
   }
 }
 
-class CoreSubscription<T> implements SubscriptionLease {
+const coreOverflowSignal = Object.freeze({ source: 'core', signal: 'overflow' })
+
+class CoreSubscription<T> implements CoreSubscriptionLease {
   readonly ready: Promise<void>
   readonly closed: Promise<void>
 
   private readonly readyState = deferred<void>()
   private readonly closedState = deferred<void>()
+  private readonly capacity: number | undefined
+  // Unread messages live in queue[head..]. The array grows on demand, so a large maxPending
+  // costs nothing until messages queue; consumed slots are compacted away in amortized O(1).
+  private queue: (Msg | undefined)[] = []
+  private head = 0
+  private dropped = 0
+  private overflowReported = false
+  private overflowError: NatsSubscriptionOverflowError | undefined
+  private subscriptionError: Error | undefined
+  private subscriptionDone = false
+  private wakeup: (() => void) | undefined
   private subscription?: Subscription
   private closeRequested = false
   private readySettled = false
@@ -1061,8 +1110,10 @@ class CoreSubscription<T> implements SubscriptionLease {
   constructor(
     connection: Promise<NatsConnection>,
     private readonly options: CoreSubscriptionOptions<T>,
-    private readonly handler: MessageHandler<T>
+    private readonly handler: MessageHandler<T>,
+    private readonly adapter: NatsRuntimeAdapter
   ) {
+    this.capacity = options.maxPending
     this.ready = this.readyState.promise
     this.closed = this.closedState.promise
 
@@ -1073,11 +1124,31 @@ class CoreSubscription<T> implements SubscriptionLease {
     void this.start(connection)
   }
 
+  inspect(): CoreSubscriptionInspection {
+    if (this.capacity !== undefined) {
+      return { pending: this.queue.length - this.head, dropped: this.dropped }
+    }
+    return { pending: this.subscription?.getPending() ?? 0, dropped: 0 }
+  }
+
   async close(): Promise<void> {
     if (!this.closeRequested) {
       this.closeRequested = true
-      // Drain stops server delivery without discarding the iterator's buffered messages.
-      if (this.subscription && !this.subscription.isClosed()) await this.subscription.drain()
+      // Drain stops server delivery without discarding buffered messages.
+      if (this.subscription && !this.subscription.isClosed()) {
+        try {
+          await this.subscription.drain()
+        } catch (error) {
+          if (
+            !(
+              error instanceof Error &&
+              (error.name === 'ClosedConnectionError' || error.name === 'InvalidOperationError')
+            )
+          ) {
+            throw error
+          }
+        }
+      }
     }
 
     return this.closed
@@ -1087,6 +1158,8 @@ class CoreSubscription<T> implements SubscriptionLease {
     this.closeRequested = true
     this.cancellation.abort(reason)
     this.subscription?.unsubscribe()
+    this.clearQueue()
+    this.wake()
   }
 
   private async start(connectionPromise: Promise<NatsConnection>): Promise<void> {
@@ -1105,9 +1178,22 @@ class CoreSubscription<T> implements SubscriptionLease {
         return
       }
 
-      this.subscription = this.options.queue
-        ? connection.subscribe(this.options.subject, { queue: this.options.queue })
-        : connection.subscribe(this.options.subject)
+      const subscription =
+        this.capacity !== undefined
+          ? connection.subscribe(this.options.subject, {
+              ...(this.options.queue === undefined ? {} : { queue: this.options.queue }),
+              callback: (err, message) => {
+                if (err === null) return this.enqueue(message)
+                if (!this.closeRequested && !this.cancellation.signal.aborted) {
+                  this.subscriptionError ??= err
+                }
+                this.wake()
+              },
+            })
+          : this.options.queue
+            ? connection.subscribe(this.options.subject, { queue: this.options.queue })
+            : connection.subscribe(this.options.subject)
+      this.subscription = subscription
 
       abort = () => {
         this.abort(this.options.signal?.reason)
@@ -1115,16 +1201,15 @@ class CoreSubscription<T> implements SubscriptionLease {
       this.options.signal?.addEventListener('abort', abort, { once: true })
       this.resolveReady()
 
-      for await (const message of this.subscription) {
-        this.cancellation.signal.throwIfAborted()
-        const value = await decodePayload(this.options, message)
-        this.cancellation.signal.throwIfAborted()
-        await this.handler(value, message, { signal: this.cancellation.signal })
-        this.cancellation.signal.throwIfAborted()
+      const context: NatsHandlerContext = Object.freeze({ signal: this.cancellation.signal })
+      if (this.capacity !== undefined) {
+        await this.runBoundedLoop(subscription, context)
+      } else {
+        await this.runUnboundedLoop(subscription, context)
       }
 
-      const subscriptionError = await this.subscription.closed
-      if (subscriptionError) {
+      const subscriptionError = this.subscriptionError ?? (await subscription.closed)
+      if (subscriptionError && !this.cancellation.signal.aborted) {
         throw subscriptionError
       }
 
@@ -1142,9 +1227,141 @@ class CoreSubscription<T> implements SubscriptionLease {
       this.closedState.reject(error)
     } finally {
       this.subscription?.unsubscribe()
+      this.clearQueue()
+      this.wake()
       if (abort) {
         this.options.signal?.removeEventListener('abort', abort)
       }
+    }
+  }
+
+  private async runUnboundedLoop(
+    subscription: Subscription,
+    context: NatsHandlerContext
+  ): Promise<void> {
+    const { signal } = this.cancellation
+    for await (const message of subscription) {
+      if (signal.aborted) throw signal.reason
+      let decoded = decodePayload(this.options, message)
+      if (isPromiseLike(decoded)) decoded = await decoded
+      if (signal.aborted) throw signal.reason
+      const handled = this.handler(decoded, message, context)
+      if (isPromiseLike(handled)) await handled
+      if (signal.aborted) throw signal.reason
+    }
+  }
+
+  private async runBoundedLoop(
+    subscription: Subscription,
+    context: NatsHandlerContext
+  ): Promise<void> {
+    const { signal } = this.cancellation
+    const settle = (error: unknown) => {
+      if (error && !this.closeRequested && !signal.aborted) {
+        this.subscriptionError ??= error instanceof Error ? error : new Error(String(error))
+      }
+      this.subscriptionDone = true
+      this.wake()
+    }
+    void subscription.closed.then(settle, settle)
+
+    while (true) {
+      const failure = this.overflowError ?? this.subscriptionError
+      if (failure !== undefined) throw failure
+      if (this.head === this.queue.length) {
+        if (this.subscriptionDone || signal.aborted) return
+        await this.waitForWork()
+        continue
+      }
+      const message = this.shift()
+      // One diagnostic per overflow episode; the episode ends when the queue drains to empty.
+      if (this.queue.length === 0) this.overflowReported = false
+      let decoded = decodePayload(this.options, message)
+      if (isPromiseLike(decoded)) decoded = await decoded
+      if (signal.aborted) throw signal.reason
+      const handled = this.handler(decoded, message, context)
+      if (isPromiseLike(handled)) await handled
+      if (signal.aborted) throw signal.reason
+    }
+  }
+
+  private enqueue(message: Msg): void {
+    if (this.overflowError !== undefined || this.cancellation.signal.aborted) {
+      this.dropped += 1
+      return
+    }
+    const capacity = this.capacity!
+    if (this.queue.length - this.head < capacity) {
+      this.queue.push(message)
+      this.wake()
+      return
+    }
+
+    this.dropped += 1
+    const policy = this.options.overflow!
+    let error: NatsSubscriptionOverflowError | undefined
+    if (policy === 'drop-oldest') {
+      this.shift()
+      this.queue.push(message)
+    } else {
+      error = this.overflowError = new NatsSubscriptionOverflowError(this.options.subject, capacity)
+      this.clearQueue()
+      this.subscription?.unsubscribe()
+      this.wake()
+    }
+    this.adapter.telemetry.counter('natsail.buffer.signals', 1, coreOverflowSignal)
+    if (this.overflowReported) return
+    this.overflowReported = true
+    this.adapter.reportDiagnostic({
+      source: 'runtime',
+      code: 'core-subscription-overflow',
+      level: error ? 'error' : 'warning',
+      message: error
+        ? error.message
+        : `Core NATS subscription on "${this.options.subject}" exceeded maxPending limit (${capacity}); dropping oldest message`,
+      ...(error && { error }),
+      details: {
+        subject: this.options.subject,
+        maxPending: capacity,
+        overflow: policy,
+        dropped: this.dropped,
+      },
+    })
+  }
+
+  private shift(): Msg {
+    const queue = this.queue
+    const message = queue[this.head]!
+    // Clear the slot so a consumed message is not kept alive until the next compaction.
+    queue[this.head] = undefined
+    this.head += 1
+    if (this.head === queue.length) {
+      queue.length = 0
+      this.head = 0
+    } else if (this.head * 2 >= queue.length) {
+      queue.splice(0, this.head)
+      this.head = 0
+    }
+    return message
+  }
+
+  private clearQueue(): void {
+    this.dropped += this.queue.length - this.head
+    this.queue = []
+    this.head = 0
+  }
+
+  private waitForWork(): Promise<void> {
+    return new Promise<void>((resolve) => {
+      this.wakeup = resolve
+    })
+  }
+
+  private wake(): void {
+    const resolve = this.wakeup
+    if (resolve) {
+      this.wakeup = undefined
+      resolve()
     }
   }
 
@@ -1415,13 +1632,38 @@ class DefaultNatsRuntime implements NatsRuntime {
     }
   }
 
-  subscribe<T>(options: CoreSubscriptionOptions<T>, handler: MessageHandler<T>): SubscriptionLease {
+  subscribe<T>(
+    options: CoreSubscriptionOptions<T>,
+    handler: MessageHandler<T>
+  ): CoreSubscriptionLease {
     if (this.closeRequested) {
       throw new Error('The NATS runtime is closed')
     }
     validatePayloadDecoder(options, 'NATS subscription')
+    if (
+      options.maxPending !== undefined &&
+      (!Number.isSafeInteger(options.maxPending) || options.maxPending < 1)
+    ) {
+      throw new RangeError('NATS subscription maxPending must be a positive safe integer')
+    }
+    if ((options.maxPending === undefined) !== (options.overflow === undefined)) {
+      throw new TypeError('NATS subscription maxPending and overflow must be set together')
+    }
+    if (
+      options.overflow !== undefined &&
+      options.overflow !== 'drop-oldest' &&
+      options.overflow !== 'close'
+    ) {
+      throw new TypeError('NATS subscription overflow must be drop-oldest or close')
+    }
 
-    return this.manage(() => new CoreSubscription(this.connection(), options, handler))
+    const allocation =
+      options.maxPending === undefined ? undefined : { bufferedMessages: options.maxPending }
+
+    return this.manage(
+      () => new CoreSubscription(this.connection(), options, handler, this[NATS_RUNTIME_ADAPTER]),
+      allocation
+    )
   }
 
   inspect(): NatsRuntimeInspection {

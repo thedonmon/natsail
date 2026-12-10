@@ -6,7 +6,7 @@ import { build } from 'vite'
 
 // Gzipped NATSail code, including workspace dependencies but excluding host libraries/transports.
 const budgets = {
-  '@natsail/core': 9_990,
+  '@natsail/core': 11_150,
   '@natsail/checkpoints': 1_600,
   '@natsail/session': 4_080,
   '@natsail/jetstream': 18_000,
@@ -69,7 +69,7 @@ export async function verifyConsumerBundles(consumerRoot) {
   const runtime = await bundle(
     'core/runtime-only',
     "export { createNatsRuntime } from '@natsail/core'\n",
-    7_200
+    8_370
   )
   assert(
     !runtime.code.includes('NatsSubjectTemplateError'),
