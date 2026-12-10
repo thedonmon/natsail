@@ -448,6 +448,59 @@ describe('JetStream KV state sessions', () => {
     await expect.poll(() => phases).toEqual(['replaying', 'reconnecting'])
   })
 
+  it('does not publish a queued live snapshot after a close lands behind a slow reconnecting snapshot', async () => {
+    const { kv, bucket, manager, runtime, stream, streamConsumers } = await kvFixture()
+    await kv.put('a', '1')
+
+    const reconnecting = gate()
+    const phases: string[] = []
+    const lease = createKvSessionSource(runtime, {
+      bucket,
+      codec: natsCodecs.text,
+      recovery: { delayMs: 0 },
+    })(async (snapshot) => {
+      phases.push(snapshot.phase)
+      if (snapshot.phase === 'reconnecting') await reconnecting.opened
+    })
+    cleanups.unshift(() => lease.close().catch(() => undefined))
+    await expect.poll(() => phases).toEqual(['replaying', 'live'])
+
+    // The reconnect lands while the reconnecting snapshot is still being accepted.
+    for (const name of await streamConsumers()) await manager.consumers.delete(stream, name)
+    await expect.poll(() => phases, { timeout: 5_000 }).toEqual(['replaying', 'live', 'reconnecting'])
+    await expect.poll(() => lease.inspect().phase, { timeout: 5_000 }).toBe('live')
+    const closing = lease.close()
+    reconnecting.open()
+    await closing
+    await macrotask()
+
+    expect(phases).toEqual(['replaying', 'live', 'reconnecting'])
+  })
+
+  it('reports a terminal decode failure without passing through reconnecting', async () => {
+    const { kv, bucket, runtime, stream } = await kvFixture()
+    const codec = natsCodecs.json<string>()
+    await kv.put('a', codec.encode('a1'))
+
+    const phases: string[] = []
+    const lease = createKvSessionSource(runtime, { bucket, codec })(async (snapshot) => {
+      phases.push(snapshot.phase)
+    })
+    cleanups.unshift(() => lease.close().catch(() => undefined))
+    await expect.poll(() => phases).toEqual(['replaying', 'live'])
+
+    // The failed attempt waits on its consumer delete before the lease settles as failed.
+    const deletes = await holdConsumerDeletes(runtime, stream)
+    await kv.put('a', 'not json')
+    await deletes.started
+    expect(lease.inspect().phase).not.toBe('reconnecting')
+    deletes.release()
+    await expect(lease.closed).rejects.toBeInstanceOf(JetStreamDecodeError)
+    await macrotask()
+
+    expect(phases).toEqual(['replaying', 'live'])
+  })
+
   it('does not publish live when a rebuilt session fails while catch-up waits to publish', async () => {
     const { kv, bucket, manager, stream, runtime, streamConsumers } = await kvFixture()
     const codec = natsCodecs.json<string>()
