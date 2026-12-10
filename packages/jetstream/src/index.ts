@@ -3,6 +3,7 @@ import {
   jetstream,
   jetstreamManager,
   type Consumer,
+  type ConsumerInfo,
   type ConsumerMessages,
   type ConsumerNotification,
   type JsMsg,
@@ -50,9 +51,9 @@ export {
 } from './processor-policy.js'
 
 import {
-  createJetStreamProcessorController,
   createJetStreamProcessorControllerForRecovery,
   inspectJetStreamProcessorConsumerState,
+  jetStreamResetCoordinator,
   recoveryBoundary,
   validateJetStreamProcessorAdminOptions,
   JetStreamProcessorConfigurationError,
@@ -61,6 +62,7 @@ import {
   type JetStreamProcessorConsumerStateInspection,
   type JetStreamProcessorReconciliationInspection,
   type JetStreamProcessorReconciliationResult,
+  type JetStreamProcessorResetTarget,
 } from './processor-admin.js'
 
 export {
@@ -80,6 +82,8 @@ export {
   type JetStreamProcessorPauseResult,
   type JetStreamProcessorReconciliationInspection,
   type JetStreamProcessorReconciliationResult,
+  type JetStreamProcessorResetOptions,
+  type JetStreamProcessorResetResult,
   type JetStreamProcessorResumeResult,
   type JetStreamProcessorSequenceInspection,
   type JetStreamProcessorStart,
@@ -687,6 +691,13 @@ function notifyListeners(
   }
 }
 
+async function closeUnstartedMessages(messages: ConsumerMessages): Promise<void> {
+  const closed = messages.close()
+  // PullConsumerMessagesImpl resolves closed() only once iterate() drains or breaks.
+  for await (const _ of messages) break
+  await closed.catch(() => undefined)
+}
+
 async function observeConsumerStatus(
   runtime: NatsRuntime,
   messages: ConsumerMessages,
@@ -1269,7 +1280,7 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
   }
 }
 
-class JetStreamProcessor<T> implements JetStreamProcessorLease {
+class JetStreamProcessor<T> implements JetStreamProcessorLease, JetStreamProcessorResetTarget {
   private retryGap = false
   private readonly cancellation = new AbortController()
   private abandoned = false
@@ -1281,6 +1292,10 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease {
   private consumer?: Consumer
   private messages?: ConsumerMessages
   private closeRequested = false
+  /** Aborted by close() and abort() so a queued startup turn stops waiting. */
+  private readonly stopRequested = new AbortController()
+  private pulling = false
+  private settled = false
   private readySettled = false
   private ownedConsumerDeleted = false
   private phase: JetStreamProcessorPhase = 'connecting'
@@ -1288,6 +1303,10 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease {
   private statusFailure?: Error
   private handlerFailure?: unknown
   private recoveryBoundary: number | undefined
+  /** A reset's request to stop pulling: `paused` once nothing is in flight, `gate` to resume. */
+  private pauseState:
+    | { readonly paused: Deferred<boolean>; readonly gate: Deferred<void> }
+    | undefined
   private consumerState: JetStreamProcessorConsumerStateInspection = {
     pendingAcknowledgements: 0,
     pendingMessages: 0,
@@ -1347,6 +1366,7 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease {
   async close(): Promise<void> {
     if (!this.closeRequested) {
       this.closeRequested = true
+      this.stopRequested.abort()
       if (this.messages) {
         await this.messages.close()
       }
@@ -1357,23 +1377,103 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease {
   abort(reason: Error): void {
     this.abandoned = true
     this.cancellation.abort(reason)
+    this.rejectPause(reason)
     void this.close().catch(() => undefined)
   }
 
+  /** @internal */
+  pauseForReset(): Promise<boolean> {
+    if (this.stopping() || this.settled) {
+      return Promise.reject(new Error('JetStream processor is closed'))
+    }
+    if (!this.pauseState) {
+      const paused = deferred<boolean>()
+      this.pauseState = { paused, gate: deferred<void>() }
+      void paused.promise.catch(() => undefined)
+      // Before startup pulls, its startup turn queues behind this reset and the pull loop
+      // parks on the gate if it is still set, so nothing can be in flight.
+      if (!this.pulling) paused.resolve(false)
+      void this.messages?.close().catch(() => undefined)
+    }
+    return this.pauseState.paused.promise
+  }
+
+  /** @internal */
+  finishResetPause(): void {
+    this.pauseState?.gate.resolve()
+    this.pauseState = undefined
+  }
+
+  /** @internal */
+  applyReset(after: number, info: ConsumerInfo): void {
+    this.recoveryBoundary = after
+    this.retryGap = false
+    this.controller.applyResetState(after, info)
+    this.consumerState = inspectJetStreamProcessorConsumerState(info)
+    this.notify()
+  }
+
+  /** @internal */
+  holdRecoveryBoundary(): void {
+    this.retryGap = true
+  }
+
+  /** @internal Whether this attempt has stopped and no longer receives resets. */
+  isSettled(): boolean {
+    return this.settled
+  }
+
+  private stopping(): boolean {
+    return this.closeRequested || this.abandoned || this.options.signal?.aborted === true
+  }
+
+  private rejectPause(reason: unknown): void {
+    this.pauseState?.paused.reject(reason)
+    this.pauseState?.gate.resolve()
+  }
+
   private async start(runtime: NatsRuntime): Promise<void> {
-    let abort: (() => void) | undefined
+    const coordinator = jetStreamResetCoordinator(
+      runtime,
+      this.options.stream,
+      this.options.consumer.name
+    )
+    const unregisterReset = coordinator.register(coordinator.processors, this)
+    const abort = () => {
+      this.cancellation.abort(this.options.signal?.reason)
+      void this.close().catch(() => undefined)
+    }
+    this.options.signal?.addEventListener('abort', abort, { once: true })
     let failure: unknown
     try {
       const connection = await runtime.connection()
       const client = jetstream(connection)
-      const reconciliation = await this.controller.reconcile()
-      if (reconciliation.status === 'rejected') {
-        throw new JetStreamProcessorReconciliationError(reconciliation)
+      let consumerInfo: ConsumerInfo
+      // Startup reads and reconciles the consumer in its own turn, so a reset of the same
+      // consumer cannot interleave with it.
+      let release: () => void
+      try {
+        release = await coordinator.acquire(this.stopRequested.signal)
+      } catch {
+        this.resolveReady()
+        return
       }
-      const managed = this.controller.inspect()
-      if (managed.state !== undefined) this.consumerState = managed.state
-      this.consumer = await client.consumers.get(this.options.stream, this.options.consumer.name)
-      const consumerInfo = await this.consumer.info()
+      try {
+        if (this.stopping()) {
+          this.resolveReady()
+          return
+        }
+        const reconciliation = await this.controller.reconcile()
+        if (reconciliation.status === 'rejected') {
+          throw new JetStreamProcessorReconciliationError(reconciliation)
+        }
+        const managed = this.controller.inspect()
+        if (managed.state !== undefined) this.consumerState = managed.state
+        this.consumer = await client.consumers.get(this.options.stream, this.options.consumer.name)
+        consumerInfo = await this.consumer.info()
+      } finally {
+        release()
+      }
       try {
         validateProgressInterval(
           this.options.progressIntervalMs,
@@ -1389,7 +1489,7 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease {
         if (boundary !== undefined) this.setRecoveryBoundary(boundary)
       }
 
-      if (this.closeRequested || this.options.signal?.aborted) {
+      if (this.stopping()) {
         this.resolveReady()
         return
       }
@@ -1402,119 +1502,134 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease {
                 (this.options.progressIntervalMs === undefined ? 32 : 1),
             }
           : { max_bytes: this.options.maxBufferedBytes }
-      // A leader can disappear without disconnecting this client's server. Detect
-      // that stalled pull via the SDK's heartbeat recovery, not only reconnects.
-      this.messages = await this.consumer.consume({ ...consumeOptions, idle_heartbeat: 5_000 })
-      // close() and abort can land while consume() is pending.
-      if (this.closeRequested || this.options.signal?.aborted) {
-        this.resolveReady()
-        return
-      }
-      const messages = this.messages
-      void observeConsumerStatus(runtime, messages, this.options, async () => {
-        if (this.closeRequested) return
-        this.statusFailure = new Error(
-          `JetStream consumer ${this.options.consumer.name} was deleted`
-        )
-        await messages.close().catch(() => undefined)
-      })
-      abort = () => {
-        this.cancellation.abort(this.options.signal?.reason)
-        void this.close().catch(() => undefined)
-      }
-      this.options.signal?.addEventListener('abort', abort, { once: true })
-      this.setPhase('live')
-      this.resolveReady()
 
-      for await (const message of this.messages) {
-        if (this.closeRequested) break
-        this.consumerState = {
-          ...this.consumerState,
-          pendingAcknowledgements: this.consumerState.pendingAcknowledgements + 1,
-          pendingMessages: message.info.pending,
-          delivered: {
-            consumer: message.info.deliverySequence,
-            stream: message.info.streamSequence,
-          },
-          redeliveries: this.consumerState.redeliveries + (message.redelivered ? 1 : 0),
+      this.pulling = true
+      while (!this.stopping()) {
+        const pause = this.pauseState
+        if (pause) {
+          pause.paused.resolve(true)
+          await pause.gate.promise
+          continue
         }
-        this.notify()
-        const redelivered = message.redelivered ? 1 : 0
-        this.telemetry.counter(
-          'natsail.jetstream.deliveries',
-          1,
-          processorDeliveryAttributes[redelivered]
-        )
-        const handlerStartedAt = this.telemetry.enabled ? this.telemetry.now() : 0
-        const stopHeartbeat = startProcessorHeartbeat(
-          message,
-          this.options.progressIntervalMs,
-          this.cancellation
-        )
-        let disposition: void | JetStreamProcessorDisposition
-        try {
-          disposition = await this.dispatch(message)
-          this.cancellation.signal.throwIfAborted()
-          validateProcessorDisposition(disposition)
-        } catch (error) {
-          this.handlerFailure = error
+        // A leader can disappear without disconnecting this client's server. Detect
+        // that stalled pull via the SDK's heartbeat recovery, not only reconnects.
+        const messages = await this.consumer.consume({ ...consumeOptions, idle_heartbeat: 5_000 })
+        // close(), abort(), and reset pauses can land while consume() is pending.
+        if (this.stopping()) {
+          await closeUnstartedMessages(messages)
+          this.resolveReady()
+          break
+        }
+        if (this.pauseState) {
+          await closeUnstartedMessages(messages)
+          continue
+        }
+        this.messages = messages
+        void observeConsumerStatus(runtime, messages, this.options, async () => {
+          if (this.closeRequested || this.pauseState) return
+          this.statusFailure = new Error(
+            `JetStream consumer ${this.options.consumer.name} was deleted`
+          )
+          await messages.close().catch(() => undefined)
+        })
+        this.setPhase('live')
+        this.resolveReady()
+
+        for await (const message of messages) {
+          if (this.stopping() || this.pauseState) break
+          this.consumerState = {
+            ...this.consumerState,
+            pendingAcknowledgements: this.consumerState.pendingAcknowledgements + 1,
+            pendingMessages: message.info.pending,
+            delivered: {
+              consumer: message.info.deliverySequence,
+              stream: message.info.streamSequence,
+            },
+            redeliveries: this.consumerState.redeliveries + (message.redelivered ? 1 : 0),
+          }
           this.notify()
+          const redelivered = message.redelivered ? 1 : 0
+          this.telemetry.counter(
+            'natsail.jetstream.deliveries',
+            1,
+            processorDeliveryAttributes[redelivered]
+          )
+          const handlerStartedAt = this.telemetry.enabled ? this.telemetry.now() : 0
+          const stopHeartbeat = startProcessorHeartbeat(
+            message,
+            this.options.progressIntervalMs,
+            this.cancellation
+          )
+          let disposition: void | JetStreamProcessorDisposition
+          try {
+            disposition = await this.dispatch(message)
+            this.cancellation.signal.throwIfAborted()
+            validateProcessorDisposition(disposition)
+          } catch (error) {
+            this.handlerFailure = error
+            this.notify()
+            this.telemetry.duration(
+              'natsail.jetstream.handler.duration',
+              handlerStartedAt,
+              processorHandlerAttributes.failure[redelivered]
+            )
+            if (this.cancellation.signal.aborted) throw this.cancellation.signal.reason
+            markApplicationDeliveryFailure(error)
+          } finally {
+            stopHeartbeat()
+          }
           this.telemetry.duration(
             'natsail.jetstream.handler.duration',
             handlerStartedAt,
-            processorHandlerAttributes.failure[redelivered]
+            processorHandlerAttributes.success[redelivered]
           )
-          if (this.cancellation.signal.aborted) throw this.cancellation.signal.reason
-          markApplicationDeliveryFailure(error)
-        } finally {
-          stopHeartbeat()
-        }
-        this.telemetry.duration(
-          'natsail.jetstream.handler.duration',
-          handlerStartedAt,
-          processorHandlerAttributes.success[redelivered]
-        )
-        const operation =
-          disposition?.action === 'retry' ? 'nak' : disposition?.action === 'term' ? 'term' : 'ack'
-        try {
-          if (disposition?.action === 'retry') {
-            this.retryGap = true
-            message.nak(disposition.delayMs)
-          } else if (disposition?.action === 'term') message.term(disposition.reason)
-          else await acknowledgeProcessorMessage(message, this.options.acknowledgement)
-          this.cancellation.signal.throwIfAborted()
-          this.consumerState = {
-            ...this.consumerState,
-            pendingAcknowledgements: Math.max(0, this.consumerState.pendingAcknowledgements - 1),
-            ...(operation === 'nak'
-              ? {}
-              : {
-                  acknowledged: {
-                    consumer: message.info.deliverySequence,
-                    stream: message.info.streamSequence,
-                  },
-                }),
+          const operation =
+            disposition?.action === 'retry'
+              ? 'nak'
+              : disposition?.action === 'term'
+                ? 'term'
+                : 'ack'
+          try {
+            if (disposition?.action === 'retry') {
+              this.retryGap = true
+              message.nak(disposition.delayMs)
+            } else if (disposition?.action === 'term') message.term(disposition.reason)
+            else await acknowledgeProcessorMessage(message, this.options.acknowledgement)
+            this.cancellation.signal.throwIfAborted()
+            this.consumerState = {
+              ...this.consumerState,
+              pendingAcknowledgements: Math.max(0, this.consumerState.pendingAcknowledgements - 1),
+              ...(operation === 'nak'
+                ? {}
+                : {
+                    acknowledged: {
+                      consumer: message.info.deliverySequence,
+                      stream: message.info.streamSequence,
+                    },
+                  }),
+            }
+            if (!this.retryGap) this.setRecoveryBoundary(message.info.streamSequence)
+            this.notify()
+            this.telemetry.counter(
+              'natsail.jetstream.acknowledgements',
+              1,
+              acknowledgementAttributes[operation].success[redelivered]
+            )
+          } catch (error) {
+            this.telemetry.counter(
+              'natsail.jetstream.acknowledgements',
+              1,
+              acknowledgementAttributes[operation].failure[redelivered]
+            )
+            throw error
           }
-          if (!this.retryGap) this.setRecoveryBoundary(message.info.streamSequence)
-          this.notify()
-          this.telemetry.counter(
-            'natsail.jetstream.acknowledgements',
-            1,
-            acknowledgementAttributes[operation].success[redelivered]
-          )
-        } catch (error) {
-          this.telemetry.counter(
-            'natsail.jetstream.acknowledgements',
-            1,
-            acknowledgementAttributes[operation].failure[redelivered]
-          )
-          throw error
         }
-      }
 
-      const messageError = await this.messages.closed()
-      if (this.statusFailure) throw this.statusFailure
-      if (messageError) throw messageError
+        const messageError = await messages.closed()
+        if (this.statusFailure) throw this.statusFailure
+        if (messageError) throw messageError
+        if (!this.pauseState) break
+      }
     } catch (error) {
       failure = error
       this.error = error
@@ -1524,7 +1639,12 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease {
         this.readyState.reject(error)
       }
     } finally {
-      if (abort) this.options.signal?.removeEventListener('abort', abort)
+      this.settled = true
+      this.rejectPause(
+        failure ?? new Error('JetStream processor closed before reset could complete')
+      )
+      unregisterReset()
+      this.options.signal?.removeEventListener('abort', abort)
       if (this.messages) await this.messages.close().catch(() => undefined)
       if (this.deleteOwnedOnClose && !this.abandoned) {
         try {
@@ -1862,6 +1982,8 @@ class RecoveringJetStreamProcessor<T>
   implements JetStreamProcessorLease
 {
   private readonly initialInspection: JetStreamProcessorReconciliationInspection
+  private resetBoundary: number | undefined
+  private readonly unregisterReset: () => void
 
   constructor(
     runtime: NatsRuntime,
@@ -1875,7 +1997,17 @@ class RecoveringJetStreamProcessor<T>
       unexpectedClose: 'The named JetStream processor closed unexpectedly',
       details: { stream: options.stream, consumer: options.consumer.name },
     })
-    this.initialInspection = createJetStreamProcessorController(runtime, options).inspect()
+    this.initialInspection = createJetStreamProcessorControllerForRecovery(
+      runtime,
+      options,
+      undefined
+    ).inspect()
+    const coordinator = jetStreamResetCoordinator(runtime, options.stream, options.consumer.name)
+    // A live attempt applies a reset itself. A settled attempt no longer hears resets, so
+    // the next attempt must start from this boundary instead of the failed attempt's.
+    this.unregisterReset = coordinator.register(coordinator.resetListeners, (after) => {
+      if (!this.active || this.active.isSettled()) this.resetBoundary = after
+    })
     this.start()
   }
 
@@ -1903,16 +2035,13 @@ class RecoveringJetStreamProcessor<T>
   }
 
   protected openAttempt(): JetStreamProcessor<T> {
-    return new JetStreamProcessor(
-      this.runtime,
-      this.options,
-      this.handler,
-      false,
-      this.retained?.recoveryResumeAfter()
-    )
+    const resumeAfter = this.resetBoundary ?? this.retained?.recoveryResumeAfter()
+    this.resetBoundary = undefined
+    return new JetStreamProcessor(this.runtime, this.options, this.handler, false, resumeAfter)
   }
 
   protected async settle(failure: unknown): Promise<unknown> {
+    this.unregisterReset()
     if (this.options.consumer.mode !== 'owned' || this.abandoned) return failure
     try {
       await this.retained?.deleteOwnedConsumer()
