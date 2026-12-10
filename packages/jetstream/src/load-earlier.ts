@@ -10,6 +10,7 @@ import {
 import {
   isStreamNotFoundError,
   JetStreamDecodeError,
+  JetStreamResumeError,
   terminalRecoveryError,
 } from './ordered-session.js'
 
@@ -109,6 +110,11 @@ export async function readEarlierMessages<T>(
   options: Omit<LoadEarlierJetStreamMessagesOptions<T>, 'before' | 'scanLimit'> & {
     readonly before: number | undefined
     readonly scanLimit: number
+    /**
+     * Rereads the stream after the scan and fails with a `retention-gap` resume error when
+     * retention removed messages after `lastSequence`, which a consumer starting there would miss.
+     */
+    readonly confirmRetained?: boolean
   }
 ): Promise<EarlierMessagesRead<T>> {
   const { stream, filter, limit, scanLimit, signal } = options
@@ -234,6 +240,17 @@ export async function readEarlierMessages<T>(
       }
       return { value, subject: message.subject, sequence: message.seq }
     })
+    if (options.confirmRetained) {
+      const firstSequence = (await untilCancelled(() => manager.streams.info(stream))).state
+        .first_seq
+      if (firstSequence > lastSequence + 1) {
+        throw new JetStreamResumeError(
+          'retention-gap',
+          `Stream ${stream} removed messages after sequence ${lastSequence} while reading its tail`,
+          { checkpointSequence: lastSequence, firstAvailableSequence: firstSequence }
+        )
+      }
+    }
     return {
       page: {
         messages,

@@ -21,6 +21,12 @@ import { connectToTestNats, uniqueSubject } from './helpers.js'
 
 type WindowSnapshot = JetStreamStateSnapshot<JetStreamMessageWindow<string>>
 
+function deferred() {
+  let resolve!: () => void
+  const promise = new Promise<void>((done) => (resolve = done))
+  return { promise, resolve }
+}
+
 const sequencesOf = (messages: Iterable<{ sequence: number }>) =>
   Array.from(messages, (message) => message.sequence)
 
@@ -228,11 +234,112 @@ describe('windowed chat history', () => {
       expect(latest().phase).toBe('live')
     })
 
+    it("reads the tail again when retention passes its sequence during the scan", async () => {
+      const { runtime, burst, open, manager, stream } = await fixture()
+      await burst(100)
+      // Let the scan read the history, then hold it until retention has moved on.
+      const connection = await runtime.connection()
+      const requestMany = connection.requestMany
+      const scanned = deferred()
+      const release = deferred()
+      let held = false
+      connection.requestMany = async function (subject, ...rest) {
+        const replies = await requestMany.call(connection, subject, ...rest)
+        if (held || !subject.startsWith('$JS.API.DIRECT.GET.')) return replies
+        held = true
+        const buffered = []
+        for await (const reply of replies) buffered.push(reply)
+        scanned.resolve()
+        await release.promise
+        return Object.assign(
+          (async function* () {
+            yield* buffered
+          })(),
+          { stop: () => undefined }
+        )
+      } as typeof requestMany
+      cleanups.unshift(async () => {
+        connection.requestMany = requestMany
+      })
+
+      const { lease, latest } = open({ window: 500 })
+      await scanned.promise
+      const published = await burst(50)
+      await manager.streams.purge(stream, { seq: published[40]! })
+      release.resolve()
+      await lease.ready
+
+      // Without the reread, the window would hold the scanned history, then skip to the survivors.
+      expect(sequencesOf(latest().data)).toEqual(published.slice(40))
+    })
+
+    it("keeps a failed attempt's late tail scan from replacing the window", async () => {
+      const { runtime, burst, open, stream } = await fixture()
+      const history = await burst(20)
+      const connection = await runtime.connection()
+      const request = connection.request
+      const requestMany = connection.requestMany
+      // The consumer's stream read fails once, while its tail scan is still holding.
+      let failed = false
+      connection.request = async function (subject, ...rest) {
+        if (!failed && subject === `$JS.API.STREAM.INFO.${stream}`) {
+          failed = true
+          throw new Error('network down')
+        }
+        return request.call(connection, subject, ...rest)
+      } as typeof request
+      const release = deferred()
+      let held = false
+      connection.requestMany = async function (subject, ...rest) {
+        if (!held && subject.startsWith('$JS.API.DIRECT.GET.')) {
+          held = true
+          await release.promise
+        }
+        return requestMany.call(connection, subject, ...rest)
+      } as typeof requestMany
+      cleanups.unshift(async () => {
+        connection.request = request
+        connection.requestMany = requestMany
+      })
+
+      const { lease, latest } = open({ window: 50, recovery: { delayMs: 200 } })
+      await lease.ready
+      expect(latest().restarts).toBe(1)
+      const live = await burst(5)
+      await expect.poll(() => sequencesOf(latest().data)).toEqual([...history, ...live])
+
+      // The first attempt's scan finishes late; it must not replace the window.
+      release.resolve()
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      const next = await burst(1)
+      await expect
+        .poll(() => sequencesOf(latest().data))
+        .toEqual([...history, ...live, ...next])
+    })
+
+    it("fails 'tail' on a missing stream once, without recovery", async () => {
+      const { runtime } = await fixture()
+      const lease = createWindowedJetStreamSessionSource(runtime, {
+        stream: 'CHAT_MISSING_STREAM',
+        filter: uniqueSubject('missing'),
+        codec: natsCodecs.text,
+        window: 5,
+        recovery: { delayMs: 10, maxAttempts: 3 },
+      })(async () => undefined)
+      await expect(lease.closed).rejects.toMatchObject({
+        name: 'JetStreamDirectGetError',
+        code: 'stream-not-found',
+      })
+      expect(lease.inspect().restarts).toBe(0)
+    })
+
     it.each([
       ['window 0', { window: 0 }, RangeError],
       ['a fractional window', { window: 1.5 }, RangeError],
       ['scanLimit 0', { window: 5, scanLimit: 0 }, RangeError],
       ["'tail' with several filters", { window: 5, filter: ['a.b', 'c.d'] }, TypeError],
+      ["'tail' with an empty filter", { window: 5, filter: '' }, TypeError],
+      ['a resume store', { window: 5, resume: { key: 'chat', store: {} } }, TypeError],
     ] as const)('rejects %s', async (_name, override, error) => {
       const { runtime, stream, room } = await fixture()
       expect(() =>
