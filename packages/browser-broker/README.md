@@ -100,6 +100,8 @@ Queue limits apply independently to each tab and include its pending items plus 
 
 If source attachment or a tab's downstream handler fails, the client detaches that subscription instead of leaving an unacknowledged host reference behind. Credential updates notify every listener with a separate byte copy. If any listener rejects the revision, the broker invalidates only that tenant/auth identity and leaves other identities live.
 
+A hidden tab can give up its sources with `pauseWhenHidden` from `@natsail/react`. When the tab's own session closes, its lease detaches from the worker. The worker keeps the physical source while another tab is attached, and tears it down `idleTeardownMs` after the last tab detaches. When the tab is visible again, its hook acquires the session and the client attaches a new lease. That lease starts without a cursor: it receives deliveries from the moment it attaches, so the tab misses what was published while it was hidden, even when another tab kept the source open. The exception is a physical source that was torn down and is recreated for this tab, if the worker's `createSource` resumes it from its own checkpoint. Use it for presence and other live state, not for history the tab must not miss.
+
 SharedWorker is not available in every browser or embedding mode. Non-strict applications can supply an explicit tab-local fallback that uses the same protocol and SessionSource contract:
 
 ```ts

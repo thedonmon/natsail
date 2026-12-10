@@ -65,12 +65,20 @@ const IDLE_RUNTIME_STATUS: NatsRuntimeStatusEvent = Object.freeze({
 interface NatsContextValue {
   runtime: NatsRuntime
   sessions: SessionRegistry
+  pauseWhenHidden: PauseWhenHidden | undefined
+}
+
+/** Releases a session handle after the page has been hidden for `afterMs`. */
+export interface PauseWhenHidden {
+  readonly afterMs: number
 }
 
 export interface NatsProviderProps {
   children?: ReactNode
   runtime: NatsRuntime
   sessions: SessionRegistry
+  /** Default for every session hook below this provider. Off when omitted. */
+  pauseWhenHidden?: PauseWhenHidden | undefined
 }
 
 export interface NatsManagedResource {
@@ -87,6 +95,8 @@ export interface NatsManagedProviderProps {
   create(): NatsManagedResource
   fallback?: ReactNode
   onCloseError?(error: unknown): void
+  /** Default for every session hook below this provider. Off when omitted. */
+  pauseWhenHidden?: PauseWhenHidden | undefined
 }
 
 export type SessionNotificationMode = 'immediate' | 'microtask' | 'animation-frame'
@@ -94,6 +104,19 @@ export type SessionNotificationMode = 'immediate' | 'microtask' | 'animation-fra
 export interface NatsSessionOptions {
   /** React notification scheduling; defaults to `'animation-frame'`. Phase changes render at once. */
   notifications?: SessionNotificationMode
+  /**
+   * Releases this hook's session handle once the page has been hidden for `afterMs` and acquires
+   * it again when the page is visible. The hook keeps returning its last snapshot until the
+   * reacquired session has a value or fails. Defaults to the provider's `pauseWhenHidden`;
+   * `false` keeps the handle while hidden.
+   */
+  pauseWhenHidden?: PauseWhenHidden | false
+  /**
+   * Releases this hook's session handle while true, for example a chat panel that is mounted but
+   * not selected, and acquires it again when false. The hook keeps returning its last snapshot
+   * the same way as `pauseWhenHidden`.
+   */
+  paused?: boolean
 }
 
 export interface NatsJetStreamReducerOptions<State = unknown> extends NatsSessionOptions {
@@ -116,6 +139,8 @@ interface ResolvedSession<T> {
   key: string
   contract?: string
   source: SessionSource<T>
+  /** The provider default, when the hook runs inside a provider. */
+  pauseWhenHidden: PauseWhenHidden | undefined
 }
 
 interface SelectionFailure<T> {
@@ -137,8 +162,16 @@ const NatsContext = createContext<NatsContextValue | null>(null)
  * The provider owns neither object. The application remains responsible for
  * closing them after the tree no longer needs NATS.
  */
-export function NatsProvider({ children, runtime, sessions }: NatsProviderProps) {
-  const value = useMemo(() => ({ runtime, sessions }), [runtime, sessions])
+export function NatsProvider({ children, runtime, sessions, pauseWhenHidden }: NatsProviderProps) {
+  const afterMs = pauseWhenHidden?.afterMs
+  const value = useMemo(
+    () => ({
+      runtime,
+      sessions,
+      pauseWhenHidden: afterMs === undefined ? undefined : { afterMs: validPauseDelay(afterMs) },
+    }),
+    [runtime, sessions, afterMs]
+  )
   return createElement(NatsContext.Provider, { value }, children)
 }
 
@@ -155,6 +188,7 @@ function ManagedProviderInstance({
   create,
   fallback = null,
   onCloseError,
+  pauseWhenHidden,
 }: NatsManagedProviderProps) {
   const createRef = useRef(create)
   const closeErrorRef = useRef(onCloseError)
@@ -185,6 +219,7 @@ function ManagedProviderInstance({
   return createElement(NatsProvider, {
     runtime: resource.runtime,
     sessions: resource.sessions,
+    pauseWhenHidden,
     children,
   })
 }
@@ -341,6 +376,8 @@ export function useNatsSession<T>(
   ) as NatsSessionOptions | undefined
   return useSessionSelection(resolved, selectSnapshot, Object.is, {
     notifications: options?.notifications,
+    pauseWhenHidden: options?.pauseWhenHidden,
+    paused: options?.paused,
   })
 }
 
@@ -376,6 +413,8 @@ export function useNatsJetStreamReducer<State>(
   )
   return useSessionSelection(resolved, selectSnapshot, Object.is, {
     notifications: options.notifications,
+    pauseWhenHidden: options.pauseWhenHidden,
+    paused: options.paused,
     batchPolicy,
     batchScheduler: options.scheduler,
     statePhase: true,
@@ -396,6 +435,8 @@ export function useNatsJetStreamReducerSelector<State, Selected>(
   )
   return useSessionSelection(resolved, selector, isEqual, {
     notifications: options.notifications,
+    pauseWhenHidden: options.pauseWhenHidden,
+    paused: options.paused,
     batchPolicy,
     batchScheduler: options.scheduler,
     statePhase: true,
@@ -583,7 +624,11 @@ export function useNatsSessionSelector<T, Selected>(
     | undefined
   const options = (providerCall ? isEqualOrOptions : maybeOptions) as NatsSessionOptions | undefined
 
-  return useSessionSelection(resolved, selector, isEqual, { notifications: options?.notifications })
+  return useSessionSelection(resolved, selector, isEqual, {
+    notifications: options?.notifications,
+    pauseWhenHidden: options?.pauseWhenHidden,
+    paused: options?.paused,
+  })
 }
 
 function useRequiredContext(): NatsContextValue {
@@ -610,6 +655,7 @@ function useResolvedSession<T>(
       key: registryDefinitionOrKey.key,
       contract: registryDefinitionOrKey.contract,
       source: registryDefinitionOrKey.source,
+      pauseWhenHidden: context.pauseWhenHidden,
     }
   }
 
@@ -621,6 +667,7 @@ function useResolvedSession<T>(
       registry: context.sessions,
       key: registryDefinitionOrKey,
       source: definitionKeyOrSource as SessionSource<T>,
+      pauseWhenHidden: context.pauseWhenHidden,
     }
   }
 
@@ -630,6 +677,7 @@ function useResolvedSession<T>(
       key: definitionKeyOrSource.key,
       contract: definitionKeyOrSource.contract,
       source: definitionKeyOrSource.source,
+      pauseWhenHidden: context?.pauseWhenHidden,
     }
   }
 
@@ -637,6 +685,7 @@ function useResolvedSession<T>(
     registry: registryDefinitionOrKey,
     key: definitionKeyOrSource as string,
     source: source!,
+    pauseWhenHidden: context?.pauseWhenHidden,
   }
 }
 
@@ -652,6 +701,9 @@ function isSessionDefinition<T>(value: unknown): value is SessionDefinition<T> {
 
 interface SelectionNotifications<T> {
   notifications?: SessionNotificationMode | undefined
+  /** Overrides the provider default; `undefined` inherits it. */
+  pauseWhenHidden?: PauseWhenHidden | false | undefined
+  paused?: boolean | undefined
   batchPolicy?: NatsailBatchPolicy<T> | undefined
   batchScheduler?: NatsailScheduler | undefined
   /** The session value is a JetStream state snapshot whose own phase is a notification boundary. */
@@ -659,29 +711,51 @@ interface SelectionNotifications<T> {
 }
 
 function useSessionSelection<T, Selected>(
-  { registry, key, contract, source }: ResolvedSession<T>,
+  { registry, key, contract, source, pauseWhenHidden: providerPause }: ResolvedSession<T>,
   selector: (snapshot: SessionSnapshot<T>) => Selected,
   isEqual: (previous: Selected, next: Selected) => boolean = Object.is,
   {
     notifications = 'animation-frame',
+    pauseWhenHidden = providerPause,
+    paused: pausedByCaller = false,
     batchPolicy,
     batchScheduler,
     statePhase = false,
   }: SelectionNotifications<T> = {}
 ): Selected {
-  const handle = useSessionHandle(registry, key, contract, source)
+  const hidden = useHiddenFor(
+    pauseWhenHidden ? validPauseDelay(pauseWhenHidden.afterMs) : undefined
+  )
+  const paused = pausedByCaller || hidden
+  const handle = useSessionHandle(registry, key, contract, source, paused)
   const selectorRef = useRef(selector)
   const isEqualRef = useRef(isEqual)
   const cacheRef = useRef<SelectionCache<T, Selected> | undefined>(undefined)
   const failureRef = useRef<SelectionFailure<T> | undefined>(undefined)
+  const shownRef = useRef<ShownSnapshot<T> | undefined>(undefined)
   selectorRef.current = selector
   isEqualRef.current = isEqual
 
   const getSnapshot = useCallback(() => {
-    if (!handle) return CONNECTING_SNAPSHOT as SessionSnapshot<T>
+    const shown = shownRef.current
+    const sameSession = shown?.registry === registry && shown.key === key
+    // A paused hook, and one waiting to acquire again, keeps the last snapshot it returned.
+    if (!handle) return sameSession ? shown.snapshot : (CONNECTING_SNAPSHOT as SessionSnapshot<T>)
     const failure = failureRef.current
-    return failure?.handle === handle ? failure.snapshot : handle.getSnapshot()
-  }, [handle])
+    const snapshot = failure?.handle === handle ? failure.snapshot : handle.getSnapshot()
+    // A reacquired session that is still connecting or replaying would erase the value on screen.
+    if (
+      sameSession &&
+      shown.handle !== handle &&
+      showsValue(shown.snapshot, statePhase) &&
+      !showsValue(snapshot, statePhase) &&
+      !isTerminal(snapshot)
+    ) {
+      return shown.snapshot
+    }
+    shownRef.current = { registry, key, handle, snapshot }
+    return snapshot
+  }, [handle, key, registry, statePhase])
   const getSelection = useCallback(() => {
     const snapshot = getSnapshot()
     const activeSelector = selectorRef.current
@@ -809,6 +883,63 @@ function useSessionSelection<T, Selected>(
   return useSyncExternalStore(subscribe, getSelection, getSelection)
 }
 
+interface ShownSnapshot<T> {
+  registry: SessionRegistry
+  key: string
+  handle: SessionHandle<T>
+  snapshot: SessionSnapshot<T>
+}
+
+function isTerminal(snapshot: SessionSnapshot<unknown>): boolean {
+  return snapshot.phase === 'error' || snapshot.phase === 'closed'
+}
+
+/** A healthy snapshot with a delivered value; a reducer's `replaying` initial state is not one. */
+function showsValue(snapshot: SessionSnapshot<unknown>, statePhase: boolean): boolean {
+  if (isTerminal(snapshot) || snapshot.valueRevision === 0) return false
+  return !statePhase || (snapshot.value as { phase?: unknown } | undefined)?.phase !== 'replaying'
+}
+
+function validPauseDelay(afterMs: number): number {
+  if (!Number.isFinite(afterMs) || afterMs < 0) {
+    throw new RangeError('NATSail pauseWhenHidden afterMs must be a finite non-negative number')
+  }
+  return afterMs
+}
+
+/** True once the page has stayed hidden for `afterMs`; false again as soon as it is visible. */
+function useHiddenFor(afterMs: number | undefined): boolean {
+  // With no delay, a hook mounted on a hidden page starts released instead of acquiring once.
+  const [hidden, setHidden] = useState(
+    () => afterMs === 0 && typeof document !== 'undefined' && document.visibilityState === 'hidden'
+  )
+
+  useEffect(() => {
+    if (afterMs === undefined || typeof document === 'undefined') {
+      setHidden(false)
+      return
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const update = () => {
+      clearTimeout(timer)
+      timer = undefined
+      if (document.visibilityState === 'hidden') {
+        timer = setTimeout(() => setHidden(true), afterMs)
+      } else {
+        setHidden(false)
+      }
+    }
+    update()
+    document.addEventListener('visibilitychange', update)
+    return () => {
+      document.removeEventListener('visibilitychange', update)
+      clearTimeout(timer)
+    }
+  }, [afterMs])
+
+  return hidden
+}
+
 /**
  * Session phase changes notify at once; inside a live session a JetStream state phase decides,
  * and the first value after an empty live session is immediate too.
@@ -828,13 +959,18 @@ function useSessionHandle<T>(
   registry: SessionRegistry,
   key: string,
   contract: string | undefined,
-  source: SessionSource<T>
+  source: SessionSource<T>,
+  paused: boolean
 ): SessionHandle<T> | null {
   const sourceRef = useRef(source)
   sourceRef.current = source
   const [active, setActive] = useState<ActiveSession<T> | null>(null)
 
   useEffect(() => {
+    if (paused) {
+      setActive(null)
+      return
+    }
     const handle = contract
       ? registry.acquire({ key, contract, source: sourceRef.current })
       : registry.acquire(key, sourceRef.current)
@@ -843,9 +979,9 @@ function useSessionHandle<T>(
     return () => {
       void handle.release().catch(() => undefined)
     }
-  }, [contract, key, registry])
+  }, [contract, key, paused, registry])
 
-  return active?.registry === registry && active.key === key ? active.handle : null
+  return !paused && active?.registry === registry && active.key === key ? active.handle : null
 }
 
 function selectSnapshot<T>(snapshot: SessionSnapshot<T>): SessionSnapshot<T> {
