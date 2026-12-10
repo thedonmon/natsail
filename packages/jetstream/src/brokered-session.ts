@@ -105,8 +105,8 @@ export interface BrokeredJetStreamConsumer {
 export interface BrokeredJetStreamTransport<Side = never> {
   /**
    * Opens a consumer after `afterSequence`. When the stream no longer holds the message after it,
-   * reject with `JetStreamResumeError('retention-gap', ...)`; a resumed reducing session then
-   * rebuilds once from the start. Reject with `BrokeredJetStreamRefusedError` when the broker
+   * reject with `JetStreamResumeError('retention-gap', ...)`; a reducing session then rebuilds
+   * from the start. Reject with `BrokeredJetStreamRefusedError` when the broker
    * refuses for good; any other rejection is retried per `recovery`.
    */
   readonly open: (request: BrokeredJetStreamOpenRequest<Side>) => Promise<BrokeredJetStreamConsumer>

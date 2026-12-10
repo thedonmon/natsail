@@ -34,6 +34,22 @@ const snapshot = useNatsCoreSubscription('orders', { subject: 'orders.>', codec 
 
 Both reducer hooks also accept the shared `batchPolicy` and an optional `NatsailScheduler`. Count, byte, and time bounds affect React notification delivery only, and the counts start again after every render flush. Session error, close, and restart, replay and recovery phase changes, and the first live state render right away; later live states are coalesced.
 
+## Replay progress
+
+A long replay shows nothing until it catches up. To show how far it has got, set `replayProgressMs` on the reducing definition and read progress with `useNatsJetStreamReplayProgress()`:
+
+```ts
+const definition = defineReducingJetStreamSession(runtime, 'chat:42', { ...options, replayProgressMs: 150 }, reducer)
+
+function ReplayBar() {
+  const progress = useNatsJetStreamReplayProgress(definition)
+  if (!progress) return null
+  return <progress value={progress.delivered} max={progress.delivered + progress.remaining} />
+}
+```
+
+The hook returns `{ delivered, remaining }` while the session builds state, including a rebuild and a resume, and `undefined` otherwise. It re-renders at most once per `replayProgressMs`. Progress never re-renders `useNatsJetStreamReducer()` or `useNatsJetStreamReducerSelector()`: they keep their last result until the state, phase, or cursor changes. A paused or hidden panel that is reacquired keeps its last state on screen, and the progress hook shows the new session's progress over it. Progress moves once per replayed batch, so animate the bar if you want it smooth.
+
 If `sizeOf` returns a negative or non-finite number, or a live state is larger than `maxBytes`, only that hook fails: it returns an `error` snapshot with the `TypeError` or `NatsailBatchItemTooLargeError` until its key changes or it remounts. The shared session and other hooks keep running.
 
 ## Pausing hidden pages

@@ -401,7 +401,10 @@ export function useNatsJetStreamSubscription<T>(
   return useNatsSession(key, createJetStreamSessionSource(runtime, options), sessionOptions)
 }
 
-/** Renders one validated atomic replay/live reduced JetStream session. */
+/**
+ * Renders one validated atomic replay/live reduced JetStream session. A snapshot that changes
+ * only replay progress does not re-render it; read progress with `useNatsJetStreamReplayProgress`.
+ */
 export function useNatsJetStreamReducer<State>(
   definition: SessionDefinition<JetStreamStateSnapshot<State>>,
   options: NatsJetStreamReducerOptions<State> = {}
@@ -418,10 +421,14 @@ export function useNatsJetStreamReducer<State>(
     batchPolicy,
     batchScheduler: options.scheduler,
     statePhase: true,
+    ignoreProgress: true,
   })
 }
 
-/** Selects one projection while preserving atomic replay and coalesced live renders. */
+/**
+ * Selects one projection while preserving atomic replay and coalesced live renders. A snapshot
+ * that changes only replay progress does not reach the selector.
+ */
 export function useNatsJetStreamReducerSelector<State, Selected>(
   definition: SessionDefinition<JetStreamStateSnapshot<State>>,
   selector: (snapshot: SessionSnapshot<JetStreamStateSnapshot<State>>) => Selected,
@@ -439,6 +446,34 @@ export function useNatsJetStreamReducerSelector<State, Selected>(
     paused: options.paused,
     batchPolicy,
     batchScheduler: options.scheduler,
+    statePhase: true,
+    ignoreProgress: true,
+  })
+}
+
+/** How far a reducing session has got while it builds state. */
+export interface NatsJetStreamReplayProgress {
+  /** Deliveries folded into the state being built. */
+  readonly delivered: number
+  /** Deliveries the current consumer still holds from when it opened. */
+  readonly remaining: number
+}
+
+/**
+ * Returns replay progress while a reducing session defined with `replayProgressMs` builds state,
+ * including a rebuild and a resume, and `undefined` otherwise. It re-renders only when progress
+ * changes, at most once per `replayProgressMs`; the hooks that read the state do not re-render
+ * for it.
+ */
+export function useNatsJetStreamReplayProgress<State>(
+  definition: SessionDefinition<JetStreamStateSnapshot<State>>,
+  options: NatsSessionOptions = {}
+): NatsJetStreamReplayProgress | undefined {
+  const resolved = useResolvedSession(definition)
+  return useSessionSelection(resolved, selectReplayProgress, sameReplayProgress, {
+    notifications: options.notifications,
+    pauseWhenHidden: options.pauseWhenHidden,
+    paused: options.paused,
     statePhase: true,
   })
 }
@@ -708,6 +743,8 @@ interface SelectionNotifications<T> {
   batchScheduler?: NatsailScheduler | undefined
   /** The session value is a JetStream state snapshot whose own phase is a notification boundary. */
   statePhase?: boolean
+  /** Keeps the last selection over a JetStream state snapshot that changes only replay progress. */
+  ignoreProgress?: boolean
 }
 
 function useSessionSelection<T, Selected>(
@@ -721,6 +758,7 @@ function useSessionSelection<T, Selected>(
     batchPolicy,
     batchScheduler,
     statePhase = false,
+    ignoreProgress = false,
   }: SelectionNotifications<T> = {}
 ): Selected {
   const hidden = useHiddenFor(
@@ -733,6 +771,7 @@ function useSessionSelection<T, Selected>(
   const cacheRef = useRef<SelectionCache<T, Selected> | undefined>(undefined)
   const failureRef = useRef<SelectionFailure<T> | undefined>(undefined)
   const shownRef = useRef<ShownSnapshot<T> | undefined>(undefined)
+  const heldRef = useRef<HeldProgress<T> | undefined>(undefined)
   selectorRef.current = selector
   isEqualRef.current = isEqual
 
@@ -755,7 +794,19 @@ function useSessionSelection<T, Selected>(
       !showsValue(snapshot, statePhase) &&
       !isTerminal(snapshot)
     ) {
-      return shown.snapshot
+      // The held state stays on screen, but the new session's replay progress shows through.
+      if (!statePhase || !hasProgress(snapshot)) return shown.snapshot
+      const held = heldRef.current
+      if (held?.shown === shown.snapshot && held.from === snapshot) return held.snapshot
+      const snapshotWithProgress = {
+        ...shown.snapshot,
+        value: {
+          ...(shown.snapshot.value as JetStreamStateSnapshot<unknown>),
+          replay: (snapshot.value as JetStreamStateSnapshot<unknown>).replay,
+        } as T,
+      }
+      heldRef.current = { shown: shown.snapshot, from: snapshot, snapshot: snapshotWithProgress }
+      return snapshotWithProgress
     }
     shownRef.current = { registry, key, handle, snapshot }
     return snapshot
@@ -767,6 +818,17 @@ function useSessionSelection<T, Selected>(
     if (cached?.snapshot === snapshot && cached.selector === activeSelector) {
       return cached.value
     }
+    if (
+      ignoreProgress &&
+      cached?.selector === activeSelector &&
+      sameExceptProgress(
+        cached.snapshot as SessionSnapshot<JetStreamStateSnapshot<unknown>>,
+        snapshot as SessionSnapshot<JetStreamStateSnapshot<unknown>>
+      )
+    ) {
+      cacheRef.current = { snapshot, selector: activeSelector, value: cached.value }
+      return cached.value
+    }
 
     const selected = activeSelector(snapshot)
     if (cached && isEqualRef.current(cached.value, selected)) {
@@ -776,7 +838,7 @@ function useSessionSelection<T, Selected>(
 
     cacheRef.current = { snapshot, selector: activeSelector, value: selected }
     return selected
-  }, [getSnapshot])
+  }, [getSnapshot, ignoreProgress])
   const subscribe = useCallback(
     (listener: () => void) => {
       // A failed hook keeps its error snapshot until the handle changes or it remounts.
@@ -885,6 +947,58 @@ function useSessionSelection<T, Selected>(
   )
 
   return useSyncExternalStore(subscribe, getSelection, getSelection)
+}
+
+interface HeldProgress<T> {
+  shown: SessionSnapshot<T>
+  from: SessionSnapshot<T>
+  snapshot: SessionSnapshot<T>
+}
+
+function hasProgress(snapshot: SessionSnapshot<unknown>): boolean {
+  return (
+    (snapshot.value as JetStreamStateSnapshot<unknown> | undefined)?.replay.remaining !== undefined
+  )
+}
+
+function selectReplayProgress<State>(
+  snapshot: SessionSnapshot<JetStreamStateSnapshot<State>>
+): NatsJetStreamReplayProgress | undefined {
+  const replay = snapshot.value?.replay
+  if (isTerminal(snapshot) || replay?.remaining === undefined || replay.remaining === 0) {
+    return undefined
+  }
+  return { delivered: replay.delivered, remaining: replay.remaining }
+}
+
+function sameReplayProgress(
+  previous: NatsJetStreamReplayProgress | undefined,
+  next: NatsJetStreamReplayProgress | undefined
+): boolean {
+  return (
+    previous === next ||
+    (previous?.delivered === next?.delivered && previous?.remaining === next?.remaining)
+  )
+}
+
+/** True when `next` changes only replay progress, which the state hooks do not render. */
+function sameExceptProgress<State>(
+  previous: SessionSnapshot<JetStreamStateSnapshot<State>>,
+  next: SessionSnapshot<JetStreamStateSnapshot<State>>
+): boolean {
+  if (previous === next) return true
+  const before = previous.value
+  const after = next.value
+  return (
+    before !== undefined &&
+    after !== undefined &&
+    previous.phase === next.phase &&
+    previous.error === next.error &&
+    before.phase === after.phase &&
+    before.data === after.data &&
+    before.cursor === after.cursor &&
+    before.restarts === after.restarts
+  )
 }
 
 interface ShownSnapshot<T> {
