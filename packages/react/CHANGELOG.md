@@ -1,5 +1,80 @@
 # @natsail/react
 
+## 0.8.0
+
+### Minor Changes
+
+- 8051016: Keep a shared session alive when one observer throws, and give every adapter the same batching and live-state rules.
+
+  Breaking:
+
+  - `@natsail/react` reducer hooks now render the first live state right away, like RxJS and Effect. Before, the first live state after mount waited for the next frame.
+  - `@natsail/react` no longer throws from a session listener when `sizeOf` returns an invalid number or a live state is larger than `maxBytes`. That hook now returns an `error` snapshot with the `TypeError` or `NatsailBatchItemTooLargeError`, and keeps it until its key changes or it remounts. Other hooks on the same session keep rendering.
+  - `@natsail/effect` materializers now die with `NatsailBatchItemTooLargeError` instead of a `RangeError` when one delivery is larger than `maxBytes`.
+
+  Fixes:
+
+  - `@natsail/session` catches a listener that throws, reports it as a `listener-failed` registry event with the error, and keeps notifying the other listeners. Before, the throw skipped later listeners and rejected the source delivery, which put a shared reducing JetStream session into `error` for every observer.
+  - `@natsail/react` batching now starts counting `maxItems` and `maxBytes` again after each animation frame, microtask or 16ms timer flush. Before, counts carried over and later frames flushed early.
+  - `@natsail/react` renders a session error, close or restart right away instead of waiting for the next frame, and a hook that failed on its batch policy stays on that error instead of failing again on every later delivery.
+  - `@natsail/react` keeps scheduling when a custom `scheduler` runs its task synchronously.
+  - `@natsail/react` selector hooks follow session phase changes their selection ignores, so live updates right after catch-up are coalesced instead of rendered at once.
+  - `@natsail/core` `createNatsailBatcher` keeps flushing on `maxWaitMs` when a custom scheduler runs its task synchronously. Before, the first time flush left a stale timer and later partial batches waited for completion.
+  - `@natsail/effect` materializers emit the live state when a chunk ends on a full batch, including `maxItems: 1` and an exact `maxBytes` fill. Before, those live updates were dropped.
+  - `@natsail/effect` `jetStreamStates` now drops the pending coalesced live state when the session fails and only flushes it on normal completion, the same as RxJS.
+
+  Additions:
+
+  - `@natsail/core` exports `createNatsailBatchWindow`, the count and byte rule every adapter now uses, and `classifyStateNotification`, the rule for which state changes go out right away and which are coalesced.
+  - `@natsail/rxjs` uses the shared core batch window and coalescing rule. Its behavior does not change.
+
+- 329a8a5: Add `pauseWhenHidden: { afterMs }` and `paused` so an app with many chats stops paying for sessions nobody is looking at. `pauseWhenHidden` releases sessions while the browser tab is hidden. `paused` releases one hook's session while the app says so, for example a chat panel that is mounted but not selected.
+
+  Set it on `NatsProvider` or `NatsManagedProvider` as a default for every session hook, or per hook in the options argument, where `false` turns it off. Once the page has been hidden for `afterMs`, the hook releases its session handle and keeps returning its last snapshot. When the page is visible again it acquires the session again, and keeps the last snapshot on screen until the reacquired session has a value or fails. Showing the page again before `afterMs` cancels the release. The registry's reference count and `idleCloseMs` still decide when the physical source closes.
+
+  A JetStream session with a `resume` checkpoint store continues after its saved cursor, so it receives only what it missed. A reducing JetStream session rebuilds its state from the stream. A Core subscription misses every message published while it was released, and so does a browser broker source.
+
+  `paused` is a per-hook option on every session hook. While it is true the hook releases its handle and keeps its last snapshot, and when it turns false the hook acquires the session again.
+
+  No breaking changes.
+
+- 660558e: Render session and Core hooks once per animation frame by default, and stop re-rendering the processor hook on every delivery.
+
+  Breaking:
+
+  - `useNatsSession()`, `useNatsSessionSelector()`, `useNatsCoreSubscription()`, `useNatsCoreSubscriptionReducer()`, `useNatsCoreSubscriptionSelector()` and `useNatsJetStreamSubscription()` now coalesce live updates to one render per animation frame. Before, every message rendered at once. A frame always renders the latest snapshot. Session error, close and restart, and the first value after the session goes live, still render right away. Pass `{ notifications: 'immediate' }` as the last argument to keep the old behavior.
+
+  Additions:
+
+  - Those hooks take a last `NatsSessionOptions` argument with `notifications`, using the same `'immediate' | 'microtask' | 'animation-frame'` values as the JetStream reducer hooks.
+
+  Fixes:
+
+  - `useNatsJetStreamProcessor()` renders only when the phase, restart count or error changes. Before, it rendered twice for every message, once on delivery and once on acknowledgement.
+  - Coalesced hooks keep rendering when `requestAnimationFrame` runs its callback synchronously. Before, rendering stopped after the first frame.
+  - Session and Core hooks ignore a `phase` field inside message values. Before, a payload such as `{ id, phase: 'pending' }` was read as a state phase and every message rendered at once. Only the JetStream reducer hooks read the state phase.
+  - Selector hooks compare new values with the current selector's result. Before, after a rerender changed only the selector, a later value equal to the old selector's result was skipped and the hook kept showing a stale value.
+
+### Patch Changes
+
+- Updated dependencies [8051016]
+- Updated dependencies [18eb356]
+- Updated dependencies [3e3ad1d]
+- Updated dependencies [c479b8c]
+- Updated dependencies [d8211c9]
+- Updated dependencies [faddb09]
+- Updated dependencies [c9f886a]
+- Updated dependencies [6ae3eaf]
+- Updated dependencies [faddb09]
+- Updated dependencies [1c51ef7]
+- Updated dependencies [ff4a30a]
+- Updated dependencies [d1b63ba]
+- Updated dependencies [4dc8c67]
+- Updated dependencies [66d34f9]
+  - @natsail/core@0.7.0
+  - @natsail/session@0.6.0
+  - @natsail/jetstream@0.9.0
+
 ## 0.7.1
 
 ### Patch Changes

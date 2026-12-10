@@ -1,5 +1,116 @@
 # @natsail/jetstream
 
+## 0.9.0
+
+### Minor Changes
+
+- faddb09: Add `defineKvSession()` and `createKvSessionSource()` for watching a JetStream KV bucket as a shared `ReadonlyMap<string, T>` session, and `start: 'last-per-subject'` for ordered consumers and sessions.
+
+  KV sessions hydrate with `last-per-subject`, publish the hydrated map once at catch-up, and copy the map at most once per live batch so a published map never changes. Deletes, purges, and `Nats-Marker-Reason` TTL markers remove keys without decoding. A missing bucket fails at once with `JetStreamKvBucketNotFoundError`, and decode errors stay terminal. When recovery finds its cursor behind the stream's retained history, the session replays `last-per-subject` into a new map at once instead of failing, without using a recovery attempt or delay. A session that closes or fails while its catch-up waits to publish does not publish `live`. Overlapping `keys` patterns and `liveBatchMs: 0` are rejected when the session is defined.
+
+  Ordered sessions now treat the server's overlapping filter subjects error as terminal instead of retrying it.
+
+- c9f886a: Add `controller.reset({ after, signal? })` to `JetStreamProcessorController` for moving an owned durable JetStream consumer forward or backward so delivery resumes at `after + 1`.
+
+  Reset needs NATS server 2.14 or later and rejects older servers with the new `unsupported-server` configuration error code. It checks ownership (`ownership-required`), start boundaries and `DeliverPolicy.New` (`reconciliation-rejected`), and the stream tail (`RangeError`) before any live processor pauses, and it allows `after` below a purged stream's `first_seq`. Resets and processor startup reconciliation take turns per runtime, stream, and consumer. Live `processJetStream()` leases on that consumer finish their in-flight handler, pause pulling, take the new recovery boundary, and resume without config or metadata drift. A reset that fails after a paused processor had been pulling resets the consumer to its acknowledgement floor so prefetched messages are redelivered, and operations queued on the same controller wait for that, even after an abort; and a recovering processor applies a reset made during its retry backoff to its next attempt.
+
+- ff4a30a: Drive processor consumer administration from one table of consumer fields and one recovery boundary rule.
+
+  Breaking:
+
+  - `JetStreamProcessorReconciliationError` no longer picks a code from the first drifted field. The codes `ack-policy`, `push-consumer`, `filter-mismatch`, `start-mismatch`, `ack-wait-mismatch`, `max-deliver-mismatch`, `max-ack-pending-mismatch`, and `replay-policy-mismatch` are gone. A drift rejection now has code `reconciliation-rejected`. Read `error.result.editableDrift` and `error.result.immutableDrift` to see which fields differ.
+
+  Fixes:
+
+  - A processor that starts on an existing consumer with acknowledged work now records the acknowledgement floor as its recovery boundary, so recreating a deleted owned consumer does not replay work that was already acknowledged.
+  - `refresh()` and `reconcile()` clear the controller's cached `active` and `state` when the consumer no longer exists, instead of showing the deleted consumer.
+  - A recovering owned processor that reconnects to the consumer it recreated from its recovery boundary no longer reports `deliverPolicy` and `startSequence` drift. Before, `driftPolicy: 'error'` and `'update-editable'` failed the processor and `'recreate-owned'` recreated the consumer again. NATSail now records the boundary in the `natsail.io/processor-resume-after` metadata key and adopts a start sequence only when that marker proves it, so an operator-replaced or out-of-range owned consumer is reported as drift instead of being adopted. The key is reserved in `metadata`.
+  - A consumer recreated from a boundary equal to the configured start uses the configured start, so a `start: 'all'` consumer recovered or recreated before any acknowledgement keeps `DeliverPolicy.All`.
+  - Owned recreation and recovery use one boundary: the consumer's safe boundary, capped at the processor's recovery boundary so a moved consumer cannot skip unprocessed messages, and raised to the configured start so a lower boundary does not recreate the consumer on every reconcile.
+  - A failed replacement rolls back to a consumer the original config accepts. The rollback is capped at the processor's recovery boundary, never moves before the original consumer's own start, and never applies the new configured start. It keeps the original config when its own start is the boundary, otherwise it writes a start sequence with the resume marker.
+  - After `delete()`, or when the consumer is missing and no recovery boundary applies, the controller creates the consumer from the configured `start` again instead of an earlier adopted start sequence.
+  - NATSail records the replacement boundary before it deletes an owned consumer for recreation, so a delete that removes the consumer but fails does not lose it.
+  - If an owned consumer is deleted for recreation and both the replacement and the rollback fail, the controller clears its cached state and the next `reconcile()` recreates from the same boundary. A recovering processor carries that boundary into its next attempt instead of recreating a `start: 'new'` consumer at the current tail. The controller forgets that boundary once it sees a live consumer or deletes it.
+  - `memoryStorage: false` no longer reports false drift, since the server omits `mem_storage` for file-backed consumers.
+  - Owned recreation refuses a consumer whose delivery policy has no safe boundary (for example `last`) instead of replaying the whole stream.
+  - The controller copies its options when created and `inspect()` returns copies, so mutating either no longer causes false drift.
+
+  Changes:
+
+  - The controller builds its normalized desired configuration once and rebuilds it only when its effective start changes, instead of on every `inspect()`.
+
+- d1b63ba: Reducing JetStream sessions now save their in-memory cursor once per batch instead of after every delivery. Each consumer attempt still saves its last applied cursor before it ends, so recovery resumes right after the last applied message.
+
+  A recovering JetStream session, including every reducing session, now restarts as soon as the server confirms its consumer was deleted. Before, it stalled for about 40 seconds until the client noticed missed heartbeats. A no-responders reply while the consumer still exists, or while the client is already recreating it, does not restart the session. Recovering sessions also request idle heartbeats every 5 seconds. A plain `consumeJetStream()` lease still relies on the client's own reset.
+
+  A JetStream lease no longer notifies `subscribe()` listeners for every replayed message. Listeners run on phase and restart changes; replay progress is still available from `inspect()`.
+
+  The session registry builds no events when no `registry.events` iterator is open. Each iterator now holds at most `maxBufferedEvents` events (default 256). When it is full, the oldest event is dropped and the reader receives an `overflow` event with the dropped count first, like `runtime.events`. Pending `updated` events for one key still merge, in constant time. The merged update now moves to the newest position, so an overflow drops older events first, and it never passes a later event for its own key. Calling `return()` on an iterator now discards what it had buffered.
+
+  Concurrent `next()` calls on `registry.events` and `runtime.events` iterators now resolve in call order. Before, an earlier pending call was left unresolved forever. `return()` and close now end every pending call.
+
+  Breaking:
+
+  - `SessionRegistryEvent` is now `SessionLifecycleEvent | SessionRegistryOverflowEvent`. Check `event.type !== 'overflow'` before reading `key` or `phase`.
+  - `listener-failed` events are no longer merged per key. A slow reader sees every one.
+  - JetStream lease listeners that counted replay progress through `subscribe()` must poll `inspect()` instead.
+
+- 4dc8c67: Give the telemetry reporter counter, gauge and duration methods and make JetStream deliveries cheaper to measure.
+
+  Breaking:
+
+  - `NatsailTelemetryReporter` no longer has `record(event)`. Adapter code calls `counter(name, value, attributes?)`, `gauge(name, value, attributes?)` or `duration(name, startedAt, attributes?)` instead. Each one does nothing without a sink, stamps `at` from the clock, and never throws.
+  - Sinks now receive frozen attribute objects. A sink that changed the attributes it was given must copy them first.
+  - Events now always have an `attributes` key. It is `undefined` when the event has no attributes.
+  - `natsail.jetstream.replay.remaining` is now sampled. It is reported when the lease phase changes and after every 100th replayed delivery, instead of after every delivery.
+
+  Changes:
+
+  - The reporter caches merged attributes per frozen attributes object and skips merging when it has no attributes of its own. JetStream ordered and processor deliveries and Core publish and request now pass frozen constant attributes, so they no longer build attribute objects per message.
+  - A duration that is negative, infinite or not a number is reported as 0.
+
+- 66d34f9: Add `defineWindowedJetStreamSession()` and `createWindowedJetStreamSessionSource()`, whose state keeps only the newest `window` messages, so a long chat keeps bounded memory. The default `start: 'tail'` reads only those newest messages and then consumes from the stream's last sequence, with no gap and no duplicate. Add `loadEarlierJetStreamMessages()`, which reads one page of older messages for a filter through direct get, with a scan bound, and returns them oldest first with a cursor for the next page. A missing stream or one without `allow_direct` fails with `JetStreamDirectGetError`. The JetStream README has a chat panel recipe that joins the two.
+
+### Patch Changes
+
+- d8211c9: Require nats.js 3.5.0 and Effect 4.1.3, and recover a browser broker tab whose worker was relaunched.
+
+  Breaking:
+
+  - `@natsail/effect` now needs `effect` 4.1.3 or later. Before 4.1.3, `Effect.raceFirst` could drop what its losing side had already taken, so `jetStreamStates` could lose its last snapshot before going idle and show stale state.
+
+  Fixes:
+
+  - `@natsail/core` and `@natsail/jetstream` now need `@nats-io/nats-core` and `@nats-io/jetstream` 3.5.0 and declare Node 22, which nats.js 3.5.0 requires. On 3.4.0, an ordered consumer dropped `inactiveThresholdMs` after its first reset and fell back to 5 minutes.
+  - `@natsail/browser-broker` says hello again and reattaches its leases when the worker answers `not-connected`. WebKit relaunches a SharedWorker when the tab hosting it closes and hands the other tabs' ports to the new worker, which then rejected every command until the app called `reconnect()`.
+
+  Changes:
+
+  - `@natsail/core` reports the new nats.js `authenticatorPending` status as an `authenticator-pending` diagnostic, and its README documents async authenticators and `waitOnFirstConnect` as a function.
+  - `@natsail/effect` uses `Stream.callback` directly, since Effect now routes registration failures into the Stream.
+  - `@natsail/jetstream` sends only the filter field it needs when a processor's filters change, since nats.js now replaces both.
+
+- 6ae3eaf: Recovering sessions now close cleanly when their `signal` aborts, when the lease closes, or when the runtime closes. Before, an abort rejected `closed` with "The ordered JetStream consumer closed unexpectedly", an abort during a retry delay waited out the delay and opened another consumer, and `runtime.close()` without closing the lease ended the session in `error`. That last case hit every reducing session, because they recover by default. The runtime now owns the recovering session itself, so shutdown and its timeout reach it, and its consumer and buffer reservation stay held across retries. Invalid options for a recovering or reducing session now throw when the source opens, like `consumeJetStream`, instead of failing the lease. A reducing session also rejects invalid `recovery` options when it is created, and publishes no state when the runtime refuses its reservation.
+
+  A processor delivery the handler retries no longer leaves `pendingAcknowledgements` raised after it is redelivered and acknowledged. Retries are counted in `natsail.jetstream.acknowledgements` with `operation: 'nak'`, and failed acknowledgements now carry their `operation` too.
+
+  An ordered consumer lease now settles `closed` only after its server-side consumer is deleted. Closing or aborting any consumer lease while it is still starting its pull no longer leaves `closed` pending forever.
+
+  A recovering lease reports only its own phase and error, so `inspect()` no longer shows a failed attempt's error after a clean close or a brief `closed` or `error` phase before `reconnecting`. `subscribe()` on a recovering processor now also fires when the active attempt's inspection changes. A `subscribe()` listener that throws on any JetStream lease is reported as a `listener-failed` diagnostic. It can no longer stop `closed` from settling, keep the runtime reservation, or break recovery. A `shouldRetry` or `delayMs` callback that aborts the signal now ends the lease cleanly without counting a restart.
+
+- faddb09: - A reducing JetStream session no longer moves its cursor backward at catch-up. When a live batch was reduced while the replaying snapshot was still being accepted, the first live snapshot carried that batch's state with the older replay cursor.
+  - Ordered consumers and sessions reject an unknown `start` string with a `TypeError` before connecting, instead of creating a consumer with an invalid start sequence.
+- 1c51ef7: An owned `processJetStream()` lease now deletes only the consumer it reconciled or opened when it closes or fails. Before, it deleted any NATSail-owned consumer under the same name: a replacement that another controller created while the lease waited to recover, or a consumer the lease rejected for drift and never used. A lease whose consumer another controller already deleted now closes cleanly instead of rejecting with consumer not found.
+- Updated dependencies [8051016]
+- Updated dependencies [18eb356]
+- Updated dependencies [3e3ad1d]
+- Updated dependencies [c479b8c]
+- Updated dependencies [d8211c9]
+- Updated dependencies [d1b63ba]
+- Updated dependencies [4dc8c67]
+  - @natsail/core@0.7.0
+  - @natsail/session@0.6.0
+
 ## 0.8.0
 
 ### Minor Changes
