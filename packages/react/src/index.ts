@@ -111,6 +111,12 @@ export interface NatsSessionOptions {
    * `false` keeps the handle while hidden.
    */
   pauseWhenHidden?: PauseWhenHidden | false
+  /**
+   * Releases this hook's session handle while true, for example a chat panel that is mounted but
+   * not selected, and acquires it again when false. The hook keeps returning its last snapshot
+   * the same way as `pauseWhenHidden`.
+   */
+  paused?: boolean
 }
 
 export interface NatsJetStreamReducerOptions<State = unknown> extends NatsSessionOptions {
@@ -371,6 +377,7 @@ export function useNatsSession<T>(
   return useSessionSelection(resolved, selectSnapshot, Object.is, {
     notifications: options?.notifications,
     pauseWhenHidden: options?.pauseWhenHidden,
+    paused: options?.paused,
   })
 }
 
@@ -407,6 +414,7 @@ export function useNatsJetStreamReducer<State>(
   return useSessionSelection(resolved, selectSnapshot, Object.is, {
     notifications: options.notifications,
     pauseWhenHidden: options.pauseWhenHidden,
+    paused: options.paused,
     batchPolicy,
     batchScheduler: options.scheduler,
     statePhase: true,
@@ -428,6 +436,7 @@ export function useNatsJetStreamReducerSelector<State, Selected>(
   return useSessionSelection(resolved, selector, isEqual, {
     notifications: options.notifications,
     pauseWhenHidden: options.pauseWhenHidden,
+    paused: options.paused,
     batchPolicy,
     batchScheduler: options.scheduler,
     statePhase: true,
@@ -618,6 +627,7 @@ export function useNatsSessionSelector<T, Selected>(
   return useSessionSelection(resolved, selector, isEqual, {
     notifications: options?.notifications,
     pauseWhenHidden: options?.pauseWhenHidden,
+    paused: options?.paused,
   })
 }
 
@@ -693,6 +703,7 @@ interface SelectionNotifications<T> {
   notifications?: SessionNotificationMode | undefined
   /** Overrides the provider default; `undefined` inherits it. */
   pauseWhenHidden?: PauseWhenHidden | false | undefined
+  paused?: boolean | undefined
   batchPolicy?: NatsailBatchPolicy<T> | undefined
   batchScheduler?: NatsailScheduler | undefined
   /** The session value is a JetStream state snapshot whose own phase is a notification boundary. */
@@ -706,14 +717,16 @@ function useSessionSelection<T, Selected>(
   {
     notifications = 'animation-frame',
     pauseWhenHidden = providerPause,
+    paused: pausedByCaller = false,
     batchPolicy,
     batchScheduler,
     statePhase = false,
   }: SelectionNotifications<T> = {}
 ): Selected {
-  const paused = useHiddenFor(
+  const hidden = useHiddenFor(
     pauseWhenHidden ? validPauseDelay(pauseWhenHidden.afterMs) : undefined
   )
+  const paused = pausedByCaller || hidden
   const handle = useSessionHandle(registry, key, contract, source, paused)
   const selectorRef = useRef(selector)
   const isEqualRef = useRef(isEqual)

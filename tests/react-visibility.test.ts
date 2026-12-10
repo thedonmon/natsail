@@ -167,3 +167,39 @@ it('never opens the session when it mounts on a hidden page with no delay', asyn
   await changeVisibility('visible')
   expect(chat.counts.starts).toBe(1)
 })
+
+it('releases an unselected panel while paused and resumes it when selected again', async () => {
+  const chat = leaseSource()
+  const panel = (paused: boolean) =>
+    createElement(Probe, { label: 'a', source: chat.source, options: { paused } })
+  const view = await renderInProvider(panel(false))
+  await chat.deliver('one')
+
+  await view.render(panel(true))
+  expect(chat.counts).toEqual({ starts: 1, closes: 1 })
+  expect(view.container.textContent).toBe('a:live:one|')
+
+  await view.render(panel(false))
+  expect(chat.counts).toEqual({ starts: 2, closes: 1 })
+  await chat.deliver('two')
+  expect(view.container.textContent).toBe('a:live:two|')
+  await view.unmount()
+})
+
+it('keeps the source while another panel on the same key is selected', async () => {
+  const chat = leaseSource()
+  const view = await renderInProvider(
+    createElement(
+      Fragment,
+      null,
+      createElement(Probe, { label: 'sidebar', source: chat.source, options: { paused: true } }),
+      createElement(Probe, { label: 'open', source: chat.source })
+    )
+  )
+  await chat.deliver('one')
+
+  expect(view.sessions.inspect().sessions).toMatchObject([{ key: 'chat', references: 1 }])
+  expect(view.container.textContent).toBe('sidebar:connecting:undefined|open:live:one|')
+  expect(chat.counts).toEqual({ starts: 1, closes: 0 })
+  await view.unmount()
+})
