@@ -10,7 +10,7 @@ import {
   type JetStreamLeaseInspection,
   type JetStreamSessionRecoveryOptions,
 } from '@natsail/jetstream'
-import { createSessionRegistry } from '@natsail/session'
+import { createSessionRegistry, type SessionRegistryEvent } from '@natsail/session'
 
 import { connectToTestNats, uniqueSubject } from './helpers.js'
 
@@ -405,4 +405,186 @@ describe('recovering JetStream session lifecycle', () => {
     expect(setup.consumerCreates).toHaveLength(1)
     expect(await setup.streamConsumers()).toEqual([])
   })
+
+  function gate() {
+    let open!: () => void
+    const opened = new Promise<void>((resolve) => (open = resolve))
+    return { open, opened }
+  }
+
+  const sequences = (count: number, from = 1) =>
+    Array.from({ length: count }, (_, index) => from + index)
+
+  async function publishAll(setup: Awaited<ReturnType<typeof fixture>>, count: number) {
+    for (let index = 0; index < count; index += 1) {
+      await setup.client.publish(setup.subject, String(index + 1))
+    }
+  }
+
+  /** Records every applied sequence; the first reduce of `pauseAt` waits for `resume`. */
+  function pausingSession(
+    setup: Awaited<ReturnType<typeof fixture>>,
+    pauseAt: number,
+    signal?: AbortSignal
+  ) {
+    const paused = gate()
+    const resume = gate()
+    let pausedOnce = false
+    const definition = defineReducingJetStreamSession(
+      setup.runtime,
+      `reducing-${setup.stream}`,
+      {
+        stream: setup.stream,
+        filter: setup.subject,
+        start: 'all',
+        codec: natsCodecs.text,
+        recovery: { delayMs: 10 },
+        batchPolicy: { maxItems: 100 },
+        ...(signal === undefined ? {} : { signal }),
+      },
+      {
+        scope: 'sequences:v1',
+        initial: () => [] as number[],
+        reduce: async (applied, delivery) => {
+          if (delivery.cursor.sequence === pauseAt && !pausedOnce) {
+            pausedOnce = true
+            paused.open()
+            await resume.opened
+          }
+          return [...applied, delivery.cursor.sequence]
+        },
+      }
+    )
+    return { definition, paused: paused.opened, resume: resume.open }
+  }
+
+  it.each(['the connection is lost', 'the consumer is deleted'] as const)(
+    'applies every message exactly once when %s mid-batch and after partial live batches',
+    async (failure) => {
+      const setup = await fixture('reducing-exact')
+      const interrupt = async () => {
+        if (failure === 'the connection is lost') return setup.killActiveConnection()
+        const manager = await jetstreamManager(setup.admin)
+        for (const name of await setup.streamConsumers()) {
+          await manager.consumers.delete(setup.stream, name)
+        }
+      }
+      await publishAll(setup, 1_000)
+      const registry = createSessionRegistry()
+      cleanups.unshift(() => registry.close())
+      // Batches hold 100 deliveries, so 450 is in the middle of the fifth.
+      const { definition, paused, resume } = pausingSession(setup, 450)
+      const handle = registry.acquire(definition)
+
+      await paused
+      await interrupt()
+      resume()
+
+      // The SDK alone would wait about 40 seconds for missed heartbeats.
+      await expect
+        .poll(() => handle.getSnapshot().value?.phase, { timeout: 5_000 })
+        .toBe('live')
+      expect(handle.getSnapshot().value).toMatchObject({ data: sequences(1_000), restarts: 1 })
+
+      // Each live message is its own timed batch, so all ten are applied but not yet saved.
+      for (let sequence = 1_001; sequence <= 1_010; sequence += 1) {
+        await setup.client.publish(setup.subject, String(sequence))
+        await expect.poll(() => handle.getSnapshot().value?.data.at(-1)).toBe(sequence)
+      }
+      await interrupt()
+      await expect
+        .poll(() => handle.getSnapshot().value?.restarts, { timeout: 5_000 })
+        .toBe(2)
+      await expect.poll(() => handle.getSnapshot().value?.phase, { timeout: 5_000 }).toBe('live')
+      await setup.client.publish(setup.subject, 'after restart')
+
+      await expect.poll(() => handle.getSnapshot().value?.data.at(-1)).toBe(1_011)
+      expect(handle.getSnapshot().value?.data).toEqual(sequences(1_011))
+      expect(setup.consumerCreates).toHaveLength(3)
+    }
+  )
+
+  it.each(['release', 'abort'] as const)(
+    'closes cleanly on %s while a replay batch is applying',
+    async (end) => {
+      const setup = await fixture(`reducing-close-${end}`)
+      await publishAll(setup, 300)
+      const registry = createSessionRegistry()
+      cleanups.unshift(() => registry.close())
+      const controller = new AbortController()
+      const { definition, paused, resume } = pausingSession(setup, 150, controller.signal)
+      const handle = registry.acquire(definition)
+
+      await paused
+      const ending = end === 'release' ? handle.release() : (controller.abort(), Promise.resolve())
+      resume()
+      await ending
+
+      await expect.poll(() => handle.getSnapshot().phase, { timeout: 3_000 }).toBe('closed')
+      expect(handle.getSnapshot().error).toBeUndefined()
+      expect(handle.getSnapshot().value).toMatchObject({ phase: 'replaying', restarts: 0 })
+      await expect.poll(() => setup.streamConsumers()).toEqual([])
+      await expect
+        .poll(() => setup.runtime.inspect())
+        .toMatchObject({ activeResources: 0, usedJetStreamConsumers: 0 })
+    }
+  )
+
+  it('replays many concurrent sessions exactly while registry readers lag or never read', async () => {
+    const setup = await fixture('reducing-concurrent')
+    await publishAll(setup, 200)
+    const registry = createSessionRegistry({ maxBufferedEvents: 8 })
+    cleanups.unshift(() => registry.close())
+    const unread = registry.events[Symbol.asyncIterator]()
+    const slow: SessionRegistryEvent[] = []
+    const reading = (async () => {
+      for await (const event of registry.events) {
+        slow.push(event)
+        await sleep(5)
+      }
+    })()
+    const handles = Array.from({ length: 20 }, (_, index) =>
+      registry.acquire(
+        defineReducingJetStreamSession(
+          setup.runtime,
+          `concurrent-${index}-${setup.stream}`,
+          { stream: setup.stream, filter: setup.subject, start: 'all', codec: natsCodecs.text },
+          {
+            scope: 'sequences:v1',
+            initial: () => [] as number[],
+            reduce: (applied, delivery) => [...applied, delivery.cursor.sequence],
+          }
+        )
+      )
+    )
+
+    await expect
+      .poll(() => handles.every((handle) => handle.getSnapshot().value?.phase === 'live'), {
+        timeout: 10_000,
+      })
+      .toBe(true)
+    await setup.client.publish(setup.subject, 'live')
+    await expect
+      .poll(() => handles.every((handle) => handle.getSnapshot().value?.data.length === 201))
+      .toBe(true)
+    for (const handle of handles) {
+      expect(handle.getSnapshot().value?.data).toEqual(sequences(201))
+    }
+
+    await Promise.all(handles.map((handle) => handle.release()))
+    await registry.close()
+    await reading
+    const retained: SessionRegistryEvent[] = []
+    for (let next = await unread.next(); !next.done; next = await unread.next()) {
+      retained.push(next.value)
+    }
+
+    expect(retained[0]).toMatchObject({ type: 'overflow', capacity: 8 })
+    expect(retained.slice(1)).toHaveLength(8)
+    expect(retained.slice(1).every((event) => event.type !== 'overflow')).toBe(true)
+    expect(slow.some((event) => event.type === 'overflow' && event.dropped > 0)).toBe(true)
+    expect(slow.at(-1)).toMatchObject({ type: 'closed' })
+    expect(await setup.streamConsumers()).toEqual([])
+  })
 })
+

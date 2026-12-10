@@ -1,7 +1,7 @@
 import type { Consumer, ConsumerMessages, JsMsg } from '@nats-io/jetstream'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { natsCodecs, NatsRuntimeLimitError } from '@natsail/core'
+import { natsCodecs, NatsRuntimeLimitError, type NatsailTelemetryEvent } from '@natsail/core'
 import {
   createReducingJetStreamSessionSource,
   defineReducingJetStreamSession,
@@ -522,6 +522,58 @@ describe('defineReducingJetStreamSession', () => {
 
     expect(accept).not.toHaveBeenCalled()
     expect(active.inspect()).toMatchObject({ activeResources: 0, usedJetStreamConsumers: 0 })
+    await active.close()
+  })
+
+  it('notifies lease listeners per phase, not per replayed message, and publishes the hydrated state once', async () => {
+    const controlled = controlledMessages()
+    for (let sequence = 1; sequence <= 500; sequence += 1) controlled.push(sequence)
+    arrangeConsumer(controlled, 500)
+    const active = fakeConnectionRuntime()
+    const published: Array<{ phase: string; data: number[] }> = []
+    const lease = createReducingJetStreamSessionSource(active, streamOptions, reducer)(
+      async (snapshot) => {
+        published.push({ phase: snapshot.phase, data: snapshot.data })
+      }
+    )
+    const notified: string[] = []
+    lease.subscribe(() => notified.push(lease.inspect().phase))
+
+    const catchUp = await lease.caughtUp
+    await vi.waitFor(() => expect(published.at(-1)?.phase).toBe('live'))
+
+    expect(catchUp).toMatchObject({ delivered: 500, cursor: { sequence: 500 } })
+    expect(published.map((snapshot) => snapshot.phase)).toEqual(['replaying', 'live'])
+    expect(published[1]!.data).toEqual(Array.from({ length: 500 }, (_, index) => index + 1))
+    // One notification per phase change; a per-message notify would add 500.
+    expect(new Set(notified)).toEqual(new Set(['replaying', 'live']))
+    expect(notified.length).toBeLessThanOrEqual(4)
+    await lease.close()
+    await active.close()
+  })
+
+  it('saves the replay cursor once per batch, not once per message', async () => {
+    const controlled = controlledMessages()
+    for (let sequence = 1; sequence <= 500; sequence += 1) controlled.push(sequence)
+    arrangeConsumer(controlled, 500)
+    const events: NatsailTelemetryEvent[] = []
+    const active = fakeConnectionRuntime({ telemetry: { record: (event) => events.push(event) } })
+    const lease = createReducingJetStreamSessionSource(
+      active,
+      { ...streamOptions, batchPolicy: { maxItems: 100 } },
+      reducer
+    )(async () => undefined)
+
+    await lease.caughtUp
+    await lease.close()
+
+    const saves = events.filter(
+      (event) =>
+        event.name === 'natsail.checkpoint.operation.duration' &&
+        event.attributes?.operation === 'save'
+    )
+    expect(saves.length).toBeGreaterThan(0)
+    expect(saves.length).toBeLessThanOrEqual(500 / 100)
     await active.close()
   })
 

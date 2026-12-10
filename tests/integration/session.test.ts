@@ -3,7 +3,11 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import { createNatsRuntime, natsCodecs } from '@natsail/core'
 import { defineReducingJetStreamSession } from '@natsail/jetstream'
-import { createSessionRegistry, type SessionRegistryEvent } from '@natsail/session'
+import {
+  createSessionRegistry,
+  type SessionLifecycleEvent,
+  type SessionRegistryEvent,
+} from '@natsail/session'
 
 import { connectToTestNats, uniqueSubject } from './helpers.js'
 
@@ -86,8 +90,16 @@ describe('shared session observers', () => {
     for (let next = await events.next(); !next.done; next = await events.next()) {
       reported.push(next.value)
     }
-    expect(reported.filter((event) => event.type === 'listener-failed')).toEqual([
-      expect.objectContaining({ key: definition.key, error: failure }),
-    ])
+    // A lagging reader still sees one failure for every snapshot the throwing observer saw.
+    const failures = reported.filter(
+      (event): event is SessionLifecycleEvent => event.type === 'listener-failed'
+    )
+    expect(failures.map((event) => event.revision)).toEqual(
+      Array.from({ length: failures.at(-1)!.revision }, (_, index) => index + 1)
+    )
+    expect(failures).toEqual(
+      failures.map(() => expect.objectContaining({ key: definition.key, error: failure }))
+    )
+    expect(failures.at(-1)).toMatchObject({ phase: 'closed' })
   })
 })

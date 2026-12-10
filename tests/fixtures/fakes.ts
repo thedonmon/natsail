@@ -246,3 +246,17 @@ export function controllableEvents(): {
     activeIterators: () => subscribers.size,
   }
 }
+
+/** Fails instead of hanging when an iterator leaves a promise unsettled. */
+export async function settledWithin<T>(promises: readonly Promise<T>[], ms = 500): Promise<T[]> {
+  let timer!: ReturnType<typeof setTimeout>
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('an iterator promise never settled')), ms)
+  })
+  try {
+    return await Promise.race([Promise.all(promises), timeout])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+

@@ -82,7 +82,8 @@ export type SessionRegistryEventType =
   /** A snapshot listener threw. Other listeners and the source are unaffected. */
   | 'listener-failed'
 
-export interface SessionRegistryEvent {
+/** One session's lifecycle, reference, or snapshot change. */
+export interface SessionLifecycleEvent {
   readonly type: SessionRegistryEventType
   readonly key: string
   readonly contract?: string
@@ -94,6 +95,16 @@ export interface SessionRegistryEvent {
   /** The session error, or the listener's error for `listener-failed`. */
   readonly error?: unknown
 }
+
+/** A slow `events` reader lost its oldest events; `inspect()` returns current state. */
+export interface SessionRegistryOverflowEvent {
+  readonly type: 'overflow'
+  readonly at: number
+  readonly dropped: number
+  readonly capacity: number
+}
+
+export type SessionRegistryEvent = SessionLifecycleEvent | SessionRegistryOverflowEvent
 
 export interface SessionHandle<T> {
   readonly key: string
@@ -120,6 +131,8 @@ export interface SessionRegistry {
 export interface SessionRegistryOptions {
   /** Delay before closing a session with no callers. Defaults to 0. */
   idleCloseMs?: number
+  /** Per-iterator `events` capacity. Oldest events are dropped with an `overflow` event. Defaults to 256. */
+  maxBufferedEvents?: number
   /** Optional synchronous measurement sink. Session keys and contracts are never included. */
   telemetry?: NatsailTelemetrySink
   /** Low-cardinality primitive attributes added to each session measurement. */
@@ -204,7 +217,7 @@ class SharedSession<T> {
     readonly key: string,
     readonly contract: string | undefined,
     private readonly source: SessionSource<T>,
-    private readonly emit: (event: SessionRegistryEvent) => void,
+    private readonly events: SessionEventStream,
     private readonly telemetry: NatsailTelemetryReporter
   ) {
     this.currentReady = this.start()
@@ -389,8 +402,9 @@ class SharedSession<T> {
   }
 
   private report(type: SessionRegistryEventType, listenerError?: unknown): void {
+    if (!this.events.observed) return
     const error = type === 'listener-failed' ? listenerError : this.snapshot.error
-    this.emit({
+    this.events.emit({
       type,
       key: this.key,
       ...(this.contract === undefined ? {} : { contract: this.contract }),
@@ -411,61 +425,138 @@ class SharedSession<T> {
   }
 }
 
+type QueuedSessionEvent = {
+  event: SessionLifecycleEvent
+  previous: QueuedSessionEvent | undefined
+  next: QueuedSessionEvent | undefined
+}
+
+/** Unread events in order; a merged `updated` moves to the tail in O(1). */
+class SessionEventQueue {
+  size = 0
+  private head: QueuedSessionEvent | undefined
+  private tail: QueuedSessionEvent | undefined
+  private readonly newest = new Map<string, QueuedSessionEvent>()
+
+  /** Merges into the key's pending update when that is still its newest queued event. */
+  mergeUpdate(event: SessionLifecycleEvent): boolean {
+    const newest = this.newest.get(event.key)
+    if (newest?.event.type !== 'updated') return false
+    newest.event = event
+    this.unlink(newest)
+    this.link(newest)
+    return true
+  }
+
+  push(event: SessionLifecycleEvent): void {
+    const queued: QueuedSessionEvent = { event, previous: undefined, next: undefined }
+    this.link(queued)
+    this.newest.set(event.key, queued)
+  }
+
+  shift(): SessionLifecycleEvent | undefined {
+    const queued = this.head
+    if (!queued) return undefined
+    this.unlink(queued)
+    if (this.newest.get(queued.event.key) === queued) this.newest.delete(queued.event.key)
+    return queued.event
+  }
+
+  clear(): void {
+    this.head = undefined
+    this.tail = undefined
+    this.newest.clear()
+    this.size = 0
+  }
+
+  private link(queued: QueuedSessionEvent): void {
+    queued.previous = this.tail
+    queued.next = undefined
+    if (this.tail) this.tail.next = queued
+    else this.head = queued
+    this.tail = queued
+    this.size += 1
+  }
+
+  private unlink(queued: QueuedSessionEvent): void {
+    if (queued.previous) queued.previous.next = queued.next
+    else this.head = queued.next
+    if (queued.next) queued.next.previous = queued.previous
+    else this.tail = queued.previous
+    queued.previous = undefined
+    queued.next = undefined
+    this.size -= 1
+  }
+}
+
 type SessionEventSubscriber = {
-  readonly queue: SessionRegistryEvent[]
-  waiting: Deferred<IteratorResult<SessionRegistryEvent, undefined>> | undefined
+  readonly queue: SessionEventQueue
+  /** Pending `next()` calls, resolved in call order. Non-empty only while the queue is empty. */
+  readonly waiting: Deferred<IteratorResult<SessionRegistryEvent, undefined>>[]
   closed: boolean
+  dropped: number
 }
 
 class SessionEventStream implements AsyncIterable<SessionRegistryEvent> {
   private readonly subscribers = new Set<SessionEventSubscriber>()
-  private closed = false;
+  private closed = false
+
+  constructor(private readonly capacity = 256) {}
+
+  get observed(): boolean {
+    return this.subscribers.size > 0
+  }
 
   [Symbol.asyncIterator](): AsyncIterator<SessionRegistryEvent> {
     const subscriber: SessionEventSubscriber = {
-      queue: [],
-      waiting: undefined,
+      queue: new SessionEventQueue(),
+      waiting: [],
       closed: this.closed,
+      dropped: 0,
     }
     if (!subscriber.closed) this.subscribers.add(subscriber)
 
     return {
       next: () => {
+        if (subscriber.dropped > 0) {
+          const dropped = subscriber.dropped
+          subscriber.dropped = 0
+          return Promise.resolve({
+            done: false,
+            value: { type: 'overflow', at: Date.now(), dropped, capacity: this.capacity },
+          })
+        }
         const event = subscriber.queue.shift()
         if (event) return Promise.resolve({ done: false, value: event })
         if (subscriber.closed) return Promise.resolve({ done: true, value: undefined })
         const waiting = deferred<IteratorResult<SessionRegistryEvent, undefined>>()
-        subscriber.waiting = waiting
+        subscriber.waiting.push(waiting)
         return waiting.promise
       },
       return: async () => {
+        subscriber.queue.clear()
+        subscriber.dropped = 0
         this.remove(subscriber)
         return { done: true, value: undefined }
       },
     }
   }
 
-  emit(event: SessionRegistryEvent): void {
+  emit(event: SessionLifecycleEvent): void {
     if (this.closed) return
     for (const subscriber of this.subscribers) {
-      if (subscriber.waiting) {
-        subscriber.waiting.resolve({ done: false, value: event })
-        subscriber.waiting = undefined
-      } else if (event.type === 'updated' || event.type === 'listener-failed') {
-        // Data-driven events keep only the latest per key so an unread iterator stays bounded.
-        let existing = -1
-        for (let index = subscriber.queue.length - 1; index >= 0; index -= 1) {
-          const queued = subscriber.queue[index]!
-          if (queued.type === event.type && queued.key === event.key) {
-            existing = index
-            break
-          }
-        }
-        if (existing === -1) subscriber.queue.push(event)
-        else subscriber.queue[existing] = event
-      } else {
-        subscriber.queue.push(event)
+      const waiting = subscriber.waiting.shift()
+      if (waiting) {
+        waiting.resolve({ done: false, value: event })
+        continue
       }
+      // Only snapshot updates merge, and never past another event for the same key.
+      if (event.type === 'updated' && subscriber.queue.mergeUpdate(event)) continue
+      if (subscriber.queue.size === this.capacity) {
+        subscriber.queue.shift()
+        subscriber.dropped = Math.min(Number.MAX_SAFE_INTEGER, subscriber.dropped + 1)
+      }
+      subscriber.queue.push(event)
     }
   }
 
@@ -478,8 +569,9 @@ class SessionEventStream implements AsyncIterable<SessionRegistryEvent> {
   private remove(subscriber: SessionEventSubscriber): void {
     subscriber.closed = true
     this.subscribers.delete(subscriber)
-    subscriber.waiting?.resolve({ done: true, value: undefined })
-    subscriber.waiting = undefined
+    for (const waiting of subscriber.waiting.splice(0)) {
+      waiting.resolve({ done: true, value: undefined })
+    }
   }
 }
 
@@ -488,12 +580,14 @@ class DefaultSessionRegistry implements SessionRegistry {
   private readonly cleanupTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private closePromise?: Promise<void>
   private closeRequested = false
-  private readonly eventStream = new SessionEventStream()
+  private readonly eventStream: SessionEventStream
   private readonly telemetry: NatsailTelemetryReporter
 
-  readonly events: AsyncIterable<SessionRegistryEvent> = this.eventStream
+  readonly events: AsyncIterable<SessionRegistryEvent>
 
   constructor(private readonly options: SessionRegistryOptions) {
+    this.eventStream = new SessionEventStream(options.maxBufferedEvents)
+    this.events = this.eventStream
     this.telemetry = createNatsailTelemetryReporter({
       ...(options.telemetry === undefined ? {} : { sink: options.telemetry }),
       ...(options.telemetryClock === undefined ? {} : { clock: options.telemetryClock }),
@@ -519,26 +613,22 @@ class DefaultSessionRegistry implements SessionRegistry {
 
     let session = this.sessions.get(key) as SharedSession<T> | undefined
     if (!session) {
-      session = new SharedSession(
-        key,
-        contract,
-        source,
-        (event) => this.eventStream.emit(event),
-        this.telemetry
-      )
+      session = new SharedSession(key, contract, source, this.eventStream, this.telemetry)
       this.sessions.set(key, session as SharedSession<unknown>)
       this.recordLifecycle('opened', 'connecting')
       this.recordActiveSessions()
-      this.eventStream.emit({
-        type: 'opened',
-        key,
-        ...(contract === undefined ? {} : { contract }),
-        at: Date.now(),
-        phase: session.getSnapshot().phase,
-        references: 0,
-        revision: session.getSnapshot().revision,
-        valueRevision: session.getSnapshot().valueRevision,
-      })
+      if (this.eventStream.observed) {
+        this.eventStream.emit({
+          type: 'opened',
+          key,
+          ...(contract === undefined ? {} : { contract }),
+          at: Date.now(),
+          phase: session.getSnapshot().phase,
+          references: 0,
+          revision: session.getSnapshot().revision,
+          valueRevision: session.getSnapshot().valueRevision,
+        })
+      }
     } else if (contract !== session.contract) {
       throw new SessionContractMismatchError(
         key,
@@ -673,5 +763,9 @@ export async function closeNatsResources({
 }
 
 export function createSessionRegistry(options: SessionRegistryOptions = {}): SessionRegistry {
+  const capacity = options.maxBufferedEvents
+  if (capacity !== undefined && (!Number.isSafeInteger(capacity) || capacity <= 0)) {
+    throw new TypeError('NATSail session maxBufferedEvents must be a positive safe integer')
+  }
   return new DefaultSessionRegistry(options)
 }

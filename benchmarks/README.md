@@ -16,6 +16,8 @@ pnpm --silent benchmark -- --replay=1000,5000 --bursts=100,500 --batch-size=256 
 
 The JSON schema is identified by `schemaVersion`. Every RxJS and Effect result reports deliveries, downstream emissions, completed reducer commits verified by the final downstream cursor, replay time, the longest synchronous reducer slice, observed batch sizes, cooperative yield count, average/minimum/maximum duration, throughput, and a checksum taken from the final emitted state. Counts and batch sizes describe one scenario run; timings are aggregated across the requested iterations.
 
+Add `--idle-events-reader` to open one `registry.events` iterator per RxJS run and never read it, like an abandoned diagnostics consumer. The report includes `idleEventsReader`.
+
 This is a local synthetic adapter-path comparison, not a NATS server-throughput claim or a representative hardware baseline. Use the RxJS and Effect browser labs for end-to-end retained replay, adapter batching, telemetry, and rendering measurements.
 
 ## Telemetry overhead
@@ -40,3 +42,12 @@ node benchmarks/browser-broker-fanout.mjs --telemetry=on
 ```
 
 The per-tab cost should stay flat as tabs grow. A rising per-tab cost means some delivery, flush, or acknowledgement path walks every subscription.
+
+## Reducing JetStream session
+
+`tests/reducing-session-replay.bench.ts` drives a real reducing JetStream session and session registry through a fake ordered consumer. It reduces 5,000 replayed events to one hydrated live state, and 5,000 live events published one state each, with and without an idle `registry.events` iterator:
+
+```sh
+pnpm exec vitest bench --run --reporter=verbose tests/reducing-session-replay.bench.ts
+```
+
