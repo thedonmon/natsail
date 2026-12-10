@@ -29,6 +29,13 @@ export interface BrokeredJetStreamConsumer {
   readonly deliverSubject: string
   /** The consumer's pending message count when the broker created it. */
   readonly pending: number
+  /** The stream the consumer reads. When given, a delivery from any other stream fails the attempt. */
+  readonly stream?: string
+  /**
+   * The consumer's name. When given, a delivery from any other consumer on the deliver subject
+   * fails the attempt, and the consumer is retired even if it delivered nothing.
+   */
+  readonly consumer?: string
 }
 
 /**
@@ -90,13 +97,15 @@ export interface JetStreamAckMetadata {
 export function parseJetStreamAckSubject(subject: string): JetStreamAckMetadata | undefined {
   const tokens = subject.split('.')
   if (tokens.length === 9) tokens.splice(2, 0, '_', '')
-  if (tokens.length < 11 || tokens[0] !== '$JS' || tokens[1] !== 'ACK') return undefined
+  // 11 tokens, or 12 with the trailing random token.
+  if (tokens.length < 11 || tokens.length > 12) return undefined
+  if (tokens[0] !== '$JS' || tokens[1] !== 'ACK' || !tokens[4] || !tokens[5]) return undefined
   const [deliveryCount, streamSequence, deliverySequence, timestampNanos, pending] = tokens
     .slice(6, 11)
     .map((token) => (/^\d+$/.test(token) ? Number(token) : Number.NaN))
   if (
     ![deliveryCount, streamSequence, deliverySequence, pending].every(Number.isSafeInteger) ||
-    Number.isNaN(timestampNanos)
+    !Number.isFinite(timestampNanos)
   ) {
     return undefined
   }
@@ -138,6 +147,8 @@ export function brokeredJetStreamTransport(
 ): JetStreamTransport {
   const heartbeatMs = validateBrokeredJetStreamTransport(transport)
   const retired: string[] = []
+  // The stream of the newest delivery, so a reopened attempt can name its starting cursor.
+  const lastStream: { value?: string } = {}
   const release = async (deliverSubject: string) => {
     try {
       await transport.close({ deliverSubject })
@@ -174,9 +185,24 @@ export function brokeredJetStreamTransport(
         if (!Number.isSafeInteger(pending) || pending < 0) {
           throw new TypeError('A brokered JetStream pending count must be a non-negative integer')
         }
+        for (const name of ['stream', 'consumer'] as const) {
+          const value = consumer[name]
+          if (value !== undefined && (typeof value !== 'string' || value.length === 0)) {
+            throw new TypeError(`A brokered JetStream ${name} must be a non-empty string`)
+          }
+        }
+        // The attempt can close while the broker answers; never subscribe for a closed attempt.
+        signal.throwIfAborted()
         const connection = await runtime.connection()
-        return new BrokeredFeed(runtime, connection, consumer, heartbeatMs, retired, () =>
-          release(deliverSubject)
+        signal.throwIfAborted()
+        return new BrokeredFeed(
+          runtime,
+          connection,
+          consumer,
+          heartbeatMs,
+          retired,
+          lastStream,
+          () => release(deliverSubject)
         )
       } catch (error) {
         await release(deliverSubject)
@@ -189,6 +215,7 @@ export function brokeredJetStreamTransport(
 /** Reads a push consumer's deliveries in order, answering flow control as it reaches it. */
 class BrokeredFeed implements JetStreamFeed {
   readonly pending: number
+  readonly stream: string | undefined
   readonly messages: AsyncIterable<JetStreamFeedMessage>
 
   private readonly queue: Array<JetStreamFeedMessage | (() => void)> = []
@@ -200,7 +227,11 @@ class BrokeredFeed implements JetStreamFeed {
   private wake: (() => void) | undefined
   private done = false
   private failure: unknown
-  private identity: string | undefined
+  private readonly deliverSubject: string
+  private readonly consumerStream: string | undefined
+  private consumerName: string | undefined
+  /** Flow control subjects waiting in `queue` for a reply. */
+  private readonly flowControl = new Set<string>()
   private lastDelivery = 0
   private lastActivity = Date.now()
   private disconnected = false
@@ -212,9 +243,19 @@ class BrokeredFeed implements JetStreamFeed {
     consumer: BrokeredJetStreamConsumer,
     heartbeatMs: number,
     private readonly retired: string[],
+    private readonly lastStream: { value?: string },
     private readonly closeConsumer: () => Promise<void>
   ) {
     this.pending = consumer.pending
+    this.deliverSubject = consumer.deliverSubject
+    this.consumerStream = consumer.stream
+    this.consumerName = consumer.consumer
+    this.stream = consumer.stream ?? lastStream.value
+    // A broker may reuse a consumer name; the one it names now is not retired.
+    if (consumer.consumer !== undefined) {
+      const index = retired.indexOf(consumer.consumer)
+      if (index >= 0) retired.splice(index, 1)
+    }
     this.stopped = new Promise((resolve) => (this.stop = resolve))
     this.messages = { [Symbol.asyncIterator]: () => this.iterate() }
     this.subscription = connection.subscribe(consumer.deliverSubject, {
@@ -256,8 +297,8 @@ class BrokeredFeed implements JetStreamFeed {
     this.end()
     this.released ??= (async () => {
       // A late delivery from this consumer can still reach a reused deliver subject.
-      if (this.identity !== undefined) {
-        this.retired.push(this.identity)
+      if (this.consumerName !== undefined) {
+        this.retired.push(this.consumerName)
         if (this.retired.length > RETIRED_CONSUMERS) this.retired.shift()
       }
       await this.closeConsumer()
@@ -271,7 +312,11 @@ class BrokeredFeed implements JetStreamFeed {
       if (item === undefined) {
         await new Promise<void>((resolve) => (this.wake = resolve))
       } else if (typeof item === 'function') {
-        item()
+        try {
+          item()
+        } catch (error) {
+          this.fail(error)
+        }
       } else {
         yield item
       }
@@ -322,25 +367,42 @@ class BrokeredFeed implements JetStreamFeed {
       this.fail(new BrokeredJetStreamError('subscription-closed', error.message, { cause: error }))
       return
     }
-    this.lastActivity = Date.now()
-    const headers = message.headers
-    if (headers && headers.code > 0) {
-      this.receiveStatus(message, headers)
+    // Deliveries carry their stream subject; only status messages use the deliver subject,
+    // as in the push consumer of @nats-io/jetstream 3.5 (lib/pushconsumer.js).
+    if (message.subject === this.deliverSubject) {
+      const headers = message.headers
+      if (headers && headers.code > 0) this.receiveStatus(message, headers)
       return
     }
     const info = parseJetStreamAckSubject(message.reply ?? '')
     // Not a consumer delivery.
     if (!info) return
-    const identity = `${info.stream} ${info.consumer}`
-    if (this.retired.includes(identity)) return
-    if (this.identity === undefined) {
-      this.identity = identity
-    } else if (identity !== this.identity) {
+    if (this.retired.includes(info.consumer)) return
+    if (this.consumerName === undefined) {
+      this.consumerName = info.consumer
+    } else if (info.consumer !== this.consumerName) {
       // The broker replaced the consumer; reopen rather than trust where the new one starts.
       this.fail(
         new BrokeredJetStreamError(
           'delivery-gap',
           `Consumer ${info.consumer} replaced the brokered JetStream consumer`
+        )
+      )
+      return
+    }
+    if (this.consumerStream !== undefined && info.stream !== this.consumerStream) {
+      this.fail(
+        new TypeError(
+          `The brokered JetStream consumer delivered from stream ${info.stream}, not ${this.consumerStream}`
+        )
+      )
+      return
+    }
+    this.lastActivity = Date.now()
+    if (info.deliveryCount > 1) {
+      this.fail(
+        new TypeError(
+          'The brokered JetStream consumer redelivered a message; the broker must create it with AckPolicy.None'
         )
       )
       return
@@ -354,19 +416,12 @@ class BrokeredFeed implements JetStreamFeed {
       )
       return
     }
-    if (info.deliveryCount > 1) {
-      this.fail(
-        new TypeError(
-          'The brokered JetStream consumer redelivered a message; the broker must create it with AckPolicy.None'
-        )
-      )
-      return
-    }
     this.lastDelivery = info.deliverySequence
+    this.lastStream.value = info.stream
     this.push({
       subject: message.subject,
       data: message.data,
-      ...(headers ? { headers } : {}),
+      ...(message.headers ? { headers: message.headers } : {}),
       redelivered: false,
       info: {
         stream: info.stream,
@@ -376,32 +431,43 @@ class BrokeredFeed implements JetStreamFeed {
     })
   }
 
-  /** Status handling mirrors the push consumer in @nats-io/jetstream 3.5 (lib/pushconsumer.js). */
+  /**
+   * Replies to a flow control subject once every earlier delivery has been read, so the server
+   * paces to the reader. A subject already waiting in the queue is not queued twice.
+   */
+  private replyFlowControl(subject: string): void {
+    if (this.flowControl.has(subject)) return
+    this.flowControl.add(subject)
+    this.push(() => {
+      this.flowControl.delete(subject)
+      this.connection.publish(subject)
+    })
+  }
+
+  /** Status handling follows the push consumer in @nats-io/jetstream 3.5 (lib/pushconsumer.js). */
   private receiveStatus(message: CoreMsg, headers: NonNullable<CoreMsg['headers']>): void {
+    this.lastActivity = Date.now()
     const description = headers.description.toLowerCase()
     if (headers.code === 100 && description === 'flowcontrol request') {
-      // Answer once every earlier delivery has been read, so the server paces to the reader.
-      if (message.reply) this.push(() => message.respond())
+      if (message.reply) this.replyFlowControl(message.reply)
       return
     }
     if (headers.code === 100 && description === 'idle heartbeat') {
       const stalled = headers.get('Nats-Consumer-Stalled')
-      // The server waits for this flow control reply before it sends more.
+      // The server waits for this reply. It joins the queue like any flow control reply, so a
+      // reader that is behind keeps pacing the server; once the queue drains it is sent at once.
       if (stalled) {
-        try {
-          this.connection.publish(stalled)
-        } catch (error) {
-          this.fail(error)
-          return
-        }
+        this.replyFlowControl(stalled)
+        return
       }
-      const lastDelivery = Number.parseInt(headers.get('Nats-Last-Consumer') || '0', 10)
-      // No later message can reveal a lost tail, so the heartbeat reports it.
-      if (lastDelivery > this.lastDelivery) {
+      const lastConsumer = headers.get('Nats-Last-Consumer')
+      // No later message can reveal a lost tail, so the heartbeat reports it. A different count
+      // also means another consumer now sends to this subject.
+      if (lastConsumer && Number.parseInt(lastConsumer, 10) !== this.lastDelivery) {
         this.fail(
           new BrokeredJetStreamError(
             'delivery-gap',
-            `The brokered JetStream consumer sent delivery ${lastDelivery}, but the last one received was ${this.lastDelivery}`
+            `The brokered JetStream consumer sent delivery ${lastConsumer}, but the last one received was ${this.lastDelivery}`
           )
         )
       }

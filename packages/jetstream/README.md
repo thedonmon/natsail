@@ -305,7 +305,7 @@ const orders = defineReducingJetStreamSession(
 )
 ```
 
-The broker answers `open` with the deliver subject and the consumer's pending count, and deletes the consumer on `close`:
+The broker answers `open` with the deliver subject and the consumer's pending count, and deletes the consumer on `close`. `stream` and `consumer` are optional but recommended. With them, a delivery from any other consumer fails the attempt from the first message, and the catch-up cursor names the stream even when nothing was pending:
 
 ```ts
 import { AckPolicy, DeliverPolicy, jetstreamManager } from '@nats-io/jetstream'
@@ -330,7 +330,14 @@ serverConnection.subscribe('views.open.*', {
         : { deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: afterSequence + 1 }),
     })
     consumers.set(deliverSubject, consumer.name)
-    request.respond(JSON.stringify({ deliverSubject, pending: consumer.num_pending }))
+    request.respond(
+      JSON.stringify({
+        deliverSubject,
+        pending: consumer.num_pending,
+        stream: consumer.stream_name,
+        consumer: consumer.name,
+      })
+    )
   },
 })
 // views.close.* checks that the deliver subject belongs to the user, then deletes its consumer.
@@ -340,8 +347,8 @@ The user needs to publish to `views.open.<user>`, `views.close.<user>`, and `$JS
 
 - **Catch-up:** the session reports `replaying` until it has received the `pending` messages the broker reported, publishes one snapshot at catch-up, and then reduces live batches, the same as an ordered reducing session. Each delivery carries its stream `cursor`; brokered cursors have no `epoch`.
 - **Recovery:** a gap in the consumer's delivery sequence, a consumer that replaces the one being read, two missed heartbeats, a connection that reconnects, or a failed `open` ends the attempt. The session calls `close` for the old deliver subject and `open` again with `afterSequence` set to the last applied sequence, following `recovery`. The attempt's error is a `BrokeredJetStreamError` whose `code` is `delivery-gap`, `heartbeats-missed`, `reconnected`, `consumer-status`, `subscription-closed`, or `open-failed` (with the rejection as `cause`).
-- **Broker contract:** create a new consumer on every `open`, with `AckPolicy.None`, flow control, and an idle heartbeat of `heartbeatMs` (5,000 by default). A redelivered message means the consumer acknowledges, and stops the session with a `TypeError`. A deliver subject can be reused across opens: a late delivery from a consumer the session already closed is ignored. Delete the old consumer on `close`, because its heartbeats on a reused subject cannot be told apart.
-- **Flow control:** NATSail answers a flow control request once it has read every earlier delivery, so the server sends no faster than the session applies. It answers a stalled heartbeat at once, as nats.js does.
+- **Broker contract:** create a new consumer on every `open`, with `AckPolicy.None`, flow control, and an idle heartbeat of `heartbeatMs` (5,000 by default). A redelivered message means the consumer acknowledges, and stops the session with a `TypeError`. A deliver subject can be reused across opens: a late delivery from a consumer the session already closed is ignored. Delete the old consumer on `close`, because its heartbeats on a reused subject cannot be told apart. A heartbeat whose `Nats-Last-Consumer` differs from the last delivery received also ends the attempt, so an idle consumer that takes over the subject is caught too. If the broker reuses consumer names, return `consumer` from `open`.
+- **Flow control:** NATSail answers a flow control request once it has read every earlier delivery, so the server sends no faster than the session applies. A stalled heartbeat's reply waits in the same place, so a session that is behind keeps pacing the server; when nothing is waiting, it is sent at once.
 - **Shutdown:** closing the lease or aborting `signal` calls `close`. Once `runtime.close()` starts, the runtime refuses new requests, so `close` cannot reach the broker; set `inactive_threshold` so the server removes a consumer nobody reads.
 - **Failures:** a decode error is terminal, as for ordered consumers. An `open` reply without a concrete `deliverSubject` or a non-negative integer `pending` is a terminal `TypeError`.
 

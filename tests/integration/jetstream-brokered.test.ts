@@ -71,6 +71,8 @@ describe('brokered JetStream push consumers', () => {
       rejections: 0,
       /** Acknowledge closes without deleting, as if the broker lost them. */
       keepClosed: false,
+      /** Name the stream and consumer in each open reply. */
+      named: false,
     }
     const openSubject = uniqueSubject(`${prefix}-open`)
     const closeSubject = uniqueSubject(`${prefix}-close`)
@@ -97,7 +99,11 @@ describe('brokered JetStream push consumers', () => {
           : { deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: afterSequence + 1 }),
       })
       broker.consumers.set(deliverSubject, info.name)
-      reply(message, { deliverSubject, pending: info.num_pending })
+      reply(message, {
+        deliverSubject,
+        pending: info.num_pending,
+        ...(broker.named ? { stream, consumer: info.name } : {}),
+      })
     }
     const closeResponder = admin.subscribe(closeSubject, {
       callback: (_error, message) => void close(message),
@@ -274,7 +280,7 @@ describe('brokered JetStream push consumers', () => {
     expect(setup.broker.opens).toEqual([undefined])
   })
 
-  it('answers a stalled heartbeat while the reader is busy', async () => {
+  it('keeps the server paced while the reader is busy, through stalled heartbeats', async () => {
     const setup = await fixture('brokered-stalled')
     const flowControl: string[] = []
     const watcher = setup.admin.subscribe('$JS.FC.>', {
@@ -286,8 +292,9 @@ describe('brokered JetStream push consumers', () => {
     const payload = JSON.stringify('x'.repeat(64 * 1024))
     await Promise.all(Array.from({ length: 400 }, () => setup.client.publish(setup.subject, payload)))
 
-    // The reader holds the first delivery, so a flow control reply can only come from a stalled
-    // heartbeat that names the subject the server is waiting on.
+    // The reader holds the first delivery. The server stalls on its first flow control request
+    // and names it in heartbeats; the reply waits until the reader reaches it, so the server
+    // never pushes past what the reader has read.
     let release!: () => void
     const held = new Promise<void>((resolve) => (release = resolve))
     const source = createBrokeredJetStreamSessionSource(setup.runtime, {
@@ -302,12 +309,30 @@ describe('brokered JetStream push consumers', () => {
     }, 'start')
     cleanups.unshift(() => lease.close().catch(() => undefined))
 
-    await expect.poll(() => flowControl.length, { timeout: 5_000 }).toBeGreaterThan(0)
+    await sleep(HEARTBEAT_MS * 4)
     expect(delivered).toBe(1)
+    expect(flowControl).toEqual([])
+    expect(lease.inspect().phase).toBe('replaying')
     release()
     await lease.caughtUp
     expect(delivered).toBe(400)
+    expect(flowControl.length).toBeGreaterThan(0)
     expect(setup.broker.opens).toEqual([undefined])
+  })
+
+  it('names the real stream in the catch-up cursor when it starts with nothing pending', async () => {
+    const setup = await fixture('brokered-empty-resume')
+    await setup.publish(1, 2)
+    const unnamed = deliveries(setup, {}, { after: 2 })
+    // Nothing tells the client the stream yet, so there is no cursor rather than a made-up one.
+    expect(await unnamed.lease.caughtUp).toEqual({ delivered: 0 })
+
+    setup.broker.named = true
+    const named = deliveries(setup, {}, { after: 2 })
+    expect(await named.lease.caughtUp).toEqual({
+      delivered: 0,
+      cursor: { stream: setup.stream, sequence: 2 },
+    })
   })
 
   it('reopens after the cursor when heartbeats stop', async () => {
@@ -357,6 +382,34 @@ describe('brokered JetStream push consumers', () => {
     expect(setup.retrying()).toEqual([
       expect.objectContaining({ name: 'BrokeredJetStreamError', code: 'delivery-gap' }),
     ])
+  })
+
+  it('reopens when an idle consumer replaces it on the deliver subject', async () => {
+    const setup = await fixture('brokered-idle-replacement')
+    setup.broker.deliverSubject = createInbox()
+    await setup.publish(1, 2)
+    const { lease, values } = deliveries(setup)
+    await lease.caughtUp
+    await expect.poll(values).toEqual([1, 2])
+
+    // The replacement has delivered nothing, so only its heartbeat reveals it.
+    const deliverSubject = setup.broker.deliverSubject
+    await setup.manager.consumers.delete(setup.stream, setup.broker.consumers.get(deliverSubject)!)
+    const replacement = await setup.manager.consumers.add(setup.stream, {
+      deliver_subject: deliverSubject,
+      ack_policy: AckPolicy.None,
+      flow_control: true,
+      idle_heartbeat: HEARTBEAT_MS * 1_000_000,
+      deliver_policy: DeliverPolicy.New,
+    })
+    setup.broker.consumers.set(deliverSubject, replacement.name)
+
+    await expect.poll(() => setup.broker.opens, { timeout: 5_000 }).toEqual([undefined, 2])
+    expect(setup.retrying()).toEqual([
+      expect.objectContaining({ name: 'BrokeredJetStreamError', code: 'delivery-gap' }),
+    ])
+    await setup.publish(3)
+    await expect.poll(values).toEqual([1, 2, 3])
   })
 
   it('ignores deliveries from a consumer it already left', async () => {

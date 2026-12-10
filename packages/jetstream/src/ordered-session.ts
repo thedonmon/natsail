@@ -193,6 +193,7 @@ export type JetStreamSessionSourceOptions<T> = JetStreamSubscriptionOptions<T> &
 /** Reducers rebuild state from replay; persisted cursors require a future paired state store. */
 export type ReducingJetStreamSessionOptions<T> = JetStreamSubscriptionOptions<T> & {
   readonly resume?: never
+  readonly transport?: never
   recovery?: JetStreamSessionRecoveryOptions
   /** Shared delivery bounds used by batch-capable materializers and adapters. */
   batchPolicy?: NatsailBatchPolicy<JetStreamDelivery<T>>
@@ -209,6 +210,12 @@ export interface BrokeredJetStreamSubscriptionOptions<T> {
   transport: BrokeredJetStreamTransport
   codec: NatsPayloadCodec<T>
   signal?: AbortSignal
+  /** The broker chooses the stream, filter, and start; it starts after the session's cursor. */
+  readonly stream?: never
+  readonly filter?: never
+  readonly start?: never
+  readonly decode?: never
+  readonly resume?: never
 }
 
 export interface BrokeredJetStreamSessionSourceOptions<
@@ -342,6 +349,8 @@ export interface JetStreamFeedMessage {
 export interface JetStreamFeed {
   /** Messages the consumer held when it opened; they form the initial replay. */
   readonly pending: number
+  /** The stream the consumer reads, when known before its first delivery. */
+  readonly stream: string | undefined
   readonly messages: AsyncIterable<JetStreamFeedMessage>
   /** Stops delivery, which ends iteration. */
   close(): Promise<void>
@@ -895,6 +904,7 @@ function orderedTransport<T>(
 
 class OrderedFeed implements JetStreamFeed {
   readonly messages: AsyncIterable<JsMsg>
+  readonly stream: string
   private iterated = false
   private closeRequested = false
   private statusFailure?: Error
@@ -909,6 +919,7 @@ class OrderedFeed implements JetStreamFeed {
     readonly pending: number,
     recovered: boolean
   ) {
+    this.stream = options.stream
     this.messages = {
       [Symbol.asyncIterator]: () => {
         this.iterated = true
@@ -1140,11 +1151,12 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
       this.remaining = this.feed.pending
       this.reportRemaining()
       this.setPhase(this.initialPending === 0 ? 'live' : 'replaying')
+      const feedStream = this.feed.stream
       const startingCursor =
-        committedSequence === undefined
+        committedSequence === undefined || feedStream === undefined
           ? undefined
           : {
-              stream: this.options.stream,
+              stream: feedStream,
               ...(streamEpoch === undefined ? {} : { epoch: streamEpoch }),
               sequence: committedSequence,
             }
@@ -2914,7 +2926,7 @@ export function createReducingJetStreamSessionSource<Value, State>(
   }
   if (options.recovery) validateRecovery(options.recovery)
   const batchPolicy = reducingBatchPolicy(options)
-  const brokered = 'transport' in options ? options.transport : undefined
+  const brokered = options.transport
   if (brokered) validateBrokeredJetStreamTransport(brokered)
   const {
     batchPolicy: _batchPolicy,
@@ -2924,8 +2936,9 @@ export function createReducingJetStreamSessionSource<Value, State>(
     recovery = {},
     ...targetOptions
   } = options
-  const subscriptionOptions =
-    'transport' in targetOptions ? brokeredSubscriptionOptions(targetOptions, 'all') : targetOptions
+  const subscriptionOptions = isBrokered(targetOptions)
+    ? brokeredSubscriptionOptions(targetOptions, 'all')
+    : targetOptions
 
   return (accept) =>
     openBatchReducingSession(
@@ -2953,6 +2966,12 @@ export function createReducingJetStreamSessionSource<Value, State>(
     )
 }
 
+function isBrokered<T extends { readonly transport?: unknown }>(
+  options: T
+): options is Extract<T, { transport: BrokeredJetStreamTransport }> {
+  return options.transport !== undefined
+}
+
 /** Defines one atomic replay/live reduced state shared by every local projection. */
 export function defineReducingJetStreamSession<Value, State>(
   runtime: NatsRuntime,
@@ -2961,14 +2980,13 @@ export function defineReducingJetStreamSession<Value, State>(
   reducer: JetStreamStateReducer<Value, State>
 ): SessionDefinition<JetStreamStateSnapshot<State>> {
   const effectiveOptions = { ...options, recovery: options.recovery ?? {} }
-  const target =
-    'transport' in effectiveOptions
-      ? JSON.stringify({
-          kind: 'jetstream-brokered',
-          heartbeatMs: validateBrokeredJetStreamTransport(effectiveOptions.transport),
-          recovery: recoveryContract(effectiveOptions.recovery),
-        })
-      : sessionContract(effectiveOptions)
+  const target = isBrokered(effectiveOptions)
+    ? JSON.stringify({
+        kind: 'jetstream-brokered',
+        heartbeatMs: validateBrokeredJetStreamTransport(effectiveOptions.transport),
+        recovery: recoveryContract(effectiveOptions.recovery),
+      })
+    : sessionContract(effectiveOptions)
   return defineSession({
     key,
     contract: `${target}|reducer:${reducer.scope}|${reducingBatchContractSuffix(reducingBatchPolicy(options), options.workBudget)}`,

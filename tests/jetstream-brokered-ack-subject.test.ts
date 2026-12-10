@@ -37,6 +37,10 @@ describe('brokered JetStream ack subject metadata', () => {
     ['too few tokens', '$JS.ACK.ORDERS.view-1.1.42.7.3'],
     ['a flow control subject', '$JS.FC.ORDERS.view-1.abc'],
     ['a non-numeric sequence', '$JS.ACK.ORDERS.view-1.1.x.7.1700000000000000000.3'],
+    ['too many tokens', '$JS.ACK.hub.ACCHASH.ORDERS.view-1.1.42.7.1700000000000000000.3.k9x2.extra'],
+    ['an empty stream', '$JS.ACK..view-1.1.42.7.1700000000000000000.3'],
+    ['an empty consumer', '$JS.ACK.ORDERS..1.42.7.1700000000000000000.3'],
+    ['a timestamp too large for a number', `$JS.ACK.ORDERS.view-1.1.42.7.${'9'.repeat(400)}.3`],
   ])('rejects %s', (_name, subject) => {
     expect(parseJetStreamAckSubject(subject)).toBeUndefined()
   })
