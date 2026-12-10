@@ -58,6 +58,7 @@ describe('durable JetStream processor reset', () => {
       await manager.streams.delete(stream).catch(() => false)
       await adminConnection.drain()
     })
+    const pullStopped = watchPullStops(runtimeConnection)
     const controller = (mode: 'bind' | 'ensure' | 'owned', patch: AdminPatch = {}) =>
       createJetStreamProcessorController(runtime, {
         stream,
@@ -66,7 +67,42 @@ describe('durable JetStream processor reset', () => {
         start: 'all',
         ...patch,
       })
-    return { client, consumer, controller, manager, runtime, runtimeConnection, stream, subject }
+    return {
+      client,
+      consumer,
+      controller,
+      manager,
+      pullStopped,
+      runtime,
+      runtimeConnection,
+      stream,
+      subject,
+    }
+  }
+
+  /**
+   * A processor pulls through one subscription per consume() call. Pausing it for a reset
+   * closes that subscription, so the returned function resolves once a pause has begun.
+   */
+  function watchPullStops(connection: NatsConnection): () => Promise<void> {
+    const subscribe = connection.subscribe
+    let stopped = deferred<void>()
+    connection.subscribe = function (subject, options) {
+      const subscription = subscribe.call(connection, subject, options)
+      const unsubscribe = subscription.unsubscribe
+      subscription.unsubscribe = function (max) {
+        stopped.resolve()
+        return unsubscribe.call(subscription, max)
+      }
+      return subscription
+    }
+    closeAfterTest.push(async () => {
+      connection.subscribe = subscribe
+    })
+    return () => {
+      stopped = deferred<void>()
+      return stopped.promise
+    }
   }
 
   function beforeRequest(
@@ -93,9 +129,8 @@ describe('durable JetStream processor reset', () => {
   }
 
   it('replays backward and skips forward on a live processor without loss or duplication', async () => {
-    const { client, consumer, controller, manager, runtime, stream, subject } = await fixture(
-      'reset-live-replay-skip'
-    )
+    const { client, consumer, controller, manager, pullStopped, runtime, stream, subject } =
+      await fixture('reset-live-replay-skip')
     for (let seq = 1; seq <= 6; seq += 1) {
       await client.publish(subject, `m${seq}`)
     }
@@ -152,7 +187,9 @@ describe('durable JetStream processor reset', () => {
       await client.publish(subject, `m${seq}`)
     }
     received.length = 0
+    const paused = pullStopped()
     const forwardPromise = ctrl.reset({ after: 9 })
+    await paused
     releaseSeven.resolve()
     const forward = await forwardPromise
     expect(forward).toMatchObject({ status: 'reset', after: 9, resetSequence: 10 })
@@ -163,9 +200,8 @@ describe('durable JetStream processor reset', () => {
   })
 
   it('waits for an in-flight handler and confirmed ack before resetting', async () => {
-    const { client, consumer, controller, manager, runtime, stream, subject } = await fixture(
-      'reset-inflight'
-    )
+    const { client, consumer, controller, manager, pullStopped, runtime, stream, subject } =
+      await fixture('reset-inflight')
     for (let seq = 1; seq <= 5; seq += 1) {
       await client.publish(subject, `m${seq}`)
     }
@@ -200,6 +236,7 @@ describe('durable JetStream processor reset', () => {
     await enteredSecond.promise
 
     let resetSettled = false
+    const paused = pullStopped()
     const resetPromise = controller('owned')
       .reset({ after: 2 })
       .then((result) => {
@@ -207,8 +244,8 @@ describe('durable JetStream processor reset', () => {
         return result
       })
 
-    // Give the reset coordinator a turn to request pause while sequence 2 is still in flight.
-    await new Promise((resolve) => setTimeout(resolve, 40))
+    // The processor has stopped pulling, but the reset still waits for sequence 2.
+    await paused
     expect(resetSettled).toBe(false)
     expect(received).toEqual([1, 2])
 
@@ -225,7 +262,7 @@ describe('durable JetStream processor reset', () => {
   })
 
   it('rejects reset cleanly when an in-flight handler fails while pausing', async () => {
-    const { client, consumer, controller, runtime, stream, subject } = await fixture(
+    const { client, consumer, controller, pullStopped, runtime, stream, subject } = await fixture(
       'reset-inflight-error'
     )
     await client.publish(subject, 'boom')
@@ -252,7 +289,9 @@ describe('durable JetStream processor reset', () => {
     await lease.ready
     await entered.promise
 
+    const paused = pullStopped()
     const resetPromise = controller('owned').reset({ after: 0 })
+    await paused
     failNow.resolve()
 
     await expect(resetPromise).rejects.toThrow('handler blew up')
@@ -305,14 +344,24 @@ describe('durable JetStream processor reset', () => {
   })
 
   it('rejects invalid after values, DeliverPolicy.New, and resets below configured or consumer start', async () => {
-    const { client, consumer, controller, manager, stream, subject } = await fixture(
-      'reset-validation'
-    )
+    const { client, consumer, controller, manager, runtimeConnection, stream, subject } =
+      await fixture('reset-validation')
     for (let seq = 1; seq <= 5; seq += 1) {
       await client.publish(subject, `m${seq}`)
     }
 
     const ownedAll = controller('owned')
+
+    // nats.js rejects consumer reset below server 2.14 with an untyped error.
+    const serverInfo = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(runtimeConnection), 'info')!
+    Object.defineProperty(runtimeConnection, 'info', {
+      configurable: true,
+      get: () => ({ ...serverInfo.get!.call(runtimeConnection), version: '2.12.4' }),
+    })
+    await expect(ownedAll.reset({ after: 0 })).rejects.toMatchObject({
+      code: 'unsupported-server',
+    })
+    delete (runtimeConnection as { info?: unknown }).info
     await expect(ownedAll.reset({ after: -1 })).rejects.toBeInstanceOf(RangeError)
     await expect(ownedAll.reset({ after: 1.5 })).rejects.toBeInstanceOf(RangeError)
     await expect(ownedAll.reset({ after: Number.MAX_SAFE_INTEGER })).rejects.toBeInstanceOf(
@@ -356,7 +405,7 @@ describe('durable JetStream processor reset', () => {
     })
   })
 
-  it('rejects reset past stream last_seq without disrupting a live processor, and allows after below purged first_seq', async () => {
+  it('rejects reset past stream last_seq before pausing a live processor, and allows after below purged first_seq', async () => {
     const { client, consumer, controller, manager, runtime, stream, subject } = await fixture(
       'reset-tail-and-purge'
     )
@@ -365,6 +414,8 @@ describe('durable JetStream processor reset', () => {
     }
 
     const received: number[] = []
+    const enteredFirst = deferred<void>()
+    const releaseFirst = deferred<void>()
     const lease = processJetStream(
       runtime,
       {
@@ -374,19 +425,28 @@ describe('durable JetStream processor reset', () => {
         start: 'all',
         codec: natsCodecs.text,
       },
-      ({ cursor }) => {
+      async ({ cursor }) => {
         received.push(cursor.sequence)
+        if (cursor.sequence === 1) {
+          enteredFirst.resolve()
+          await releaseFirst.promise
+        }
       }
     )
     closeAfterTest.push(() => lease.close().catch(() => undefined))
 
     await lease.ready
-    await expect.poll(() => received).toEqual([1, 2, 3, 4, 5])
+    await enteredFirst.promise
 
+    // Sequences 2..5 are prefetched while 1 is in flight. The rejected reset must not stop
+    // the pull, which would leave them pending on the server until the ack wait expires.
     const ctrl = controller('owned')
     await expect(ctrl.reset({ after: 6 })).rejects.toBeInstanceOf(RangeError)
-    // Consumer ack_floor remains at 5 and live processor continues delivering new messages.
-    expect((await manager.consumers.info(stream, consumer)).ack_floor.stream_seq).toBe(5)
+    releaseFirst.resolve()
+    await expect.poll(() => received).toEqual([1, 2, 3, 4, 5])
+    await expect
+      .poll(async () => (await manager.consumers.info(stream, consumer)).ack_floor.stream_seq)
+      .toBe(5)
     await client.publish(subject, 'm6')
     await expect.poll(() => received).toEqual([1, 2, 3, 4, 5, 6])
     expect(lease.inspect().phase).toBe('live')
@@ -407,9 +467,8 @@ describe('durable JetStream processor reset', () => {
   })
 
   it('serializes concurrent resets across controllers and converges cleanly with a live processor', async () => {
-    const { client, consumer, controller, manager, runtime, stream, subject } = await fixture(
-      'reset-concurrent'
-    )
+    const { client, consumer, controller, manager, runtime, runtimeConnection, stream, subject } =
+      await fixture('reset-concurrent')
     for (let seq = 1; seq <= 8; seq += 1) {
       await client.publish(subject, `m${seq}`)
     }
@@ -433,6 +492,22 @@ describe('durable JetStream processor reset', () => {
     await lease.ready
     await expect.poll(() => received).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
 
+    // Each reset reads the consumer to validate, then resets it. Overlapping resets would
+    // interleave those requests.
+    const requests: string[] = []
+    const request = runtimeConnection.request
+    runtimeConnection.request = function (requested, payload, ...rest) {
+      if (requested === `$JS.API.CONSUMER.INFO.${stream}.${consumer}`) requests.push('validate')
+      if (requested === `$JS.API.CONSUMER.RESET.${stream}.${consumer}`) {
+        const body = new TextDecoder().decode(payload as Uint8Array)
+        requests.push(`reset ${(JSON.parse(body) as { seq: number }).seq}`)
+      }
+      return request.call(runtimeConnection, requested, payload, ...rest)
+    }
+    closeAfterTest.push(async () => {
+      runtimeConnection.request = request
+    })
+
     const ctrlA = controller('owned')
     const ctrlB = controller('owned')
     const results = await Promise.all([
@@ -442,6 +517,7 @@ describe('durable JetStream processor reset', () => {
     ])
 
     expect(results.map((result) => result.after)).toEqual([1, 6, 4])
+    expect(requests).toEqual(['validate', 'reset 2', 'validate', 'reset 7', 'validate', 'reset 5'])
     // Last reset (after: 4) wins; no interleaved deliveries from 2..4 survive past the final reset.
     await expect
       .poll(async () => (await manager.consumers.info(stream, consumer)).ack_floor.stream_seq)
@@ -757,8 +833,17 @@ describe('durable JetStream processor reset', () => {
   }, 20_000)
 
   it('rejects cleanly on caller signal abort, lease.close(), and runtime.close() without hanging', async () => {
-    const { client, consumer, controller, manager, runtime, runtimeConnection, stream, subject } =
-      await fixture('reset-abort-close')
+    const {
+      client,
+      consumer,
+      controller,
+      manager,
+      pullStopped,
+      runtime,
+      runtimeConnection,
+      stream,
+      subject,
+    } = await fixture('reset-abort-close')
     await client.publish(subject, 'm1')
     await client.publish(subject, 'm2')
 
@@ -768,6 +853,7 @@ describe('durable JetStream processor reset', () => {
     await expect(ctrl.reset({ after: 0, signal: preAborted.signal })).rejects.toThrow('pre-aborted')
 
     // Signal aborted while waiting for an in-flight handler to pause: reset rejects immediately and processor continues.
+    // Confirmed acks land before the processor parks, so the resync after the abort does not redeliver m1.
     const entered = deferred<void>()
     const release = deferred<void>()
     const received: number[] = []
@@ -779,6 +865,7 @@ describe('durable JetStream processor reset', () => {
         filter: subject,
         start: 'all',
         maxBufferedMessages: 1,
+        acknowledgement: { mode: 'confirmed', timeoutMs: 2_000 },
         codec: natsCodecs.text,
       },
       async ({ cursor }) => {
@@ -795,8 +882,9 @@ describe('durable JetStream processor reset', () => {
     await entered.promise
 
     const abortDuringPause = new AbortController()
+    const paused = pullStopped()
     const abortedReset = ctrl.reset({ after: 0, signal: abortDuringPause.signal })
-    await new Promise((resolve) => setTimeout(resolve, 25))
+    await paused
     abortDuringPause.abort(new Error('aborted during pause'))
     await expect(abortedReset).rejects.toThrow('aborted during pause')
 
@@ -835,8 +923,9 @@ describe('durable JetStream processor reset', () => {
       filter: subject,
       start: 'all',
     })
+    const closing = pullStopped()
     const resetDuringClose = ctrl2.reset({ after: 0 })
-    await new Promise((resolve) => setTimeout(resolve, 25))
+    await closing
     const closePromise = lease2.close()
     releaseClose.resolve()
     await expect(resetDuringClose).rejects.toThrow()
@@ -861,5 +950,222 @@ describe('durable JetStream processor reset', () => {
     expect(fired()).toBe(1)
     expect(runtimeConnection.isClosed()).toBe(true)
     await expect(ctrl4.reset({ after: 0 })).rejects.toThrow()
+  })
+
+  it('redelivers prefetched messages when a reset is aborted after the processor paused', async () => {
+    const { client, consumer, controller, manager, pullStopped, runtime, stream, subject } =
+      await fixture('reset-abort-prefetched')
+    for (let seq = 1; seq <= 10; seq += 1) {
+      await client.publish(subject, `m${seq}`)
+    }
+
+    const received: number[] = []
+    const entered = deferred<void>()
+    const release = deferred<void>()
+    const lease = processJetStream(
+      runtime,
+      {
+        stream,
+        consumer: { mode: 'owned', name: consumer },
+        filter: subject,
+        start: 'all',
+        acknowledgement: { mode: 'confirmed', timeoutMs: 2_000 },
+        codec: natsCodecs.text,
+      },
+      async ({ cursor }) => {
+        received.push(cursor.sequence)
+        if (cursor.sequence === 1) {
+          entered.resolve()
+          await release.promise
+        }
+      }
+    )
+    closeAfterTest.push(() => lease.close().catch(() => undefined))
+    await lease.ready
+    await entered.promise
+
+    // Pausing drops 2..10 from the client buffer while the server still holds them as pending.
+    const abort = new AbortController()
+    const paused = pullStopped()
+    const reset = controller('owned').reset({ after: 0, signal: abort.signal })
+    await paused
+    abort.abort(new Error('operator cancelled'))
+    await expect(reset).rejects.toThrow('operator cancelled')
+    release.resolve()
+
+    await expect.poll(() => received).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+    await expect
+      .poll(async () => (await manager.consumers.info(stream, consumer)).ack_floor.stream_seq)
+      .toBe(10)
+  })
+
+  it('keeps the recovery boundary below stranded messages when a reset and its resync both fail', async () => {
+    const {
+      client,
+      consumer,
+      controller,
+      manager,
+      pullStopped,
+      runtime,
+      runtimeConnection,
+      stream,
+      subject,
+    } = await fixture('reset-resync-failure')
+    for (let seq = 1; seq <= 10; seq += 1) {
+      await client.publish(subject, `m${seq}`)
+    }
+
+    const received: number[] = []
+    const entered = deferred<void>()
+    const release = deferred<void>()
+    const lease = processJetStream(
+      runtime,
+      {
+        stream,
+        consumer: { mode: 'owned', name: consumer },
+        filter: subject,
+        start: 'all',
+        acknowledgement: { mode: 'confirmed', timeoutMs: 2_000 },
+        recovery: { maxAttempts: 5, delayMs: 10 },
+        codec: natsCodecs.text,
+      },
+      async ({ cursor }) => {
+        received.push(cursor.sequence)
+        if (cursor.sequence === 1) {
+          entered.resolve()
+          await release.promise
+        }
+      }
+    )
+    closeAfterTest.push(() => lease.close().catch(() => undefined))
+    await lease.ready
+    await entered.promise
+
+    const resets = beforeRequest(
+      runtimeConnection,
+      `$JS.API.CONSUMER.RESET.${stream}.${consumer}`,
+      async () => {
+        throw new Error('network down')
+      },
+      2
+    )
+    const paused = pullStopped()
+    const reset = controller('owned').reset({ after: 0 })
+    await paused
+    release.resolve()
+    await expect(reset).rejects.toThrow('network down')
+
+    // 2..10 stay pending on the server. Handling 11 must not move the recovery boundary past them.
+    await client.publish(subject, 'm11')
+    await expect.poll(() => received).toEqual([1, 11])
+    await manager.consumers.delete(stream, consumer)
+    await expect.poll(() => lease.inspect().restarts, { timeout: 5_000 }).toBeGreaterThan(0)
+    await expect
+      .poll(() => received, { timeout: 5_000 })
+      .toEqual([1, 11, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+    const recreated = await manager.consumers.info(stream, consumer)
+    expect(recreated.config.opt_start_seq).toBe(2)
+    expect(resets()).toBe(2)
+  })
+
+  it('does not deadlock when a processor starts while one reset runs and another waits', async () => {
+    const { client, consumer, controller, pullStopped, runtime, stream, subject } =
+      await fixture('reset-queued-startup')
+    for (let seq = 1; seq <= 3; seq += 1) {
+      await client.publish(subject, `m${seq}`)
+    }
+
+    const received: number[] = []
+    const entered = deferred<void>()
+    const release = deferred<void>()
+    const options = {
+      stream,
+      consumer: { mode: 'owned' as const, name: consumer },
+      filter: subject,
+      start: 'all' as const,
+      codec: natsCodecs.text,
+    }
+    const first = processJetStream(runtime, options, async ({ cursor }) => {
+      received.push(cursor.sequence)
+      if (cursor.sequence === 1) {
+        entered.resolve()
+        await release.promise
+      }
+    })
+    closeAfterTest.push(() => first.close().catch(() => undefined))
+    await first.ready
+    await entered.promise
+
+    const paused = pullStopped()
+    const running = controller('owned').reset({ after: 0 })
+    await paused
+    const queued = controller('owned').reset({ after: 0 })
+    const second = processJetStream(runtime, options, ({ cursor }) => {
+      received.push(cursor.sequence)
+    })
+    closeAfterTest.push(() => second.close().catch(() => undefined))
+    release.resolve()
+
+    await expect(running).resolves.toMatchObject({ status: 'reset', resetSequence: 1 })
+    await expect(queued).resolves.toMatchObject({ status: 'reset', resetSequence: 1 })
+    await second.ready
+    await client.publish(subject, 'm4')
+    await expect.poll(() => received.includes(4)).toBe(true)
+  })
+
+  it('applies resets made during recovery backoff to the next attempt', async () => {
+    const { client, consumer, controller, manager, runtime, stream, subject } = await fixture(
+      'reset-during-backoff'
+    )
+    for (let seq = 1; seq <= 6; seq += 1) {
+      await client.publish(subject, `m${seq}`)
+    }
+
+    const received: number[] = []
+    const lease = processJetStream(
+      runtime,
+      {
+        stream,
+        consumer: { mode: 'owned', name: consumer },
+        filter: subject,
+        start: 'all',
+        recovery: { maxAttempts: 5, delayMs: 1_000 },
+        codec: natsCodecs.text,
+      },
+      ({ cursor }) => {
+        received.push(cursor.sequence)
+      }
+    )
+    closeAfterTest.push(() => lease.close().catch(() => undefined))
+    await lease.ready
+    await expect.poll(() => received).toEqual([1, 2, 3, 4, 5, 6])
+    await expect
+      .poll(async () => (await manager.consumers.info(stream, consumer)).ack_floor.stream_seq)
+      .toBe(6)
+
+    // While the processor waits to retry, an operator restores the consumer, resets it, and
+    // it disappears again. The next attempt recreates it from the reset, not from its own floor.
+    const resetDuringBackoff = async (after: number, whileDown = async () => {}) => {
+      await manager.consumers.delete(stream, consumer)
+      await expect.poll(() => lease.inspect().phase, { timeout: 5_000 }).toBe('reconnecting')
+      await whileDown()
+      const ctrl = controller('owned')
+      await expect(ctrl.reconcile()).resolves.toMatchObject({ status: 'created' })
+      await ctrl.reset({ after })
+      await manager.consumers.delete(stream, consumer)
+      received.length = 0
+    }
+
+    // Backward: replay 3..6.
+    await resetDuringBackoff(2)
+    await expect.poll(() => received, { timeout: 5_000 }).toEqual([3, 4, 5, 6])
+
+    // Forward: skip 7 and 8 of the messages published while the processor was down.
+    await resetDuringBackoff(8, async () => {
+      for (let seq = 7; seq <= 10; seq += 1) {
+        await client.publish(subject, `m${seq}`)
+      }
+    })
+    await expect.poll(() => received, { timeout: 5_000 }).toEqual([9, 10])
   })
 })
