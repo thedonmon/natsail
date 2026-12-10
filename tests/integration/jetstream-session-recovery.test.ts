@@ -373,6 +373,25 @@ describe('recovering JetStream session lifecycle', () => {
     expect(setup.runtime.inspect()).toMatchObject({ activeResources: 0, usedJetStreamConsumers: 0 })
   })
 
+  it('does not retry overlapping filter subjects the server rejects', async () => {
+    const setup = await fixture('overlapping-filters')
+    const lease = createJetStreamSessionSource(setup.runtime, {
+      stream: setup.stream,
+      filter: [`${setup.subject}.*`, `${setup.subject}.>`],
+      start: 'all',
+      codec: natsCodecs.text,
+      recovery: { delayMs: 10, maxAttempts: 5 },
+    })(async () => undefined)
+    cleanups.unshift(() => lease.close().catch(() => undefined))
+
+    const error = await lease.closed.then(
+      () => undefined,
+      (reason: unknown) => reason
+    )
+    expect(error).toMatchObject({ code: 10_138 })
+    expect(lease.inspect()).toMatchObject({ phase: 'error', restarts: 0 })
+  })
+
   it('deletes the consumer of a recovery attempt that was still opening at close', async () => {
     const setup = await fixture('close-in-flight')
     await setup.client.publish(setup.subject, 'one')

@@ -9,10 +9,10 @@ const budgets = {
   '@natsail/core': 12_000,
   '@natsail/checkpoints': 1_600,
   '@natsail/session': 4_080,
-  '@natsail/jetstream': 20_260,
-  '@natsail/react': 19_890,
-  '@natsail/rxjs': 9_480,
-  '@natsail/effect': 21_460,
+  '@natsail/jetstream': 22_610,
+  '@natsail/react': 20_250,
+  '@natsail/rxjs': 9_780,
+  '@natsail/effect': 21_780,
   '@natsail/browser-broker': 12_000,
   '@natsail/opentelemetry': 600,
 }
@@ -62,6 +62,13 @@ export async function verifyConsumerBundles(consumerRoot) {
     assert(
       !packages[name].code.includes('Cannot reset JetStream consumer'),
       `${name} retained the JetStream processor reset controller`
+    )
+  }
+  for (const name of ['@natsail/react', '@natsail/rxjs', '@natsail/effect']) {
+    assert(
+      !packages[name].code.includes('JetStreamKvBucketNotFoundError') &&
+        !packages[name].code.includes('Nats-Marker-Reason'),
+      `${name} retained KV session code`
     )
   }
   const codecs = await bundle(

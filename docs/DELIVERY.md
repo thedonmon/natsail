@@ -24,7 +24,9 @@ The consumer captures the initial pending count when it opens. Each delivery ide
 
 The `caughtUp` promise resolves after the consumer processes its captured replay. New messages can arrive during that replay without changing its boundary.
 
-Ordered deliveries carry `headers`. A decode error on an ordered consumer is terminal: the lease ends with a `JetStreamDecodeError` (`cause` holds the original) and session `recovery` does not retry it. There is no per-message disposition because nothing is acknowledged, so decode defensively. A KV bucket can be watched with a reducing session over its `KV_<bucket>` stream; see the [KV recipe](../packages/jetstream/README.md#watching-a-kv-bucket).
+Ordered deliveries carry `headers`. A decode error on an ordered consumer is terminal: the lease ends with a `JetStreamDecodeError` (`cause` holds the original) and session `recovery` does not retry it. There is no per-message disposition because nothing is acknowledged, so decode defensively. Overlapping filter subjects are also terminal, because the server never accepts them. Ordered consumers and sessions also accept `start: 'last-per-subject'`, which replays only the latest message on each matching subject.
+
+`defineKvSession()` and `createKvSessionSource()` watch a KV bucket over its `KV_<bucket>` stream; see [Watching a KV bucket](../packages/jetstream/README.md#watching-a-kv-bucket). They start with `last-per-subject`, remove keys on `DEL`, `PURGE`, and `Nats-Marker-Reason` markers without decoding them, and fail at once with `JetStreamKvBucketNotFoundError` when the stream is missing. Recovery resumes after the last committed batch. When retention has removed revisions behind that cursor, the session replays `last-per-subject` into a new map at once instead of failing with a `retention-gap` error. That rebuild does not use a `recovery.maxAttempts` retry or wait for `delayMs`.
 
 Ordered consumers use `AckPolicy.None`. Their saved application cursor is not a durable server acknowledgement.
 
