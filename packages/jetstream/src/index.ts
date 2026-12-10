@@ -56,6 +56,7 @@ import {
   createJetStreamProcessorController,
   createJetStreamProcessorControllerForRecovery,
   inspectJetStreamProcessorConsumerState,
+  recoveryBoundary,
   validateJetStreamProcessorAdminOptions,
   JetStreamProcessorConfigurationError,
   JetStreamProcessorReconciliationError,
@@ -1237,7 +1238,7 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease {
   }
   private readonly listeners = new Set<() => void>()
   private readonly telemetry: NatsailTelemetryReporter
-  private readonly controller: ReturnType<typeof createJetStreamProcessorController>
+  private readonly controller: ReturnType<typeof createJetStreamProcessorControllerForRecovery>
 
   constructor(
     private readonly runtime: NatsRuntime,
@@ -1324,20 +1325,8 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease {
       }
       this.consumerState = inspectJetStreamProcessorConsumerState(consumerInfo)
       if (this.recoveryBoundary === undefined) {
-        const active = managed.active
-        if (
-          active?.deliverPolicy === DeliverPolicy.StartSequence &&
-          active.startSequence !== undefined &&
-          active.startSequence > 0
-        ) {
-          this.setRecoveryBoundary(active.startSequence - 1)
-        } else if (
-          this.options.start === 'new' &&
-          this.consumerState.delivered.consumer === 0 &&
-          this.consumerState.pendingAcknowledgements === 0
-        ) {
-          this.setRecoveryBoundary(this.consumerState.delivered.stream)
-        }
+        const boundary = recoveryBoundary(consumerInfo)
+        if (boundary !== undefined) this.setRecoveryBoundary(boundary)
       }
 
       if (this.closeRequested || this.options.signal?.aborted) {
@@ -1576,7 +1565,10 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease {
   }
 
   recoveryResumeAfter(): number | undefined {
-    return this.recoveryBoundary
+    // A replacement and its rollback can both fail after the delete, before a boundary is recorded.
+    const pending = this.controller.pendingReplacementBoundary()
+    if (pending === undefined) return this.recoveryBoundary
+    return this.recoveryBoundary === undefined ? pending : Math.min(this.recoveryBoundary, pending)
   }
 
   private setRecoveryBoundary(boundary: number): void {

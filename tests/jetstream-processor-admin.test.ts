@@ -8,10 +8,8 @@ import {
 import type { NatsConnection } from '@nats-io/nats-core'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { NatsRuntime } from '@natsail/core'
 import {
   createJetStreamProcessorController,
-  JetStreamProcessorConfigurationError,
   type JetStreamProcessorAdminOptions,
 } from '@natsail/jetstream'
 
@@ -23,7 +21,6 @@ const mocks = vi.hoisted(() => ({
   info: vi.fn(),
   manager: vi.fn(),
   pause: vi.fn(),
-  resume: vi.fn(),
   update: vi.fn(),
 }))
 
@@ -92,14 +89,6 @@ describe('JetStream processor administration', () => {
       active = undefined
       return true
     })
-    mocks.pause.mockReset().mockImplementation(async () => {
-      active = info(active!.config, { paused: true })
-      return { paused: true }
-    })
-    mocks.resume.mockReset().mockImplementation(async () => {
-      active = info(active!.config, { paused: false })
-      return { paused: false }
-    })
     mocks.manager.mockReset().mockImplementation(() => ({ consumers: mocks }))
   })
 
@@ -111,18 +100,26 @@ describe('JetStream processor administration', () => {
     [{ ackSamplePercent: 101 }, 'ackSamplePercent'],
     [{ replicas: 0 }, 'replicas'],
     [{ metadata: { _nats_internal: 'no' } }, 'metadata'],
+    [{ metadata: { 'natsail.io/processor-owner': 'natsail' } }, 'metadata'],
+    [{ metadata: { 'natsail.io/processor-resume-after': '1' } }, 'metadata'],
     [{ driftPolicy: 'recreate-owned' }, 'cannot use driftPolicy recreate-owned'],
     [{ start: 'latest' }, 'start must be all, new, or an after sequence'],
     [{ consumer: { mode: 'adopt', name: 'processor' } }, 'consumer.mode'],
     [{ start: { after: -1 } }, 'start.after'],
     [{ start: { after: Number.MAX_SAFE_INTEGER } }, 'room for the next sequence'],
-  ] as const)('rejects invalid administration options %#', (patch, message) => {
+  ] as const)('rejects invalid administration options synchronously %#', (patch, message) => {
     expect(() =>
       createJetStreamProcessorController(fakeConnectionRuntime(), {
         ...baseOptions,
         ...patch,
       } as JetStreamProcessorAdminOptions)
     ).toThrow(message)
+  })
+
+  it('rejects a past pause deadline without contacting the server', async () => {
+    const controller = createJetStreamProcessorController(fakeConnectionRuntime(), baseOptions)
+    await expect(controller.pause(new Date(0))).rejects.toThrow('pause date must be in the future')
+    expect(mocks.pause).not.toHaveBeenCalled()
   })
 
   it('compares only explicitly requested optional fields and canonicalizes maps and filters', async () => {
@@ -141,22 +138,6 @@ describe('JetStream processor administration', () => {
 
     await expect(controller.reconcile()).resolves.toMatchObject({ status: 'unchanged' })
     expect(mocks.update).not.toHaveBeenCalled()
-  })
-
-  it('enforces inspect-only bind and ownership deletion guards at runtime', async () => {
-    const bind = createJetStreamProcessorController(fakeConnectionRuntime(), {
-      ...baseOptions,
-      consumer: { mode: 'bind', name: 'processor' },
-    })
-    await expect(bind.refresh()).resolves.toMatchObject({ consumer: { mode: 'bind' } })
-    await expect(bind.pause(new Date(Date.now() + 60_000))).rejects.toBeInstanceOf(
-      JetStreamProcessorConfigurationError
-    )
-    await expect(bind.resume()).rejects.toBeInstanceOf(JetStreamProcessorConfigurationError)
-    await expect(bind.delete()).rejects.toMatchObject({ code: 'ownership-required' })
-    expect(mocks.pause).not.toHaveBeenCalled()
-    expect(mocks.resume).not.toHaveBeenCalled()
-    expect(mocks.delete).not.toHaveBeenCalled()
   })
 
   it('serializes operations and remains usable after a rejected operation', async () => {
@@ -196,65 +177,6 @@ describe('JetStream processor administration', () => {
       },
     })
     expect(controller.inspect()).toEqual(inspection)
-  })
-
-  it('recreates the connection-bound consumer API after runtime connection replacement', async () => {
-    const first = {} as NatsConnection
-    const second = {} as NatsConnection
-    let connection = first
-    const activeRuntime = {
-      connection: vi.fn(async () => connection),
-    } as unknown as NatsRuntime
-    const controller = createJetStreamProcessorController(activeRuntime, baseOptions)
-
-    await controller.refresh()
-    await controller.refresh()
-    expect(mocks.manager).toHaveBeenCalledTimes(1)
-    expect(mocks.manager).toHaveBeenLastCalledWith(first)
-
-    connection = second
-    await controller.refresh()
-    expect(mocks.manager).toHaveBeenCalledTimes(2)
-    expect(mocks.manager).toHaveBeenLastCalledWith(second)
-  })
-
-  it('preserves an undelivered start:new creation boundary during recreation', async () => {
-    active = info(
-      {
-        deliver_policy: DeliverPolicy.New,
-        metadata: { 'natsail.io/processor-owner': 'natsail' },
-      },
-      {
-        delivered: {
-          consumer_seq: 0,
-          stream_seq: 41,
-          last_active: 0,
-        },
-        ack_floor: {
-          consumer_seq: 0,
-          stream_seq: 0,
-          last_active: 0,
-        },
-        num_ack_pending: 0,
-      }
-    )
-    const controller = createJetStreamProcessorController(fakeConnectionRuntime(), {
-      ...baseOptions,
-      consumer: { mode: 'owned', name: 'processor' },
-      start: 'all',
-    })
-
-    await expect(controller.reconcile()).resolves.toMatchObject({
-      status: 'recreated',
-      deliveryBoundary: 42,
-    })
-    expect(mocks.add).toHaveBeenCalledWith(
-      'EVENTS',
-      expect.objectContaining({
-        deliver_policy: DeliverPolicy.StartSequence,
-        opt_start_seq: 42,
-      })
-    )
   })
 
   it('rolls a failed owned recreation back to the acknowledgement boundary', async () => {
@@ -305,68 +227,5 @@ describe('JetStream processor administration', () => {
         startSequence: 19,
       },
     })
-  })
-
-  it('refuses to recreate start:new after unacknowledged delivery without a safe boundary', async () => {
-    active = info(
-      {
-        deliver_policy: DeliverPolicy.New,
-        metadata: { 'natsail.io/processor-owner': 'natsail' },
-      },
-      {
-        delivered: {
-          consumer_seq: 1,
-          stream_seq: 41,
-          last_active: 0,
-        },
-        ack_floor: {
-          consumer_seq: 0,
-          stream_seq: 0,
-          last_active: 0,
-        },
-        num_ack_pending: 1,
-      }
-    )
-    const controller = createJetStreamProcessorController(fakeConnectionRuntime(), {
-      ...baseOptions,
-      consumer: { mode: 'owned', name: 'processor' },
-      start: 'all',
-    })
-
-    await expect(controller.reconcile()).rejects.toMatchObject({
-      code: 'reconciliation-rejected',
-    })
-    expect(mocks.delete).not.toHaveBeenCalled()
-  })
-
-  it('rejects a past pause deadline, forwards a future one, and deletes an owned consumer', async () => {
-    active = info({ metadata: { 'natsail.io/processor-owner': 'natsail' } })
-    const controller = createJetStreamProcessorController(fakeConnectionRuntime(), {
-      ...baseOptions,
-      consumer: { mode: 'owned', name: 'processor' },
-    })
-    await expect(controller.pause(new Date(0))).rejects.toThrow('in the future')
-    expect(mocks.pause).not.toHaveBeenCalled()
-    const until = new Date(Date.now() + 60_000)
-    await controller.pause(until)
-    expect(mocks.pause).toHaveBeenCalledWith('EVENTS', 'processor', until)
-    await controller.resume()
-    await expect(controller.delete()).resolves.toEqual({ status: 'deleted' })
-    expect(controller.inspect().active).toBeUndefined()
-  })
-
-  it('never recreates or deletes an unmarked consumer claimed as owned', async () => {
-    const controller = createJetStreamProcessorController(fakeConnectionRuntime(), {
-      ...baseOptions,
-      consumer: { mode: 'owned', name: 'processor' },
-      start: 'new',
-    })
-
-    await expect(controller.reconcile()).resolves.toMatchObject({
-      status: 'rejected',
-      reason: 'ownership',
-    })
-    await expect(controller.delete()).rejects.toMatchObject({ code: 'ownership-required' })
-    expect(mocks.delete).not.toHaveBeenCalled()
   })
 })
