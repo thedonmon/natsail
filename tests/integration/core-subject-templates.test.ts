@@ -232,10 +232,16 @@ describe('Core NATS subject templates', () => {
     const literalStar = defineSubject('chat.*.{roomId}', natsCodecs.text)
     const literalTail = defineSubject('chat.{tenantId}.>', natsCodecs.text)
 
-    expectTemplateError(() => literalStar.subject({ roomId: 'lobby' }), 'wildcard-publish')
-    expectTemplateError(() => literalStar.publish({ roomId: 'lobby' }, 'hi'), 'wildcard-publish')
-    expectTemplateError(() => literalTail.subject({ tenantId: 'acme' }), 'wildcard-publish')
-    expectTemplateError(() => literalTail.publish({ tenantId: 'acme' }, 'hi'), 'wildcard-publish')
+    expectTemplateError(() => literalStar.subject({ roomId: 'lobby' } as never), 'wildcard-publish')
+    expectTemplateError(
+      () => literalStar.publish({ roomId: 'lobby' } as never, 'hi'),
+      'wildcard-publish'
+    )
+    expectTemplateError(() => literalTail.subject({ tenantId: 'acme' } as never), 'wildcard-publish')
+    expectTemplateError(
+      () => literalTail.publish({ tenantId: 'acme' } as never, 'hi'),
+      'wildcard-publish'
+    )
 
     expectTemplateError(
       () => concrete.subject({ tenantId: 'acme', roomId: wildcard('*') as unknown as string }),
@@ -270,9 +276,9 @@ describe('Core NATS subject templates', () => {
     expectTemplateError(() => multi.subscribe(undefined as never), 'missing-parameter')
     expectTemplateError(() => protoParam.subject({} as never), 'missing-parameter')
 
-    const invalidTemplates = [
+    const invalidTemplates: unknown[] = [
       '',
-      null as unknown as string,
+      null,
       'chat.room 1',
       'chat\troom',
       'chat\u0000room',
@@ -297,11 +303,11 @@ describe('Core NATS subject templates', () => {
     ]
 
     for (const badTemplate of invalidTemplates) {
-      expectTemplateError(() => defineSubject(badTemplate, natsCodecs.text), 'invalid-template')
+      expectTemplateError(() => defineSubject(badTemplate as never, natsCodecs.text), 'invalid-template')
     }
 
     expectTemplateError(
-      () => defineSubject('chat.{id}.{id}', natsCodecs.text),
+      () => defineSubject('chat.{id}.{id}' as never, natsCodecs.text),
       'duplicate-parameter'
     )
     expect(() => defineSubject('chat.{id}', null as never)).toThrow(TypeError)
@@ -310,6 +316,9 @@ describe('Core NATS subject templates', () => {
   it('enforces compile-time parameter and wildcard inference', () => {
     const multi = defineSubject('chat.{tenantId}.room.{roomId}', natsCodecs.json<RoomMessage>())
     const zero = defineSubject('chat.lobby', natsCodecs.text)
+    const literalStar = defineSubject('chat.*.{roomId}', natsCodecs.text)
+    const literalTail = defineSubject('chat.{tenantId}.>', natsCodecs.text)
+    const literalOnly = defineSubject('chat.*', natsCodecs.text)
 
     // Valid calls
     const _concrete: string = multi.subject({ tenantId: 'acme', roomId: 'general' })
@@ -320,7 +329,13 @@ describe('Core NATS subject templates', () => {
     const _subStar = multi.subscribe({ tenantId: wildcard('*'), roomId: wildcard('*') })
     const _subTail = multi.subscribe({ tenantId: 'acme', roomId: wildcard('>') })
     const _zeroPub = zero.publish({}, 'ok')
-    void [_concrete, _pub, _subStar, _subTail, _zeroPub]
+    const _literalSub = literalStar.subscribe({ roomId: 'lobby' })
+    const _literalOnlySub = literalOnly.subscribe({})
+    const prefix: string = 'tenant'
+    const _prefixed: string = defineSubject(`${prefix}.room.{roomId}`, natsCodecs.text).subject({
+      roomId: 'general',
+    })
+    void [_concrete, _pub, _subStar, _subTail, _zeroPub, _literalSub, _literalOnlySub, _prefixed]
 
     const typeChecks = () => {
       // @ts-expect-error missing roomId
@@ -337,6 +352,31 @@ describe('Core NATS subject templates', () => {
 
       // @ts-expect-error unexpected parameter on zero-param template
       zero.subject({ roomId: 'general' })
+
+      const runtimeTemplate: string = 'chat.{roomId}'
+      // @ts-expect-error a plain string template cannot infer its parameters
+      defineSubject(runtimeTemplate, natsCodecs.text)
+
+      // @ts-expect-error duplicate parameter names
+      defineSubject('chat.{roomId}.{roomId}', natsCodecs.text)
+
+      // @ts-expect-error parameter must be a whole token
+      defineSubject('chat.{roomId}x', natsCodecs.text)
+
+      // @ts-expect-error parameter must be a whole token
+      defineSubject('chat.room-{roomId}', natsCodecs.text)
+
+      // @ts-expect-error empty parameter name
+      defineSubject('chat.{}', natsCodecs.text)
+
+      // @ts-expect-error a literal '*' template has no concrete subject
+      literalStar.publish({ roomId: 'lobby' }, 'hi')
+
+      // @ts-expect-error a literal '>' template has no concrete subject
+      literalTail.subject({ tenantId: 'acme' })
+
+      // @ts-expect-error a literal '*' template has no concrete subject, even with no parameters
+      literalOnly.subject({})
     }
     void typeChecks
   })

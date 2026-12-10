@@ -39,15 +39,66 @@ export class NatsSubjectTemplateError extends Error {
   }
 }
 
-type SubjectParamNames<Template extends string> =
-  Template extends `${string}{${infer Param}}${infer Rest}`
-    ? Param | SubjectParamNames<Rest>
-    : never
+type SubjectTokens<Template extends string> = Template extends `${infer Head}.${infer Rest}`
+  ? [Head, ...SubjectTokens<Rest>]
+  : [Template]
 
-/** Concrete parameter map inferred from a subject template's `{param}` tokens. */
-export type SubjectParams<Template extends string> = [SubjectParamNames<Template>] extends [never]
-  ? Record<string, never>
-  : { readonly [K in SubjectParamNames<Template>]: string }
+type SubjectParamList<Template extends string> =
+  Template extends `${string}{${infer Param}}${infer Rest}`
+    ? [Param, ...SubjectParamList<Rest>]
+    : []
+
+type SubjectParamNames<Template extends string> = SubjectParamList<Template>[number]
+
+type IsPartialParamToken<Token extends string> = Token extends `${string}${'{' | '}'}${string}`
+  ? Token extends `{${infer Name}}`
+    ? Name extends '' | `${string}${'{' | '}'}${string}`
+      ? true
+      : false
+    : true
+  : false
+
+type HasDuplicate<Names extends readonly string[]> = Names extends [
+  infer Head,
+  ...infer Rest extends string[],
+]
+  ? Head extends Rest[number]
+    ? true
+    : HasDuplicate<Rest>
+  : false
+
+type HasLiteralWildcard<Template extends string> = [
+  Extract<SubjectTokens<Template>[number], '*' | '>'>,
+] extends [never]
+  ? false
+  : true
+
+interface SubjectTemplateTypeError<Message extends string> {
+  readonly 'NATS subject template error': Message
+}
+
+/**
+ * Compile-time template check for `defineSubject`. A plain `string` template cannot infer its
+ * parameters, so it must be a string literal or template literal type.
+ */
+type SubjectTemplateCheck<Template extends string> = string extends Template
+  ? SubjectTemplateTypeError<'template must be a string literal type'>
+  : true extends IsPartialParamToken<SubjectTokens<Template>[number]>
+    ? SubjectTemplateTypeError<'parameters must be whole {name} tokens'>
+    : HasDuplicate<SubjectParamList<Template>> extends true
+      ? SubjectTemplateTypeError<'parameter names must be unique'>
+      : unknown
+
+/**
+ * Concrete parameter map inferred from a subject template's `{param}` tokens. Templates with a
+ * literal `*` or `>` token have no concrete subject, so their parameter type is `never`.
+ */
+export type SubjectParams<Template extends string> =
+  HasLiteralWildcard<Template> extends true
+    ? never
+    : [SubjectParamNames<Template>] extends [never]
+      ? Record<string, never>
+      : { readonly [K in SubjectParamNames<Template>]: string }
 
 /** Subscription parameter map inferred from a template, permitting explicit `wildcard()` markers. */
 export type SubjectSubscribeParams<Template extends string> = [
@@ -256,9 +307,12 @@ export function wildcard<Token extends '*' | '>' = '*'>(
   return Object.freeze({ [SUBJECT_WILDCARD]: token })
 }
 
-/** Validates a subject template and binds it to a payload codec. */
-export function defineSubject<Template extends string, T>(
-  template: Template,
+/**
+ * Validates a subject template and binds it to a payload codec. The template must have a literal
+ * type; duplicate and partial-token parameters are rejected at compile time and at runtime.
+ */
+export function defineSubject<const Template extends string, T>(
+  template: Template & SubjectTemplateCheck<Template>,
   codec: NatsPayloadCodec<T>
 ): SubjectDefinition<Template, T> {
   const parsed = parseTemplate(template)
