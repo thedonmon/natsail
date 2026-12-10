@@ -107,6 +107,8 @@ await runtime.publish(
 
 `subject(params)` returns a concrete subject string, `publish(params, value, options?)` returns a `[subject, data]` or `[subject, data, options]` tuple for `runtime.publish(...)`, and `subscribe(params, options?)` returns `CoreSubscriptionOptions<T>` for `runtime.subscribe(...)`.
 
+The template must have a string literal or template literal type. A template typed as plain `string` is a compile error, because its parameters cannot be inferred. Duplicate parameters (`chat.{id}.{id}`) and parameters that are not a whole token (`chat.{id}x`) are compile errors too, and `defineSubject` also rejects them at runtime. A template with a literal `*` or `>` token types the `params` argument of `subject()` and `publish()` as `never`, since it has no concrete subject; use it only with `subscribe()`.
+
 To prevent subject injection, plain string parameters reject `.`, `*`, `>`, empty strings, whitespace, and Unicode control or format characters (`NatsSubjectTemplateError`). Wildcards in `subscribe()` require `wildcard('*')` or `wildcard('>')`, and `wildcard('>')` is restricted to the final template token. `subject()` and `publish()` reject wildcard markers and literal wildcard templates (`'wildcard-publish'`).
 
 Validation throws `NatsSubjectTemplateError` with one of `'invalid-template'`, `'duplicate-parameter'`, `'missing-parameter'`, `'invalid-token'`, `'wildcard-publish'`, or `'invalid-wildcard'` (and `TypeError` for an invalid codec). Subject template helpers have no runtime dependency or side effects, so codec-only and runtime-only imports tree-shake them out.

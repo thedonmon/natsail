@@ -12,7 +12,7 @@ The runtime uses one connection for Core subscriptions, publish, and request/rep
 
 Core subscriptions, requests, ordered consumers, and explicit-ack processors accept the same `NatsPayloadCodec<T>` interface. The built-in codecs support text, JSON, and bytes.
 
-`defineSubject(template, codec)` in `@natsail/core` binds a validated subject pattern (`{paramName}` whole-token placeholders) to a `NatsPayloadCodec<T>` for `runtime.publish(...def.publish(params, value, options?))` and `runtime.subscribe(def.subscribe(params, options?), handler)`. Plain parameter values reject `.`, `*`, `>`, empty strings, whitespace, and Unicode control/format characters with `NatsSubjectTemplateError`. Concrete `subject()` and `publish()` calls reject wildcard templates and wildcard markers, while `subscribe()` opts into wildcards explicitly via `wildcard('*')` or trailing `wildcard('>')`.
+`defineSubject(template, codec)` in `@natsail/core` binds a validated literal subject pattern (`{paramName}` whole-token placeholders) to a `NatsPayloadCodec<T>` for `runtime.publish(...def.publish(params, value, options?))` and `runtime.subscribe(def.subscribe(params, options?), handler)`. Plain parameter values reject `.`, `*`, `>`, empty strings, whitespace, and Unicode control/format characters with `NatsSubjectTemplateError`. Concrete `subject()` and `publish()` calls reject wildcard templates and wildcard markers, while `subscribe()` opts into wildcards explicitly via `wildcard('*')` or trailing `wildcard('>')`.
 
 ## Ordered JetStream replay
 
