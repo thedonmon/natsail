@@ -147,9 +147,7 @@ describe('Core NATS bounded subscriptions', () => {
     expect(runtime.inspect()).toMatchObject({ activeResources: 0, usedBufferedMessages: 0 })
   })
 
-  it.each([undefined, 'close'] as const)(
-    'fails with NatsSubscriptionOverflowError and releases reservation when overflow=%s',
-    async (overflow) => {
+  it('fails with NatsSubscriptionOverflowError, counts every discarded message, and releases its reservation under overflow=close', async () => {
       const connection = await connectToTestNats()
       const telemetryEvents: NatsailTelemetryEvent[] = []
       const runtime = createNatsRuntime({
@@ -163,7 +161,7 @@ describe('Core NATS bounded subscriptions', () => {
         for await (const event of runtime.events) events.push(event)
       })()
 
-      const subject = uniqueSubject(`core.bounded.close.${overflow ?? 'default'}`)
+      const subject = uniqueSubject('core.bounded.close')
       const firstStarted = deferred()
       const releaseFirst = deferred()
       const received: string[] = []
@@ -173,8 +171,8 @@ describe('Core NATS bounded subscriptions', () => {
         {
           subject,
           codec: natsCodecs.text,
-          maxPending: 2,
-          ...(overflow === undefined ? {} : { overflow }),
+          maxPending: 3,
+          overflow: 'close',
         },
         async (value) => {
           maxObservedPending = Math.max(maxObservedPending, lease.inspect().pending)
@@ -189,14 +187,15 @@ describe('Core NATS bounded subscriptions', () => {
 
       await runtime.publish(subject, 'm1')
       await firstStarted.promise
-      await runtime.publish(subject, 'm2')
-      await runtime.publish(subject, 'm3')
-      await runtime.publish(subject, 'm4')
+      for (let index = 2; index <= 11; index += 1) {
+        await runtime.publish(subject, `m${index}`)
+      }
       await connection.flush()
 
-      await expect.poll(() => lease.inspect().dropped).toBe(1)
-      expect(lease.inspect().pending).toBe(0)
-      expect(maxObservedPending).toBeLessThanOrEqual(2)
+      // m2..m4 fill the queue, m5 overflows: m5 and the three cleared messages are dropped.
+      // The subscription is gone after m5, so nats.js never hands m6..m11 to it.
+      await expect.poll(() => lease.inspect()).toEqual({ pending: 0, dropped: 4 })
+      expect(maxObservedPending).toBeLessThanOrEqual(3)
 
       releaseFirst.resolve()
 
@@ -211,10 +210,10 @@ describe('Core NATS bounded subscriptions', () => {
         name: 'NatsSubscriptionOverflowError',
         code: 'core-subscription-overflow',
         subject,
-        maxPending: 2,
+        maxPending: 3,
       })
       expect(received).toEqual(['m1'])
-      expect(lease.inspect()).toEqual({ pending: 0, dropped: 1 })
+      expect(lease.inspect()).toEqual({ pending: 0, dropped: 4 })
 
       await expect
         .poll(() => runtime.inspect())
@@ -229,7 +228,7 @@ describe('Core NATS bounded subscriptions', () => {
             code: 'core-subscription-overflow',
             level: 'error',
             error: rejection,
-            details: { subject, maxPending: 2, overflow: 'close', dropped: 1 },
+            details: { subject, maxPending: 3, overflow: 'close', dropped: 4 },
           })
         )
 
@@ -241,8 +240,155 @@ describe('Core NATS bounded subscriptions', () => {
           attributes: { source: 'core', signal: 'overflow' },
         })
       )
+  })
+
+  it('reports one drop-oldest diagnostic for sustained overload until the queue drains', async () => {
+    const connection = await connectToTestNats()
+    const telemetryEvents: NatsailTelemetryEvent[] = []
+    const runtime = createNatsRuntime({
+      connect: async () => connection,
+      telemetry: { record: (event) => telemetryEvents.push(event) },
+    })
+    closeAfterTest.push(() => runtime.close())
+
+    const events: NatsRuntimeEvent[] = []
+    void (async () => {
+      for await (const event of runtime.events) events.push(event)
+    })()
+
+    const subject = uniqueSubject('core.bounded.sustained')
+    const received: string[] = []
+    let started = deferred<string>()
+    let release: (() => void) | undefined
+    const lease = runtime.subscribe(
+      { subject, codec: natsCodecs.text, maxPending: 2, overflow: 'drop-oldest' },
+      async (value) => {
+        received.push(value)
+        const current = started
+        started = deferred<string>()
+        await new Promise<void>((resolve) => {
+          release = resolve
+          current.resolve(value)
+        })
+      }
+    )
+    await lease.ready
+    await connection.flush()
+
+    let next = started.promise
+    await runtime.publish(subject, 'm0')
+    await expect(next).resolves.toBe('m0')
+
+    // Each round frees one slot, then publishes two messages, so the queue overflows again
+    // without ever draining to zero.
+    let sequence = 1
+    for (let round = 0; round < 4; round += 1) {
+      if (round > 0) {
+        next = started.promise
+        release!()
+        await next
+      }
+      const count = round === 0 ? 3 : 2
+      for (let index = 0; index < count; index += 1) {
+        await runtime.publish(subject, `m${sequence}`)
+        sequence += 1
+      }
+      await connection.flush()
+      await expect.poll(() => lease.inspect()).toEqual({ pending: 2, dropped: round + 1 })
     }
-  )
+
+    // Drain completely, then overflow once more: that is a new episode.
+    let drained = received.length + 2
+    while (received.length < drained) {
+      next = started.promise
+      release!()
+      await next
+    }
+    expect(lease.inspect().pending).toBe(0)
+    for (let index = 0; index < 3; index += 1) {
+      await runtime.publish(subject, `m${sequence}`)
+      sequence += 1
+    }
+    await connection.flush()
+    await expect.poll(() => lease.inspect()).toEqual({ pending: 2, dropped: 5 })
+
+    const overflowTelemetry = telemetryEvents.filter(
+      (event) => event.type === 'counter' && event.name === 'natsail.buffer.signals'
+    )
+    expect(overflowTelemetry).toHaveLength(5)
+    await expect
+      .poll(() =>
+        events.filter(
+          (event) => event.type === 'diagnostic' && event.code === 'core-subscription-overflow'
+        )
+      )
+      .toHaveLength(2)
+
+    drained = received.length + 2
+    while (received.length < drained) {
+      next = started.promise
+      release!()
+      await next
+    }
+    release!()
+    await lease.close()
+    expect(
+      events.filter(
+        (event) => event.type === 'diagnostic' && event.code === 'core-subscription-overflow'
+      )
+    ).toHaveLength(2)
+  })
+
+  it('allocates the queue lazily and keeps order while it grows and compacts', async () => {
+    const connection = await connectToTestNats()
+    const runtime = createNatsRuntime({ connect: async () => connection })
+    closeAfterTest.push(() => runtime.close())
+
+    const subject = uniqueSubject('core.bounded.lazy-queue')
+    const received: string[] = []
+    const blockAt = new Map([
+      ['m1', deferred()],
+      ['m6', deferred()],
+    ])
+    const startedAt = new Map([
+      ['m1', deferred()],
+      ['m6', deferred()],
+    ])
+
+    const heapBefore = process.memoryUsage().heapUsed
+    const lease = runtime.subscribe(
+      { subject, codec: natsCodecs.text, maxPending: 10_000_000, overflow: 'close' },
+      async (value) => {
+        received.push(value)
+        startedAt.get(value)?.resolve()
+        await blockAt.get(value)?.promise
+      }
+    )
+    await lease.ready
+    // An eager buffer of 10M slots costs about 80MB before any message arrives.
+    expect(process.memoryUsage().heapUsed - heapBefore).toBeLessThan(20_000_000)
+    await connection.flush()
+
+    const expected = Array.from({ length: 80 }, (_, index) => `m${index + 1}`)
+    await runtime.publish(subject, 'm1')
+    await startedAt.get('m1')!.promise
+    for (const value of expected.slice(1, 11)) await runtime.publish(subject, value)
+    await connection.flush()
+    await expect.poll(() => lease.inspect().pending).toBe(10)
+
+    // Consume part of the queue before it grows again, so later pushes follow a compaction.
+    blockAt.get('m1')!.resolve()
+    await startedAt.get('m6')!.promise
+    expect(lease.inspect().pending).toBe(5)
+    for (const value of expected.slice(11)) await runtime.publish(subject, value)
+    await connection.flush()
+    await expect.poll(() => lease.inspect().pending).toBe(74)
+
+    blockAt.get('m6')!.resolve()
+    await expect.poll(() => received).toEqual(expected)
+    expect(lease.inspect()).toEqual({ pending: 0, dropped: 0 })
+    await lease.close()
+  })
 
   it('accounts maxPending against limits.maxBufferedMessages and releases capacity on close', async () => {
     const connection = await connectToTestNats()
@@ -306,7 +452,7 @@ describe('Core NATS bounded subscriptions', () => {
       .toMatchObject({ activeResources: 0, usedBufferedMessages: 0 })
 
     const second = runtime.subscribe(
-      template.subscribe({ topic: 'c' }, { maxPending: 5 }),
+      template.subscribe({ topic: 'c' }, { maxPending: 5, overflow: 'close' }),
       () => undefined
     )
     await second.ready
@@ -316,7 +462,7 @@ describe('Core NATS bounded subscriptions', () => {
   })
 
   it.each(['sync', 'async'] as const)(
-    'clears ring buffer and releases reservation when %s handler throws',
+    'clears the queue and releases reservation when %s handler throws',
     async (kind) => {
       const connection = await connectToTestNats()
       const runtime = createNatsRuntime({
@@ -362,7 +508,8 @@ describe('Core NATS bounded subscriptions', () => {
 
       await expect(lease.closed).rejects.toBe(failure)
       expect(delivered).toEqual(['m1', 'm2'])
-      expect(lease.inspect()).toEqual({ pending: 0, dropped: 0 })
+      // m3 and m4 were queued behind the failing handler and never delivered.
+      expect(lease.inspect()).toEqual({ pending: 0, dropped: 2 })
       await expect
         .poll(() => runtime.inspect())
         .toMatchObject({ activeResources: 0, usedBufferedMessages: 0 })
@@ -455,7 +602,7 @@ describe('Core NATS bounded subscriptions', () => {
     await expect(runtime.close()).rejects.toBeInstanceOf(NatsRuntimeShutdownTimeoutError)
     expect(handlerSignal?.aborted).toBe(true)
     await expect(lease.closed).rejects.toBeInstanceOf(NatsRuntimeShutdownTimeoutError)
-    expect(lease.inspect()).toEqual({ pending: 0, dropped: 0 })
+    expect(lease.inspect()).toEqual({ pending: 0, dropped: 2 })
     await expect
       .poll(() => runtime.inspect())
       .toMatchObject({ activeResources: 0, usedBufferedMessages: 0 })
@@ -536,7 +683,7 @@ describe('Core NATS bounded subscriptions', () => {
     releaseAbort.resolve()
     await expect(abortLease.closed).rejects.toBe(abortReason)
     expect(abortedValues).toEqual(['a1'])
-    expect(abortLease.inspect().pending).toBe(0)
+    expect(abortLease.inspect()).toEqual({ pending: 0, dropped: 2 })
     await expect
       .poll(() => runtime.inspect())
       .toMatchObject({ activeResources: 0, usedBufferedMessages: 0 })
@@ -563,6 +710,10 @@ describe('Core NATS bounded subscriptions', () => {
         () => undefined
       )
     ).toThrow(TypeError)
+
+    expect(() =>
+      runtime.subscribe({ subject, codec: natsCodecs.text, maxPending: 2 }, () => undefined)
+    ).toThrow('NATS subscription maxPending and overflow must be set together')
 
     expect(() =>
       runtime.subscribe(

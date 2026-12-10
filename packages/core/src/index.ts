@@ -74,12 +74,13 @@ export interface CoreSubscriptionBaseOptions {
   signal?: AbortSignal
   /** Maximum unread messages buffered for this subscription. Counts against `limits.maxBufferedMessages`. */
   maxPending?: number
-  /** Policy when `maxPending` is full. Defaults to `'close'`. Requires `maxPending`. */
+  /** Policy when `maxPending` is full. Required with `maxPending`, and only valid with it. */
   overflow?: CoreSubscriptionOverflowPolicy
 }
 
 export interface CoreSubscriptionInspection {
   readonly pending: number
+  /** Received messages that will never reach the handler. Always 0 without `maxPending`. */
   readonly dropped: number
 }
 
@@ -927,11 +928,7 @@ function decodePayload<T, Message extends { data: Uint8Array }>(
 }
 
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
-  return (
-    value !== null &&
-    (typeof value === 'object' || typeof value === 'function') &&
-    typeof (value as PromiseLike<unknown>).then === 'function'
-  )
+  return typeof (value as Partial<PromiseLike<unknown>> | null | undefined)?.then === 'function'
 }
 
 function rejectWhenAborted<T>(
@@ -1095,10 +1092,10 @@ class CoreSubscription<T> implements CoreSubscriptionLease {
   private readonly readyState = deferred<void>()
   private readonly closedState = deferred<void>()
   private readonly capacity: number | undefined
-  private readonly overflowPolicy: CoreSubscriptionOverflowPolicy
-  private readonly ring: (Msg | undefined)[] | undefined
+  // Unread messages live in queue[head..]. The array grows on demand, so a large maxPending
+  // costs nothing until messages queue; consumed slots are compacted away in amortized O(1).
+  private queue: Msg[] = []
   private head = 0
-  private ringSize = 0
   private dropped = 0
   private overflowReported = false
   private overflowError: NatsSubscriptionOverflowError | undefined
@@ -1117,11 +1114,6 @@ class CoreSubscription<T> implements CoreSubscriptionLease {
     private readonly adapter: NatsRuntimeAdapter
   ) {
     this.capacity = options.maxPending
-    this.overflowPolicy = options.overflow ?? 'close'
-    this.ring =
-      this.capacity === undefined
-        ? undefined
-        : Array.from<Msg | undefined>({ length: this.capacity })
     this.ready = this.readyState.promise
     this.closed = this.closedState.promise
 
@@ -1134,13 +1126,9 @@ class CoreSubscription<T> implements CoreSubscriptionLease {
 
   inspect(): CoreSubscriptionInspection {
     if (this.capacity !== undefined) {
-      return { pending: this.ringSize, dropped: this.dropped }
+      return { pending: this.queue.length - this.head, dropped: this.dropped }
     }
-    const pending =
-      this.subscription && typeof this.subscription.getPending === 'function'
-        ? this.subscription.getPending()
-        : 0
-    return { pending, dropped: 0 }
+    return { pending: this.subscription?.getPending() ?? 0, dropped: 0 }
   }
 
   async close(): Promise<void> {
@@ -1170,7 +1158,7 @@ class CoreSubscription<T> implements CoreSubscriptionLease {
     this.closeRequested = true
     this.cancellation.abort(reason)
     this.subscription?.unsubscribe()
-    this.clearRing()
+    this.clearQueue()
     this.wake()
   }
 
@@ -1195,18 +1183,11 @@ class CoreSubscription<T> implements CoreSubscriptionLease {
           ? connection.subscribe(this.options.subject, {
               ...(this.options.queue === undefined ? {} : { queue: this.options.queue }),
               callback: (err, message) => {
-                if (err !== null) {
-                  if (
-                    !this.closeRequested &&
-                    !this.cancellation.signal.aborted &&
-                    this.subscriptionError === undefined
-                  ) {
-                    this.subscriptionError = err
-                    this.wake()
-                  }
-                  return
+                if (err === null) return this.enqueue(message)
+                if (!this.closeRequested && !this.cancellation.signal.aborted) {
+                  this.subscriptionError ??= err
                 }
-                this.enqueue(message)
+                this.wake()
               },
             })
           : this.options.queue
@@ -1246,7 +1227,7 @@ class CoreSubscription<T> implements CoreSubscriptionLease {
       this.closedState.reject(error)
     } finally {
       this.subscription?.unsubscribe()
-      this.clearRing()
+      this.clearQueue()
       this.wake()
       if (abort) {
         this.options.signal?.removeEventListener('abort', abort)
@@ -1275,132 +1256,97 @@ class CoreSubscription<T> implements CoreSubscriptionLease {
     context: NatsHandlerContext
   ): Promise<void> {
     const { signal } = this.cancellation
-    void Promise.resolve(subscription.closed).then(
-      (error) => {
-        if (
-          error &&
-          !this.closeRequested &&
-          !signal.aborted &&
-          this.subscriptionError === undefined
-        ) {
-          this.subscriptionError = error
-        }
-        this.subscriptionDone = true
-        this.wake()
-      },
-      (error) => {
-        if (!this.closeRequested && !signal.aborted && this.subscriptionError === undefined) {
-          this.subscriptionError = error instanceof Error ? error : new Error(String(error))
-        }
-        this.subscriptionDone = true
-        this.wake()
+    const settle = (error: unknown) => {
+      if (error && !this.closeRequested && !signal.aborted) {
+        this.subscriptionError ??= error instanceof Error ? error : new Error(String(error))
       }
-    )
+      this.subscriptionDone = true
+      this.wake()
+    }
+    void subscription.closed.then(settle, settle)
 
     while (true) {
-      while (this.ringSize > 0) {
-        if (signal.aborted) throw signal.reason
-        if (this.overflowError !== undefined) throw this.overflowError
-        if (this.subscriptionError !== undefined) throw this.subscriptionError
-        const message = this.dequeue()!
-        let decoded = decodePayload(this.options, message)
-        if (isPromiseLike(decoded)) decoded = await decoded
-        if (signal.aborted) throw signal.reason
-        const handled = this.handler(decoded, message, context)
-        if (isPromiseLike(handled)) await handled
-        if (signal.aborted) throw signal.reason
-        if (this.overflowError !== undefined) throw this.overflowError
-        if (this.subscriptionError !== undefined) throw this.subscriptionError
+      const failure = this.overflowError ?? this.subscriptionError
+      if (failure !== undefined) throw failure
+      if (this.head === this.queue.length) {
+        if (this.subscriptionDone || signal.aborted) return
+        await this.waitForWork()
+        continue
       }
-      if (this.overflowError !== undefined) throw this.overflowError
-      if (this.subscriptionError !== undefined) throw this.subscriptionError
-      if (this.subscriptionDone || signal.aborted) break
-      await this.waitForWork()
+      const message = this.shift()
+      // One diagnostic per overflow episode; the episode ends when the queue drains to empty.
+      if (this.queue.length === 0) this.overflowReported = false
+      let decoded = decodePayload(this.options, message)
+      if (isPromiseLike(decoded)) decoded = await decoded
+      if (signal.aborted) throw signal.reason
+      const handled = this.handler(decoded, message, context)
+      if (isPromiseLike(handled)) await handled
+      if (signal.aborted) throw signal.reason
     }
   }
 
   private enqueue(message: Msg): void {
-    const capacity = this.capacity
-    if (
-      capacity === undefined ||
-      this.ring === undefined ||
-      this.overflowError !== undefined ||
-      this.cancellation.signal.aborted
-    ) {
+    if (this.overflowError !== undefined || this.cancellation.signal.aborted) {
+      this.dropped += 1
       return
     }
-
-    if (this.ringSize < capacity) {
-      this.ring[(this.head + this.ringSize) % capacity] = message
-      this.ringSize += 1
+    const capacity = this.capacity!
+    if (this.queue.length - this.head < capacity) {
+      this.queue.push(message)
       this.wake()
       return
     }
 
     this.dropped += 1
-    if (this.overflowPolicy === 'drop-oldest') {
-      this.ring[this.head] = message
-      this.head = (this.head + 1) % capacity
-      if (!this.overflowReported) {
-        this.overflowReported = true
-        this.adapter.reportDiagnostic({
-          source: 'runtime',
-          code: 'core-subscription-overflow',
-          level: 'warning',
-          message: `Core NATS subscription on "${this.options.subject}" exceeded maxPending limit (${capacity}); dropping oldest message`,
-          details: {
-            subject: this.options.subject,
-            maxPending: capacity,
-            overflow: 'drop-oldest',
-            dropped: this.dropped,
-          },
-        })
-      }
-      this.adapter.telemetry.counter('natsail.buffer.signals', 1, coreOverflowSignal)
-      return
+    const policy = this.options.overflow!
+    let error: NatsSubscriptionOverflowError | undefined
+    if (policy === 'drop-oldest') {
+      this.shift()
+      this.queue.push(message)
+    } else {
+      error = this.overflowError = new NatsSubscriptionOverflowError(this.options.subject, capacity)
+      this.clearQueue()
+      this.subscription?.unsubscribe()
+      this.wake()
     }
-
-    const error = new NatsSubscriptionOverflowError(this.options.subject, capacity)
-    this.overflowError = error
+    this.adapter.telemetry.counter('natsail.buffer.signals', 1, coreOverflowSignal)
+    if (this.overflowReported) return
+    this.overflowReported = true
     this.adapter.reportDiagnostic({
       source: 'runtime',
       code: 'core-subscription-overflow',
-      level: 'error',
-      message: error.message,
-      error,
+      level: error ? 'error' : 'warning',
+      message: error
+        ? error.message
+        : `Core NATS subscription on "${this.options.subject}" exceeded maxPending limit (${capacity}); dropping oldest message`,
+      ...(error && { error }),
       details: {
         subject: this.options.subject,
         maxPending: capacity,
-        overflow: 'close',
+        overflow: policy,
         dropped: this.dropped,
       },
     })
-    this.adapter.telemetry.counter('natsail.buffer.signals', 1, coreOverflowSignal)
-    this.clearRing()
-    this.subscription?.unsubscribe()
-    this.wake()
   }
 
-  private dequeue(): Msg | undefined {
-    if (this.capacity === undefined || this.ring === undefined || this.ringSize === 0) {
-      return undefined
-    }
-    const message = this.ring[this.head]
-    this.ring[this.head] = undefined
-    this.head = (this.head + 1) % this.capacity
-    this.ringSize -= 1
-    if (this.ringSize < this.capacity) {
-      this.overflowReported = false
+  private shift(): Msg {
+    const queue = this.queue
+    const message = queue[this.head]!
+    this.head += 1
+    if (this.head === queue.length) {
+      queue.length = 0
+      this.head = 0
+    } else if (this.head * 2 >= queue.length) {
+      queue.splice(0, this.head)
+      this.head = 0
     }
     return message
   }
 
-  private clearRing(): void {
-    if (this.ring !== undefined) {
-      this.ring.fill(undefined)
-    }
+  private clearQueue(): void {
+    this.dropped += this.queue.length - this.head
+    this.queue = []
     this.head = 0
-    this.ringSize = 0
   }
 
   private waitForWork(): Promise<void> {
@@ -1698,13 +1644,15 @@ class DefaultNatsRuntime implements NatsRuntime {
     ) {
       throw new RangeError('NATS subscription maxPending must be a positive safe integer')
     }
-    if (options.overflow !== undefined) {
-      if (options.maxPending === undefined) {
-        throw new TypeError('NATS subscription overflow requires maxPending')
-      }
-      if (options.overflow !== 'drop-oldest' && options.overflow !== 'close') {
-        throw new TypeError('NATS subscription overflow must be drop-oldest or close')
-      }
+    if ((options.maxPending === undefined) !== (options.overflow === undefined)) {
+      throw new TypeError('NATS subscription maxPending and overflow must be set together')
+    }
+    if (
+      options.overflow !== undefined &&
+      options.overflow !== 'drop-oldest' &&
+      options.overflow !== 'close'
+    ) {
+      throw new TypeError('NATS subscription overflow must be drop-oldest or close')
     }
 
     const allocation =
