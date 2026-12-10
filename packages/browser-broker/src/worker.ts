@@ -58,12 +58,20 @@ interface HostSubscription {
   readonly id: string
   readonly client: HostClient
   readonly source: PhysicalSource
+  /**
+   * Retained entries this subscription starts with, sent before `pending`. They count in the queue
+   * totals, but the shared log already holds them, so they never make the tab lag.
+   */
+  replay: LogEntry[]
+  replayBytes: number
   pending: LogEntry[]
   pendingBytes: number
   inflight: InflightBatch | undefined
   nextBatchId: number
   lastCursor: BrowserBrokerCursor | undefined
   resumeRequired: boolean
+  /** Items queued before the source was ready that the tab has yet to acknowledge before live. */
+  catchUp: number | undefined
 }
 
 interface HostClient {
@@ -75,6 +83,9 @@ interface HostClient {
   queuedCommands: number
   queuedItems: number
   queuedBytes: number
+  /** The part of `queuedItems` and `queuedBytes` that subscriptions are replaying from a log. */
+  replayItems: number
+  replayBytes: number
   readonly activeCommands: Set<Promise<void>>
   closing: boolean
   closed: boolean
@@ -91,6 +102,12 @@ interface PhysicalSource {
   readonly handle: SessionHandle<BrowserBrokerDelivery>
   readonly subscriptions: Set<HostSubscription>
   readonly unsubscribe: () => void
+  /** False for a source opened for one subscription whose start the shared log could not serve. */
+  readonly shared: boolean
+  /** The cursor the source opened after; its log starts there instead of at the source's start. */
+  readonly openedAfter: BrowserBrokerCursor | undefined
+  /** True when the newest delivery had no cursor, so the source has nothing to resume after. */
+  cursorless: boolean
   log: LogEntry[]
   logBytes: number
   logTruncated: boolean
@@ -149,6 +166,9 @@ const browserBrokerAttributes = Object.freeze({ source: 'browser-broker' })
 class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
   private readonly clients = new Map<MessagePort, HostClient>()
   private readonly sources = new Map<string, PhysicalSource>()
+  /** Sources that belong to one subscription. They are never in `sources`, so no tab can find them. */
+  private readonly privateSources = new Set<PhysicalSource>()
+  private privateSourceNumber = 0
   private readonly credentialStores = new Map<string, MutableCredentials>()
   private readonly telemetry: NatsailTelemetryReporter
   private readonly maxTabQueueItems: number
@@ -212,6 +232,8 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
       queuedCommands: 0,
       queuedItems: 0,
       queuedBytes: 0,
+      replayItems: 0,
+      replayBytes: 0,
       activeCommands: new Set(),
       closing: false,
       closed: false,
@@ -262,11 +284,11 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
 
   inspect(): BrowserBrokerStats {
     let subscriptionCount = 0
-    for (const source of this.sources.values()) subscriptionCount += source.subscriptions.size
+    for (const source of this.allSources()) subscriptionCount += source.subscriptions.size
     return {
       tabCount: this.tabCount(),
       activeConnectionCount: this.activeConnections,
-      physicalSourceCount: this.sources.size,
+      physicalSourceCount: this.sourceCount(),
       subscriptionCount,
       queuedItems: this.queuedItems,
       queuedBytes: this.queuedBytes,
@@ -292,7 +314,7 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
         [...this.clients.values()].flatMap((client) => [client.pending, ...client.activeCommands])
       )
       await Promise.all([...this.clients.values()].map((client) => this.closeClient(client)))
-      await Promise.all([...this.sources.values()].map((source) => this.teardownSource(source)))
+      await Promise.all(this.allSources().map((source) => this.teardownSource(source)))
       await this.closeIdleResources()
     } finally {
       for (const store of this.credentialStores.values()) store.dispose()
@@ -460,17 +482,21 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
       )
     }
     const identity = client.identity!
-    const key = sourceKey(identity, command.source)
-    let source = this.sources.get(key)
-    let created = false
-    if (source && source.descriptor.contract !== command.source.contract) {
+    const shared = this.sources.get(sourceKey(identity, command.source))
+    if (shared && shared.descriptor.contract !== command.source.contract) {
       throw new BrowserBrokerError(
         'contract-mismatch',
         `Source ${command.source.key} is active with a different contract`
       )
     }
-    if (!source) {
-      const opened = this.openSource(identity, command.source, command.resumeAfter)
+    const retained = shared && this.retainedAfter(shared, command.resumeAfter)
+    let source: PhysicalSource
+    let created = false
+    if (shared && retained) {
+      source = shared
+    } else {
+      // The shared log cannot serve this start, so this subscription gets a source of its own.
+      const opened = this.openSource(identity, command.source, command.resumeAfter, !shared)
       if ('error' in opened) {
         await opened.released
         await this.closeIdleResources().catch(() => {
@@ -495,21 +521,24 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
       id: command.subscriptionId,
       client,
       source,
+      replay: [],
+      replayBytes: 0,
       pending: [],
       pendingBytes: 0,
       inflight: undefined,
       nextBatchId: 1,
       lastCursor: copyCursor(command.resumeAfter),
       resumeRequired: false,
+      catchUp: undefined,
     }
     client.subscriptions.set(subscription.id, subscription)
     source.subscriptions.add(subscription)
+    // A new source's log holds only what it delivered after this subscription's start.
+    this.replay(subscription, created ? source.log : retained!)
     this.postState(subscription, 'connecting')
     this.assertAttached(subscription)
-    if (!created && command.reattach) {
-      this.enqueueRetained(subscription, command.resumeAfter)
-      this.assertAttached(subscription)
-    }
+    this.flush(subscription)
+    this.assertAttached(subscription)
     this.telemetryEvent('subscription-attached')
 
     try {
@@ -521,7 +550,11 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
       await source.handle.ready
       this.assertAttached(subscription)
       if (!subscription.resumeRequired) {
-        this.postState(subscription, 'live', undefined, subscription.lastCursor)
+        subscription.catchUp =
+          subscription.replay.length +
+          subscription.pending.length +
+          (subscription.inflight?.items ?? 0)
+        this.postLiveWhenCaughtUp(subscription)
         this.flush(subscription)
         this.assertAttached(subscription)
       }
@@ -537,17 +570,47 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     }
   }
 
+  /**
+   * The shared log entries a subscription needs to continue after `resumeAfter`, or from the
+   * source's start without one. Undefined when the log no longer holds all of them.
+   */
+  private retainedAfter(
+    source: PhysicalSource,
+    resumeAfter: BrowserBrokerCursor | undefined
+  ): readonly LogEntry[] | undefined {
+    const complete = !source.logTruncated
+    if (resumeAfter === undefined) {
+      if (complete && source.openedAfter === undefined) return source.log
+      // A source without cursors has no history to reopen from, so the tab joins it live.
+      return source.cursorless ? [] : undefined
+    }
+    const index = source.log.findIndex((entry) => cursorsEqual(entry.cursor, resumeAfter))
+    if (index >= 0) return source.log.slice(index + 1)
+    return complete && cursorsEqual(source.openedAfter, resumeAfter) ? source.log : undefined
+  }
+
+  // Live waits until the tab acknowledged every item queued before the source was ready.
+  private postLiveWhenCaughtUp(subscription: HostSubscription): void {
+    if (subscription.catchUp === undefined || subscription.catchUp > 0) return
+    subscription.catchUp = undefined
+    this.postState(subscription, 'live', undefined, subscription.lastCursor)
+  }
+
   // Synchronous so the source is registered and gains its first subscription in one turn; no other
   // tab can find it half-open or tear it down before the opener attaches.
   private openSource(
     identity: BrowserBrokerIdentity,
     descriptor: BrowserBrokerSourceDescriptor,
-    resumeAfter?: BrowserBrokerCursor
+    resumeAfter: BrowserBrokerCursor | undefined,
+    shared: boolean
   ):
     | { readonly source: PhysicalSource }
     | { readonly error: unknown; readonly released: Promise<void> } {
     this.resourcesActive = true
-    const key = sourceKey(identity, descriptor)
+    // A shared key is a JSON array followed by the descriptor key, so a private key never matches one.
+    const key = shared
+      ? sourceKey(identity, descriptor)
+      : `private\u0000${(this.privateSourceNumber += 1)}\u0000${sourceKey(identity, descriptor)}`
     let handle: SessionHandle<BrowserBrokerDelivery> | undefined
     let physical: PhysicalSource | undefined
     let unsubscribe: () => void = () => undefined
@@ -571,6 +634,9 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
         handle,
         subscriptions: new Set(),
         unsubscribe: () => unsubscribe(),
+        shared,
+        openedAfter: copyCursor(resumeAfter),
+        cursorless: false,
         log: [],
         logBytes: 0,
         logTruncated: false,
@@ -579,15 +645,17 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
         closed: false,
       }
       unsubscribe = handle.subscribe(() => this.observeSource(physical!))
-      this.sources.set(key, physical)
+      if (shared) this.sources.set(key, physical)
+      else this.privateSources.add(physical)
       this.syncSource(physical)
       this.telemetryEvent('physical-source-opened')
-      this.telemetryGauge('natsail.browser.broker.sources.active', this.sources.size)
+      this.telemetryGauge('natsail.browser.broker.sources.active', this.sourceCount())
       return { source: physical }
     } catch (error) {
       if (physical) {
         physical.closed = true
         if (this.sources.get(key) === physical) this.sources.delete(key)
+        this.privateSources.delete(physical)
       }
       // Cleanup runs deferred so a throwing registry cannot replace the open failure.
       const opened = handle
@@ -643,8 +711,13 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
       this.appendDelivery(source, snapshot.value)
     }
     if (snapshot.phase === 'error') {
+      // A source that cannot continue after its cursor lets each tab rebuild from the start.
+      const state =
+        snapshot.error instanceof BrowserBrokerError && snapshot.error.code === 'resume-required'
+          ? 'resume-required'
+          : 'error'
       for (const subscription of source.subscriptions) {
-        this.postState(subscription, 'error', 'source-error', subscription.lastCursor)
+        this.postState(subscription, state, 'source-error', subscription.lastCursor)
       }
     } else if (snapshot.phase === 'closed') {
       for (const subscription of source.subscriptions) {
@@ -662,6 +735,7 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
       data: copyBytes(delivery.data),
       ...(delivery.cursor === undefined ? {} : { cursor: copyCursor(delivery.cursor) }),
     }
+    source.cursorless = entry.cursor === undefined
     source.log.push(entry)
     source.logBytes += entry.data.byteLength
     while (source.log.length > this.maxRetainedItems || source.logBytes > this.maxRetainedBytes) {
@@ -674,26 +748,14 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     this.recordQueueTelemetry()
   }
 
-  private enqueueRetained(
-    subscription: HostSubscription,
-    resumeAfter: BrowserBrokerCursor | undefined
-  ): void {
-    if (resumeAfter === undefined) {
-      if (subscription.source.logTruncated) {
-        this.requireResume(subscription)
-        return
-      }
-      for (const entry of subscription.source.log) this.enqueue(subscription, entry)
-      return
-    }
-    const index = subscription.source.log.findIndex((entry) =>
-      cursorsEqual(entry.cursor, resumeAfter)
-    )
-    if (index < 0) {
-      this.requireResume(subscription)
-      return
-    }
-    for (const entry of subscription.source.log.slice(index + 1)) this.enqueue(subscription, entry)
+  private replay(subscription: HostSubscription, entries: readonly LogEntry[]): void {
+    let bytes = 0
+    for (const entry of entries) bytes += entry.data.byteLength
+    subscription.replay = [...entries]
+    subscription.replayBytes = bytes
+    subscription.client.replayItems += entries.length
+    subscription.client.replayBytes += bytes
+    this.trackQueue(subscription.client, entries.length, bytes)
   }
 
   private enqueue(subscription: HostSubscription, entry: LogEntry): void {
@@ -702,8 +764,8 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     const bytes = entry.data.byteLength
     if (
       bytes > this.maxBatchBytes ||
-      client.queuedItems + 1 > this.maxTabQueueItems ||
-      client.queuedBytes + bytes > this.maxTabQueueBytes
+      client.queuedItems - client.replayItems + 1 > this.maxTabQueueItems ||
+      client.queuedBytes - client.replayBytes + bytes > this.maxTabQueueBytes
     ) {
       this.requireResume(subscription)
       return
@@ -723,11 +785,20 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
   }
 
   private dropQueue(subscription: HostSubscription, record = true): void {
+    const client = subscription.client
+    client.replayItems -= subscription.replay.length
+    client.replayBytes -= subscription.replayBytes
     this.trackQueue(
-      subscription.client,
-      -(subscription.pending.length + (subscription.inflight?.items ?? 0)),
-      -(subscription.pendingBytes + (subscription.inflight?.bytes ?? 0))
+      client,
+      -(
+        subscription.replay.length +
+        subscription.pending.length +
+        (subscription.inflight?.items ?? 0)
+      ),
+      -(subscription.replayBytes + subscription.pendingBytes + (subscription.inflight?.bytes ?? 0))
     )
+    subscription.replay = []
+    subscription.replayBytes = 0
     subscription.pending = []
     subscription.pendingBytes = 0
     subscription.inflight = undefined
@@ -753,6 +824,7 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
 
   private requireResume(subscription: HostSubscription): void {
     subscription.resumeRequired = true
+    subscription.catchUp = undefined
     this.dropQueue(subscription)
     this.postState(subscription, 'resume-required', 'lagged', subscription.lastCursor)
     this.telemetryEvent('tab-lagged')
@@ -762,17 +834,27 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     if (
       subscription.resumeRequired ||
       subscription.inflight !== undefined ||
-      subscription.pending.length === 0
+      subscription.replay.length + subscription.pending.length === 0
     ) {
       return
     }
     const entries: LogEntry[] = []
     let bytes = 0
-    while (entries.length < this.maxBatchItems && subscription.pending.length > 0) {
-      const next = subscription.pending[0]!
+    while (entries.length < this.maxBatchItems) {
+      const replayed = subscription.replay.length > 0
+      const next = replayed ? subscription.replay[0] : subscription.pending[0]
+      if (!next) break
       if (entries.length > 0 && bytes + next.data.byteLength > this.maxBatchBytes) break
-      subscription.pending.shift()
-      subscription.pendingBytes -= next.data.byteLength
+      if (replayed) {
+        // In flight, the entry is part of the tab queue like any other.
+        subscription.replay.shift()
+        subscription.replayBytes -= next.data.byteLength
+        subscription.client.replayItems -= 1
+        subscription.client.replayBytes -= next.data.byteLength
+      } else {
+        subscription.pending.shift()
+        subscription.pendingBytes -= next.data.byteLength
+      }
       entries.push(next)
       bytes += next.data.byteLength
     }
@@ -820,6 +902,10 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     subscription.lastCursor = copyCursor(command.cursor)
     subscription.inflight = undefined
     this.trackQueue(client, -inflight.items, -inflight.bytes)
+    if (subscription.catchUp !== undefined) {
+      subscription.catchUp -= inflight.items
+      this.postLiveWhenCaughtUp(subscription)
+    }
     this.flush(subscription)
     this.recordQueueTelemetry()
   }
@@ -858,7 +944,8 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
 
   private async scheduleTeardown(source: PhysicalSource): Promise<void> {
     if (source.closed || source.idleTimer) return
-    if (this.idleTeardownMs === 0) {
+    // No other tab can attach to a private source, so it closes with its subscription.
+    if (this.idleTeardownMs === 0 || !source.shared) {
       await this.teardownSource(source)
       return
     }
@@ -879,6 +966,7 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     if (source.idleTimer) clearTimeout(source.idleTimer)
     source.unsubscribe()
     if (this.sources.get(source.key) === source) this.sources.delete(source.key)
+    this.privateSources.delete(source)
   }
 
   private async releaseSource(source: PhysicalSource): Promise<void> {
@@ -886,9 +974,9 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     source.log = []
     source.logBytes = 0
     this.telemetryEvent('physical-source-closed')
-    this.telemetryGauge('natsail.browser.broker.sources.active', this.sources.size)
+    this.telemetryGauge('natsail.browser.broker.sources.active', this.sourceCount())
     this.cleanupCredentials(source.identityKey)
-    if (this.sources.size === 0) await this.closeIdleResources()
+    if (this.sourceCount() === 0) await this.closeIdleResources()
   }
 
   private operationContext(
@@ -916,7 +1004,7 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
       return await operation()
     } finally {
       this.activeOperations -= 1
-      if (this.activeOperations === 0 && this.sources.size === 0) {
+      if (this.activeOperations === 0 && this.sourceCount() === 0) {
         await this.closeIdleResources().catch(() => {
           this.telemetryEvent('idle-resource-close-failed')
         })
@@ -928,7 +1016,7 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
     if (
       !this.resourcesActive ||
       !this.options.closeIdleResources ||
-      this.sources.size > 0 ||
+      this.sourceCount() > 0 ||
       this.activeOperations > 0
     ) {
       return Promise.resolve()
@@ -1007,7 +1095,7 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
 
   private cleanupCredentials(key: string): void {
     const usedByClient = [...this.clients.values()].some((client) => client.credentialKey === key)
-    const usedBySource = [...this.sources.values()].some((source) => source.identityKey === key)
+    const usedBySource = this.allSources().some((source) => source.identityKey === key)
     if (usedByClient || usedBySource) return
     this.credentialStores.get(key)?.dispose()
     this.credentialStores.delete(key)
@@ -1085,6 +1173,14 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
   private recordTabTelemetry(): void {
     if (!this.telemetry.enabled) return
     this.telemetryGauge('natsail.browser.broker.tabs.active', this.tabCount())
+  }
+
+  private allSources(): PhysicalSource[] {
+    return [...this.sources.values(), ...this.privateSources]
+  }
+
+  private sourceCount(): number {
+    return this.sources.size + this.privateSources.size
   }
 
   private tabCount(): number {

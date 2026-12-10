@@ -23,7 +23,9 @@ import {
 } from '@natsail/browser-broker'
 import type { NatsailTelemetryEvent, SubscriptionLease } from '@natsail/core'
 import {
+  createResumableReducingSessionSource,
   createSessionRegistry,
+  type ResumableReducedState,
   type SessionDefinition,
   type SessionRegistry,
 } from '@natsail/session'
@@ -128,14 +130,14 @@ function credentialBuffer(revision = 1): ArrayBuffer {
 
 const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
 
+// Like a subject, a key reaches every open lease: the shared source and any private ones.
 function keyedSource(options: { readonly rejectCredentialUpdates?: boolean } = {}) {
-  const live = new Map<
-    string,
-    {
-      readonly accept: (delivery: BrowserBrokerDelivery) => Promise<void>
-      readonly fail: (error: Error) => void
-    }
-  >()
+  interface OpenLease {
+    readonly accept: (delivery: BrowserBrokerDelivery) => Promise<void>
+    readonly fail: (error: Error) => void
+  }
+  const live = new Map<string, Set<OpenLease>>()
+  const open = (key: string) => [...(live.get(key) ?? [])]
   const failingStarts = new Map<string, BrowserBrokerDelivery>()
   const deferredStarts = new Map<string, Promise<void>>()
   const heldCloses = new Map<string, Promise<void>>()
@@ -156,9 +158,17 @@ function keyedSource(options: { readonly rejectCredentialUpdates?: boolean } = {
         resolveClosed = resolve
         rejectClosed = reject
       })
-      live.set(key, { accept, fail: rejectClosed })
+      const lease: OpenLease = {
+        accept,
+        fail: (error) => {
+          live.get(key)?.delete(lease)
+          rejectClosed(error)
+        },
+      }
+      live.set(key, (live.get(key) ?? new Set()).add(lease))
       const close = async () => {
         closes += 1
+        live.get(key)?.delete(lease)
         const held = heldCloses.get(key)
         heldCloses.delete(key)
         await held
@@ -182,9 +192,12 @@ function keyedSource(options: { readonly rejectCredentialUpdates?: boolean } = {
     get closes() {
       return closes
     },
-    emit: (key: string, data: Uint8Array, activeCursor: BrowserBrokerCursor) =>
-      live.get(key)?.accept({ data, cursor: activeCursor }) ?? Promise.resolve(),
-    fail: (key: string) => live.get(key)?.fail(new Error('upstream failed')),
+    emit: async (key: string, data: Uint8Array, activeCursor: BrowserBrokerCursor) => {
+      await Promise.all(open(key).map((lease) => lease.accept({ data, cursor: activeCursor })))
+    },
+    fail: (key: string) => {
+      for (const lease of open(key)) lease.fail(new Error('upstream failed'))
+    },
     /** The next start of this source delivers one item and then fails to become ready. */
     failNextStart: (key: string, delivery: BrowserBrokerDelivery) => {
       failingStarts.set(key, delivery)
@@ -438,8 +451,11 @@ async function runQueueScenario(seed: number, coverage: QueueScenarioCoverage): 
     expect(host.inspect()).toMatchObject({
       tabCount: tabs.length,
       subscriptionCount: subscribedKeys.length,
-      physicalSourceCount: new Set(subscribedKeys).size,
     })
+    // One shared source per key, plus one private source for each subscription its log could not serve.
+    const { physicalSourceCount } = host.inspect()
+    expect(physicalSourceCount).toBeGreaterThanOrEqual(new Set(subscribedKeys).size)
+    expect(physicalSourceCount).toBeLessThanOrEqual(subscribedKeys.length)
     const counted = host.inspect()
     const recount = await drainQueues(tabs.map((model) => model.tab))
     expect({ queuedItems: counted.queuedItems, queuedBytes: counted.queuedBytes }).toEqual(recount)
@@ -654,6 +670,14 @@ function fakeWorkerPort(stats: unknown = {
       port.onmessage = (event: MessageEvent<BrowserBrokerCommand>) => {
         const command = event.data
         commands.push(command)
+        if (command.type === 'attach') {
+          port!.postMessage({
+            ...protocolEnvelope,
+            type: 'state',
+            subscriptionId: command.subscriptionId,
+            state: 'live',
+          })
+        }
         const result = command.type === 'stats' ? stats : undefined
         port!.postMessage({
           ...protocolEnvelope,
@@ -2732,7 +2756,7 @@ describe('@natsail/browser-broker', () => {
     await closeAll([client], [host], [sessions])
   })
 
-  it('requires explicit resume when reconnect history was truncated before an acknowledgement', async () => {
+  it('reopens a private source from the start when reconnect history was truncated', async () => {
     const source = controlledSource()
     const sessions = createSessionRegistry()
     const host = createHost(source, {
@@ -2756,20 +2780,34 @@ describe('@natsail/browser-broker', () => {
     const started = new Promise<void>((resolve) => {
       firstStarted = resolve
     })
-    const lease = client.createSource(descriptor)(async () => {
+    const values: string[] = []
+    const lease = client.createSource(descriptor)(async (delivery) => {
       firstStarted()
       await firstGate
+      values.push(decoder.decode(delivery.data))
     })
     await lease.ready
     await source.emit(0, 'first', cursor(1))
     await started
     await source.emit(0, 'second', cursor(2))
 
+    // Nothing was applied yet, and the log lost 'first', so the lease gets a source of its own.
     await client.reconnect()
-    await expect(lease.closed).rejects.toBeInstanceOf(BrowserBrokerResumeRequiredError)
     releaseFirst()
+    expect(source.contexts.map((context) => context.resumeAfter)).toEqual([undefined, undefined])
+    // The replaced port still holds the shared source until the worker sweeps it.
+    await expect(client.stats()).resolves.toMatchObject({
+      physicalSourceCount: 2,
+      subscriptionCount: 2,
+    })
+    await source.emit(1, 'replayed', cursor(1))
+    await vi.waitFor(() => expect(values).toEqual(['first', 'replayed']))
 
     await lease.close()
+    await expect(client.stats()).resolves.toMatchObject({
+      physicalSourceCount: 1,
+      subscriptionCount: 1,
+    })
     await closeAll([client], [host], [sessions])
   })
 
@@ -2912,5 +2950,131 @@ describe('@natsail/browser-broker', () => {
       code: 'invalid-state',
     })
     await closeAll([], [host], [sessions])
+  })
+
+  it('starts a lease after the cursor it is given and keeps no cursor between leases', async () => {
+    const source = controlledSource()
+    const sessions = createSessionRegistry()
+    const host = createHost(source, { sessions, createSource: source.factory })
+    const client = await createBrowserBrokerClient({
+      identity,
+      credentials,
+      connect: connector(host),
+      heartbeatIntervalMs: 0,
+    })
+    const brokered = client.createSource(descriptor)
+    const first = brokered(async () => undefined)
+    await first.ready
+    await source.emit(0, 'one', cursor(1))
+    await source.emit(0, 'two', cursor(2))
+    await first.close()
+    await expect(client.stats()).resolves.toMatchObject({ physicalSourceCount: 0 })
+
+    const resumed = brokered(async () => undefined, { after: cursor(2) })
+    await resumed.ready
+    // Called with only accept, a lease starts from the start. The shared source opened after a
+    // cursor cannot serve that, so the lease gets a private source.
+    const fresh = brokered(async () => undefined)
+    await fresh.ready
+    expect(source.contexts.map((context) => context.resumeAfter)).toEqual([
+      undefined,
+      cursor(2),
+      undefined,
+    ])
+    await expect(client.stats()).resolves.toMatchObject({
+      physicalSourceCount: 2,
+      subscriptionCount: 2,
+    })
+
+    await fresh.close()
+    expect(source.closes).toBe(2)
+    await expect(client.stats()).resolves.toMatchObject({
+      physicalSourceCount: 1,
+      subscriptionCount: 1,
+    })
+    await resumed.close()
+    await closeAll([client], [host], [sessions])
+  })
+
+  it('reports a resumed lease ready only after it applied the history replayed for it', async () => {
+    const source = controlledSource()
+    const sessions = createSessionRegistry()
+    const host = createHost(source, { sessions, createSource: source.factory, maxBatchItems: 1 })
+    const client = await createBrowserBrokerClient({
+      identity,
+      credentials,
+      connect: connector(host),
+      heartbeatIntervalMs: 0,
+    })
+    const brokered = client.createSource(descriptor)
+    const keeper = brokered(async () => undefined)
+    await keeper.ready
+    await source.emit(0, 'one', cursor(1))
+    await source.emit(0, 'two', cursor(2))
+    await source.emit(0, 'three', cursor(3))
+
+    const applied: string[] = []
+    const resumed = brokered(
+      async (delivery) => {
+        await settle()
+        applied.push(decoder.decode(delivery.data))
+      },
+      { after: cursor(1) }
+    )
+    await expect(resumed.ready.then(() => [...applied])).resolves.toEqual(['two', 'three'])
+    expect(source.opens).toBe(1)
+
+    await Promise.all([keeper.close(), resumed.close()])
+    await closeAll([client], [host], [sessions])
+  })
+
+  it('rebuilds a reducer from the start once when its source cannot resume after the cursor', async () => {
+    const contexts: BrowserBrokerSourceContext[] = []
+    const accepts: Array<(delivery: BrowserBrokerDelivery) => Promise<void>> = []
+    const sessions = createSessionRegistry()
+    const host = createBrowserBrokerWorker({
+      sessions,
+      sweepIntervalMs: 0,
+      createSource: (context) => {
+        contexts.push(context)
+        return (accept) => {
+          accepts.push(accept)
+          return {
+            ready: context.resumeAfter
+              ? Promise.reject(new BrowserBrokerResumeRequiredError(context.resumeAfter))
+              : Promise.resolve(),
+            closed: new Promise<void>(() => undefined),
+            close: async () => undefined,
+          }
+        }
+      },
+    })
+    const client = await createBrowserBrokerClient({
+      identity,
+      credentials,
+      connect: connector(host),
+      heartbeatIntervalMs: 0,
+    })
+    const chat = createResumableReducingSessionSource(client.createSource(descriptor), {
+      initial: () => [] as string[],
+      reduce: (state, delivery) => [...state, decoder.decode(delivery.data)],
+      cursor: (delivery) => delivery.cursor,
+      cursorLost: (error) => error instanceof BrowserBrokerResumeRequiredError,
+    })
+    const published: Array<ResumableReducedState<string[], BrowserBrokerCursor>> = []
+    const lease = chat(async (value) => void published.push(value), {
+      state: ['one', 'two'],
+      cursor: cursor(2),
+    })
+
+    await lease.ready
+    await accepts.at(-1)!({ data: encoder.encode('rebuilt'), cursor: cursor(1) })
+    await vi.waitFor(() =>
+      expect(published.at(-1)).toEqual({ phase: 'live', data: ['rebuilt'], cursor: cursor(1) })
+    )
+    expect(contexts.map((context) => context.resumeAfter)).toEqual([cursor(2), undefined])
+
+    await lease.close()
+    await closeAll([client], [host], [sessions])
   })
 })
