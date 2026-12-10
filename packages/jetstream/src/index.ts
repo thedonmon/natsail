@@ -82,6 +82,7 @@ export {
 
 export {
   BrokeredJetStreamError,
+  BrokeredJetStreamRefusedError,
   type BrokeredJetStreamConsumer,
   type BrokeredJetStreamErrorCode,
   type BrokeredJetStreamOpenRequest,

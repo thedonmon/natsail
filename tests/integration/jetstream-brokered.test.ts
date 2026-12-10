@@ -9,6 +9,7 @@ import {
 } from '@natsail/core'
 import {
   BrokeredJetStreamError,
+  BrokeredJetStreamRefusedError,
   createBrokeredJetStreamSessionSource,
   createReducingJetStreamSessionSource,
   defineReducingJetStreamSession,
@@ -33,7 +34,9 @@ const HEARTBEAT_MS = 500
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const json = natsCodecs.json<number>()
 
-type OpenReply = BrokeredJetStreamConsumer | { error: string; retentionGap?: true }
+type OpenReply =
+  | BrokeredJetStreamConsumer
+  | { error: string; retentionGap?: true; refused?: true }
 
 describe('brokered JetStream push consumers', () => {
   const cleanups: Array<() => Promise<void>> = []
@@ -78,6 +81,10 @@ describe('brokered JetStream push consumers', () => {
       keepClosed: false,
       /** Name the stream and consumer in each open reply. */
       named: false,
+      /** Open at `afterSequence` itself rather than the message after it. */
+      openAtCursor: false,
+      /** Refuse every open for good with this reason. */
+      refuse: undefined as string | undefined,
       /** Serve another stream than the fixture's from the next open. */
       stream: undefined as string | undefined,
     }
@@ -91,6 +98,10 @@ describe('brokered JetStream push consumers', () => {
     async function open(message: Msg) {
       const { afterSequence } = message.json<{ afterSequence?: number }>()
       broker.opens.push(afterSequence)
+      if (broker.refuse !== undefined) {
+        reply(message, { error: broker.refuse, refused: true })
+        return
+      }
       if (broker.rejections > 0) {
         broker.rejections -= 1
         reply(message, { error: 'broker unavailable' })
@@ -112,7 +123,10 @@ describe('brokered JetStream push consumers', () => {
         idle_heartbeat: (broker.heartbeats.shift() ?? heartbeatMs) * 1_000_000,
         ...(afterSequence === undefined
           ? { deliver_policy: DeliverPolicy.All }
-          : { deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: afterSequence + 1 }),
+          : {
+              deliver_policy: DeliverPolicy.StartSequence,
+              opt_start_seq: broker.openAtCursor ? afterSequence : afterSequence + 1,
+            }),
       })
       broker.consumers.set(deliverSubject, info.name)
       consumerStreams.set(deliverSubject, served)
@@ -147,6 +161,7 @@ describe('brokered JetStream push consumers', () => {
           signal,
         })
         if ('error' in response) {
+          if (response.refused) throw new BrokeredJetStreamRefusedError(response.error)
           throw response.retentionGap
             ? new JetStreamResumeError('retention-gap', response.error)
             : new Error(response.error)
@@ -573,6 +588,30 @@ describe('brokered JetStream push consumers', () => {
     const exhausted = deliveries(setup, { recovery: { delayMs: 0, maxAttempts: 2 } })
     await expect(exhausted.lease.closed).rejects.toMatchObject({ code: 'open-failed' })
     expect(setup.broker.opens).toHaveLength(4)
+  })
+
+  it('drops the message at the cursor when the broker opens at the cursor itself', async () => {
+    const setup = await fixture('brokered-open-at-cursor')
+    await setup.publish(1, 2, 3, 4)
+    setup.broker.openAtCursor = true
+    const { lease, received } = deliveries(setup, {}, { after: 2 })
+
+    await lease.caughtUp
+    expect(received.map(({ cursor }) => cursor.sequence)).toEqual([3, 4])
+  })
+
+  it('ends the lease without a retry when the broker refuses for good', async () => {
+    const setup = await fixture('brokered-refused')
+    await setup.publish(1)
+    setup.broker.refuse = 'forbidden'
+    // Unlimited attempts: only the refusal itself can stop the retries.
+    const { lease, values } = deliveries(setup, { recovery: { delayMs: 0 } })
+
+    await expect(lease.closed).rejects.toBeInstanceOf(BrokeredJetStreamRefusedError)
+    await expect(lease.closed).rejects.toMatchObject({ reason: 'forbidden' })
+    expect(lease.inspect().restarts).toBe(0)
+    expect(setup.broker.opens).toEqual([undefined])
+    expect(values()).toEqual([])
   })
 
   it('reopens after the cursor when the connection reconnects', async () => {

@@ -8,7 +8,7 @@
 
   The worker serves a lease from the shared physical source when its retained log holds everything after the lease's cursor, or everything from the start. Otherwise it opens a private physical source for that lease, passing the cursor to `createSource` as `resumeAfter`, and closes it when the lease detaches. A truncated log no longer sends `resume-required`. The worker sends it when a source fails with `BrowserBrokerResumeRequiredError`, and the lease then fails with that error class.
 
-  A lease becomes ready only after the tab applied every batch the worker queued before the source was ready, so a resumed value never shows as live before its catch-up. A lease that joins an existing source from the start now receives the retained log first instead of only later deliveries.
+  A lease becomes ready only after the tab applied every batch the worker queued before the source was ready, so a resumed value never shows as live before its catch-up. A lease that joins an existing source with cursors from the start now receives the retained log first instead of only later deliveries. A source without cursors, such as a Core subscription, is joined live.
 
 ### Patch Changes
 

@@ -41,8 +41,10 @@ import {
   type JetStreamResumeErrorCode,
   type JetStreamResumeErrorDetails,
 } from './resume-error.js'
+import { applicationDeliveryFailures, terminalRecoveryError } from './terminal-errors.js'
 
 export { JetStreamResumeError, type JetStreamResumeErrorCode, type JetStreamResumeErrorDetails }
+export { terminalRecoveryError }
 import {
   defineSession,
   type ResumableSubscriptionLease,
@@ -609,8 +611,6 @@ function consumerDiagnostic(
   }
 }
 
-const applicationDeliveryFailures = new WeakSet<object>()
-
 function markApplicationDeliveryFailure(error: unknown): never {
   if ((typeof error === 'object' && error !== null) || typeof error === 'function') {
     applicationDeliveryFailures.add(error as object)
@@ -619,12 +619,6 @@ function markApplicationDeliveryFailure(error: unknown): never {
   const wrapped = new Error(`JetStream delivery handler failed: ${String(error)}`)
   applicationDeliveryFailures.add(wrapped)
   throw wrapped
-}
-
-/** @internal Makes package recovery stop on `error` instead of retrying it. */
-export function terminalRecoveryError<E extends object>(error: E): E {
-  applicationDeliveryFailures.add(error)
-  return error
 }
 
 function combineOperationFailures(primary: unknown, cleanup: unknown): unknown {
