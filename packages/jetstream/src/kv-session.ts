@@ -12,6 +12,7 @@ import { defineSession, type SessionDefinition } from '@natsail/session'
 import {
   JetStreamResumeError,
   openBatchReducingSession,
+  isStreamNotFoundError,
   reducingBatchContractSuffix,
   reducingBatchPolicy,
   sessionContract,
@@ -29,7 +30,6 @@ import {
 
 const VALID_BUCKET_RE = /^[-\w]+$/
 const VALID_SEARCH_KEY_RE = /^[-/=.>*\w]+$/
-const STREAM_NOT_FOUND_CODE = 10_059
 
 type KvChange<T> =
   | { readonly kind: 'put'; readonly key: string; readonly value: T; readonly bytes: number }
@@ -179,22 +179,6 @@ function validateCodec<T>(codec: NatsPayloadCodec<T>): void {
   ) {
     throw new TypeError('JetStream KV session requires a valid NatsPayloadCodec')
   }
-}
-
-function isStreamNotFoundError(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null) return false
-  const candidate = error as {
-    name?: unknown
-    code?: unknown
-    api_error?: { err_code?: unknown }
-    apiError?: () => { err_code?: unknown }
-  }
-  return (
-    candidate.name === 'StreamNotFoundError' ||
-    candidate.code === STREAM_NOT_FOUND_CODE ||
-    candidate.api_error?.err_code === STREAM_NOT_FOUND_CODE ||
-    candidate.apiError?.().err_code === STREAM_NOT_FOUND_CODE
-  )
 }
 
 function mapKvStreamError(bucket: string, error: unknown): unknown {
