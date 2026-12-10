@@ -1,6 +1,6 @@
 {
   "name": "@natsail/browser-broker",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "SharedWorker source sharing, bounded tab delivery, and resume signaling for NATSail browser applications.",
   "keywords": [
     "nats",

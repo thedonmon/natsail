@@ -1,5 +1,15 @@
 # @natsail/effect
 
+## 0.8.1
+
+### Patch Changes
+
+- Updated dependencies [4c474df]
+- Updated dependencies [67c5e36]
+- Updated dependencies [6e13776]
+  - @natsail/jetstream@0.10.0
+  - @natsail/session@0.7.0
+
 ## 0.8.0
 
 ### Minor Changes
