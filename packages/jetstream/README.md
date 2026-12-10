@@ -267,6 +267,98 @@ function jumpToLatest() {
 - **Scan bound:** the call uses direct get, so it creates no consumer, and the stream must set `allow_direct`. Direct get reads forward only, so the call reads the `limit` sequences below `before`, then twice as many below those, and so on. It stops when it has `limit` messages, reaches the stream's first sequence, or has examined `scanLimit` sequences (10,000 by default). It never receives more than `scanLimit` messages. `exhausted` is true when the stream holds no older matching message, including when the stream is empty.
 - **Errors:** `limit`, `before`, `window`, and `scanLimit` must be positive integers. A missing stream rejects with `JetStreamDirectGetError` and `code: 'stream-not-found'`, and a stream without `allow_direct` with `code: 'direct-get-disabled'`; a `'tail'` session fails the same way and recovery does not retry it. Aborting `signal` or closing the runtime rejects with `NatsRuntimeRequestAbortedError`. A codec failure rejects with `JetStreamDecodeError`. Direct get can read from any replica, so a page can miss a message published a moment earlier.
 
+## Server-brokered views
+
+Some deployments give browser users no `$JS.API` permissions. A trusted server, the broker, creates a push consumer for the user and delivers it to a subject only that user can read. Pass a `transport` instead of `stream`, `filter`, and `start`, and the reducing session reads that consumer with a Core subscription:
+
+```ts
+import { natsCodecs } from '@natsail/core'
+import {
+  defineReducingJetStreamSession,
+  type BrokeredJetStreamConsumer,
+  type BrokeredJetStreamTransport,
+} from '@natsail/jetstream'
+
+const transport: BrokeredJetStreamTransport = {
+  heartbeatMs: 5_000,
+  open: ({ afterSequence, signal }) =>
+    runtime.request({
+      subject: `views.open.${user}`,
+      data: JSON.stringify({ view: 'orders', afterSequence }),
+      codec: natsCodecs.json<BrokeredJetStreamConsumer>(),
+      signal,
+    }),
+  close: async ({ deliverSubject }) => {
+    await runtime.request({
+      subject: `views.close.${user}`,
+      data: JSON.stringify({ deliverSubject }),
+      codec: natsCodecs.json<unknown>(),
+    })
+  },
+}
+
+const orders = defineReducingJetStreamSession(
+  runtime,
+  'view:orders',
+  { transport, codec: natsCodecs.json<OrderEvent>(), recovery: { delayMs: 500 } },
+  { scope: 'orders-view:v1', initial: () => emptyOrders, reduce: applyOrderEvent }
+)
+```
+
+The broker answers `open` with the deliver subject and the consumer's pending count, and deletes the consumer on `close`:
+
+```ts
+import { AckPolicy, DeliverPolicy, jetstreamManager } from '@nats-io/jetstream'
+
+const jsm = await jetstreamManager(serverConnection)
+const consumers = new Map<string, string>() // deliver subject -> consumer name
+
+serverConnection.subscribe('views.open.*', {
+  callback: async (_error, request) => {
+    const user = request.subject.split('.')[2]
+    const { afterSequence } = request.json<{ afterSequence?: number }>()
+    const deliverSubject = `views.deliver.${user}.${crypto.randomUUID()}`
+    const consumer = await jsm.consumers.add('VIEWS', {
+      filter_subject: `views.events.${user}`,
+      deliver_subject: deliverSubject,
+      ack_policy: AckPolicy.None,
+      flow_control: true,
+      idle_heartbeat: 5_000_000_000, // nanoseconds; matches heartbeatMs
+      inactive_threshold: 60_000_000_000,
+      ...(afterSequence === undefined
+        ? { deliver_policy: DeliverPolicy.All }
+        : { deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: afterSequence + 1 }),
+    })
+    consumers.set(deliverSubject, consumer.name)
+    request.respond(JSON.stringify({ deliverSubject, pending: consumer.num_pending }))
+  },
+})
+// views.close.* checks that the deliver subject belongs to the user, then deletes its consumer.
+```
+
+The user needs to publish to `views.open.<user>`, `views.close.<user>`, and `$JS.FC.>` (flow control replies), and to subscribe to `views.deliver.<user>.>` and its request inboxes.
+
+- **Catch-up:** the session reports `replaying` until it has received the `pending` messages the broker reported, publishes one snapshot at catch-up, and then reduces live batches, the same as an ordered reducing session. Each delivery carries its stream `cursor`; brokered cursors have no `epoch`.
+- **Recovery:** a gap in the consumer's delivery sequence, a consumer that replaces the one being read, two missed heartbeats, a connection that reconnects, or a failed `open` ends the attempt. The session calls `close` for the old deliver subject and `open` again with `afterSequence` set to the last applied sequence, following `recovery`. The attempt's error is a `BrokeredJetStreamError` whose `code` is `delivery-gap`, `heartbeats-missed`, `reconnected`, `consumer-status`, `subscription-closed`, or `open-failed` (with the rejection as `cause`).
+- **Broker contract:** create a new consumer on every `open`, with `AckPolicy.None`, flow control, and an idle heartbeat of `heartbeatMs` (5,000 by default). A redelivered message means the consumer acknowledges, and stops the session with a `TypeError`. A deliver subject can be reused across opens: a late delivery from a consumer the session already closed is ignored. Delete the old consumer on `close`, because its heartbeats on a reused subject cannot be told apart.
+- **Flow control:** NATSail answers a flow control request once it has read every earlier delivery, so the server sends no faster than the session applies. It answers a stalled heartbeat at once, as nats.js does.
+- **Shutdown:** closing the lease or aborting `signal` calls `close`. Once `runtime.close()` starts, the runtime refuses new requests, so `close` cannot reach the broker; set `inactive_threshold` so the server removes a consumer nobody reads.
+- **Failures:** a decode error is terminal, as for ordered consumers. An `open` reply without a concrete `deliverSubject` or a non-negative integer `pending` is a terminal `TypeError`.
+
+For a delivery-level source that starts after a cursor the application saved, use `createBrokeredJetStreamSessionSource()`. `'start'` opens the broker without `afterSequence`:
+
+```ts
+const source = createBrokeredJetStreamSessionSource(runtime, {
+  transport,
+  codec: natsCodecs.json<OrderEvent>(),
+  recovery: { delayMs: 500 },
+})
+const lease = source(
+  async ({ value, cursor }) => applyAndSave(value, cursor.sequence),
+  savedSequence === undefined ? 'start' : { after: savedSequence }
+)
+```
+
 ## Watching a KV bucket
 
 A KV bucket is a stream named `KV_<bucket>` with subjects `$KV.<bucket>.<key>`. Use `defineKvSession()` (or `createKvSessionSource()`) to watch a bucket as one shared `ReadonlyMap<string, T>` without adding `@nats-io/kv` to your bundle:
