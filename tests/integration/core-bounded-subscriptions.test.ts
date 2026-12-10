@@ -1,3 +1,6 @@
+import { setFlagsFromString } from 'node:v8'
+import { runInNewContext } from 'node:vm'
+
 import { afterEach, describe, expect, it } from 'vitest'
 
 import {
@@ -12,6 +15,10 @@ import {
 } from '@natsail/core'
 
 import { connectToTestNats, uniqueSubject } from './helpers.js'
+
+// Exposes V8's collector to this test file without changing how vitest starts Node.
+setFlagsFromString('--expose-gc')
+const collectGarbage = runInNewContext('gc') as () => void
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void
@@ -337,6 +344,57 @@ describe('Core NATS bounded subscriptions', () => {
         (event) => event.type === 'diagnostic' && event.code === 'core-subscription-overflow'
       )
     ).toHaveLength(2)
+  })
+
+  it('releases consumed messages instead of keeping them in the queue', async () => {
+    const connection = await connectToTestNats()
+    const runtime = createNatsRuntime({ connect: async () => connection })
+    closeAfterTest.push(() => runtime.close())
+
+    const subject = uniqueSubject('core.bounded.release-consumed')
+    const firstStarted = deferred()
+    const releaseFirst = deferred()
+    const thirdStarted = deferred()
+    const releaseThird = deferred()
+    let consumed: WeakRef<object> | undefined
+
+    const lease = runtime.subscribe(
+      { subject, codec: natsCodecs.text, maxPending: 100, overflow: 'close' },
+      async (value, message) => {
+        if (value === 'm1') {
+          firstStarted.resolve()
+          await releaseFirst.promise
+        } else if (value === 'm2') {
+          consumed = new WeakRef(message)
+        } else if (value === 'm3') {
+          thirdStarted.resolve()
+          await releaseThird.promise
+        }
+      }
+    )
+    await lease.ready
+    await connection.flush()
+
+    await runtime.publish(subject, 'm1')
+    await firstStarted.promise
+    for (let index = 2; index <= 10; index += 1) await runtime.publish(subject, `m${index}`)
+    await connection.flush()
+    await expect.poll(() => lease.inspect().pending).toBe(9)
+
+    // m2 is handled and m3 blocks, so seven unread messages sit behind the consumed m2.
+    releaseFirst.resolve()
+    await thirdStarted.promise
+    expect(lease.inspect().pending).toBe(7)
+    try {
+      for (let round = 0; round < 5; round += 1) {
+        await new Promise((resolve) => setImmediate(resolve))
+        collectGarbage()
+      }
+      expect(consumed?.deref()).toBeUndefined()
+    } finally {
+      releaseThird.resolve()
+      await lease.close()
+    }
   })
 
   it('allocates the queue lazily and keeps order while it grows and compacts', async () => {
