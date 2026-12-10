@@ -2129,11 +2129,14 @@ function validateProcessorOptions<T>(options: JetStreamProcessorOptions<T>): voi
 }
 
 function validateStart(start: JetStreamStart): void {
+  if (start === 'all' || start === 'new') return
+  if (typeof start !== 'object' || start === null) {
+    throw new TypeError('JetStream start must be all, new, or an after sequence')
+  }
   if (
-    typeof start === 'object' &&
-    (!Number.isSafeInteger(start.after) ||
-      start.after < 0 ||
-      start.after === Number.MAX_SAFE_INTEGER)
+    !Number.isSafeInteger(start.after) ||
+    start.after < 0 ||
+    start.after === Number.MAX_SAFE_INTEGER
   ) {
     throw new RangeError(
       'JetStream start.after must be a non-negative safe integer with room for the next sequence'
@@ -2498,7 +2501,10 @@ export function createReducingJetStreamSessionSource<Value, State>(
       await pending
       hydrated = true
       replayDelivered = result.delivered
-      cursor = result.cursor ?? cursor
+      // A live batch can commit while catch-up waits on the replaying snapshot.
+      if (result.cursor && (!cursor || result.cursor.sequence > cursor.sequence)) {
+        cursor = result.cursor
+      }
       await publish('live')
       return result
     })
