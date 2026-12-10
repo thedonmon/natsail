@@ -917,6 +917,50 @@ describe('Core NATS request and requestMany', () => {
       sub.unsubscribe()
     })
 
+    it.each(['abort', 'return'] as const)(
+      'delivers no value when a synchronous decode calls %s re-entrantly',
+      async (kind) => {
+        const { connection, peer, runtime } = await setupRuntimeAndPeer()
+        const subject = uniqueSubject(`core.request-many.reentrant-${kind}`)
+        const sub = peer.subscribe(subject, {
+          callback: (err, message) => {
+            if (!err) message.respond('a')
+          },
+        })
+        await peer.flush()
+
+        const controller = new AbortController()
+        const untilCalls: string[] = []
+        let iterator!: AsyncIterator<string>
+        iterator = requestMany(runtime, {
+          subject,
+          maxResponses: 5,
+          timeoutMs: 2_000,
+          signal: controller.signal,
+          decode: (message) => {
+            if (kind === 'abort') controller.abort()
+            else void iterator.return!()
+            return natsCodecs.text.decode(message.data)
+          },
+          until: (value) => {
+            untilCalls.push(value)
+            return false
+          },
+        })[Symbol.asyncIterator]()
+
+        const result = iterator.next()
+        if (kind === 'abort') {
+          await expect(result).rejects.toBeInstanceOf(NatsRuntimeRequestAbortedError)
+        } else {
+          await expect(result).resolves.toEqual({ done: true, value: undefined })
+        }
+        expect(untilCalls).toEqual([])
+        expect(runtime.inspect().activeResources).toBe(0)
+        expect(muxReqCount(connection)).toBe(0)
+        sub.unsubscribe()
+      }
+    )
+
     it('rejects a second iteration of the same iterable without sending another request', async () => {
       const { peer, runtime } = await setupRuntimeAndPeer()
       const subject = uniqueSubject('core.request-many.reuse')
