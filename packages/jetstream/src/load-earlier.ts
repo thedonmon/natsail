@@ -1,4 +1,4 @@
-import { jetstreamManager, type StoredMsg } from '@nats-io/jetstream'
+import { jetstreamManager, JetStreamError, type StoredMsg } from '@nats-io/jetstream'
 
 import {
   NATS_RUNTIME_ADAPTER,
@@ -7,13 +7,16 @@ import {
   type NatsRuntime,
 } from '@natsail/core'
 
-import { JetStreamDecodeError } from './ordered-session.js'
+import {
+  isStreamNotFoundError,
+  JetStreamDecodeError,
+  terminalRecoveryError,
+} from './ordered-session.js'
 
 /** Default for {@link LoadEarlierJetStreamMessagesOptions.scanLimit}. */
 const DEFAULT_SCAN_LIMIT = 10_000
 /** Largest direct get batch one request asks for. */
 const MAX_REQUEST_BATCH = 1_024
-const MESSAGE_NOT_FOUND = 404
 
 /** One stream message, as kept by a message window or returned in a page of earlier messages. */
 export interface JetStreamMessage<T> {
@@ -21,6 +24,27 @@ export interface JetStreamMessage<T> {
   readonly subject: string
   /** Stream sequence. */
   readonly sequence: number
+}
+
+export type JetStreamDirectGetErrorCode = 'direct-get-disabled' | 'stream-not-found'
+
+/** Error raised when a direct get read cannot run against its stream. */
+export class JetStreamDirectGetError extends Error {
+  readonly name = 'JetStreamDirectGetError'
+
+  constructor(
+    readonly code: JetStreamDirectGetErrorCode,
+    readonly stream: string,
+    cause?: unknown
+  ) {
+    super(
+      code === 'stream-not-found'
+        ? `JetStream stream ${stream} was not found`
+        : `JetStream stream ${stream} does not allow direct get; set allow_direct to read earlier messages`,
+      cause === undefined ? undefined : { cause }
+    )
+    terminalRecoveryError(this)
+  }
 }
 
 export interface LoadEarlierJetStreamMessagesOptions<T> {
@@ -50,55 +74,45 @@ export interface JetStreamMessagePage<T> {
   readonly exhausted: boolean
 }
 
-function validate<T>(options: LoadEarlierJetStreamMessagesOptions<T>): number {
-  if (options === null || typeof options !== 'object') {
-    throw new TypeError('loadEarlierJetStreamMessages options must be an object')
+/** @internal */
+export function validateScanLimit(scanLimit: number | undefined): number {
+  const value = scanLimit ?? DEFAULT_SCAN_LIMIT
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new RangeError('JetStream scanLimit must be a positive integer')
   }
-  if (typeof options.stream !== 'string' || options.stream.length === 0) {
-    throw new TypeError('loadEarlierJetStreamMessages stream must be a non-empty string')
-  }
-  if (typeof options.filter !== 'string' || options.filter.length === 0) {
-    throw new TypeError('loadEarlierJetStreamMessages filter must be a non-empty string')
-  }
-  if (!Number.isSafeInteger(options.before) || options.before < 1) {
-    throw new RangeError('loadEarlierJetStreamMessages before must be a positive integer')
-  }
-  if (!Number.isSafeInteger(options.limit) || options.limit < 1) {
-    throw new RangeError('loadEarlierJetStreamMessages limit must be a positive integer')
-  }
-  const scanLimit = options.scanLimit ?? DEFAULT_SCAN_LIMIT
-  if (!Number.isSafeInteger(scanLimit) || scanLimit < 1) {
-    throw new RangeError('loadEarlierJetStreamMessages scanLimit must be a positive integer')
-  }
-  if (
-    options.codec === null ||
-    typeof options.codec !== 'object' ||
-    typeof options.codec.decode !== 'function'
-  ) {
-    throw new TypeError('loadEarlierJetStreamMessages requires a NatsPayloadCodec')
-  }
-  return scanLimit
+  return value
+}
+
+function isMessageNotFound(error: unknown): boolean {
+  return (
+    error instanceof JetStreamError &&
+    error.name === 'JetStreamStatusError' &&
+    (error as JetStreamError & { code?: unknown }).code === 404
+  )
+}
+
+/** @internal */
+export interface EarlierMessagesRead<T> {
+  readonly page: JetStreamMessagePage<T>
+  /** The stream's last sequence, read before the scan. */
+  readonly lastSequence: number
+  /** The stream's `created` time. */
+  readonly epoch: string
 }
 
 /**
- * Reads one page of the newest messages matching `filter` with a stream sequence below
- * `before`, oldest first. It uses direct get, so it creates no consumer, and the page never
- * enters a live session's state.
- *
- * Direct get reads forward only. The call reads forward over the `limit` sequences below
- * `before`, then over twice as many below those, and so on, until it has `limit` messages,
- * reaches the stream's first sequence, or has examined `scanLimit` sequences. When it stops at
- * the scan limit, the page can hold fewer than `limit` messages, or none, with `exhausted`
- * false; pass its `before` to continue the scan.
- *
- * Aborting `signal` or closing the runtime rejects with `NatsRuntimeRequestAbortedError`.
+ * @internal Reads the newest messages below `before`, or below the stream's last sequence plus
+ * one when `before` is undefined. Options must already be valid.
  */
-export async function loadEarlierJetStreamMessages<T>(
+export async function readEarlierMessages<T>(
   runtime: NatsRuntime,
-  options: LoadEarlierJetStreamMessagesOptions<T>
-): Promise<JetStreamMessagePage<T>> {
-  const scanLimit = validate(options)
-  const { stream, filter, limit, signal } = options
+  options: Omit<LoadEarlierJetStreamMessagesOptions<T>, 'before' | 'scanLimit'> & {
+    readonly before: number | undefined
+    readonly scanLimit: number
+  }
+): Promise<EarlierMessagesRead<T>> {
+  const { stream, filter, limit, scanLimit, signal } = options
+  if (signal?.aborted) throw new NatsRuntimeRequestAbortedError()
 
   const cancellation = new AbortController()
   let finished!: () => void
@@ -111,14 +125,14 @@ export async function loadEarlierJetStreamMessages<T>(
       return closed
     },
   }))
+  signal?.addEventListener('abort', cancel, { once: true })
   if (signal?.aborted) cancel()
-  else signal?.addEventListener('abort', cancel, { once: true })
 
-  /** Settles with `promise`, or rejects as soon as the call is cancelled. */
-  const untilCancelled = <V>(promise: Promise<V>): Promise<V> => {
-    void promise.catch(() => undefined)
+  /** Starts `operation` unless cancelled, and rejects as soon as the call is cancelled. */
+  const untilCancelled = <V>(operation: () => Promise<V>): Promise<V> => {
     const aborted = cancellation.signal
     if (aborted.aborted) return Promise.reject(aborted.reason)
+    const promise = operation()
     return new Promise<V>((resolve, reject) => {
       const onAbort = () => reject(aborted.reason)
       aborted.addEventListener('abort', onAbort, { once: true })
@@ -127,14 +141,14 @@ export async function loadEarlierJetStreamMessages<T>(
   }
 
   try {
-    const connection = await untilCancelled(runtime.connection())
-    const manager = await untilCancelled(jetstreamManager(connection, { checkAPI: false }))
-    const info = await untilCancelled(manager.streams.info(stream))
-    if (!info.config.allow_direct) {
-      throw new TypeError(
-        `JetStream stream ${stream} does not allow direct get; set allow_direct to load earlier messages`
-      )
-    }
+    const connection = await untilCancelled(() => runtime.connection())
+    const manager = await untilCancelled(() => jetstreamManager(connection, { checkAPI: false }))
+    const info = await untilCancelled(() => manager.streams.info(stream)).catch((error) => {
+      throw isStreamNotFoundError(error)
+        ? new JetStreamDirectGetError('stream-not-found', stream, error)
+        : error
+    })
+    if (!info.config.allow_direct) throw new JetStreamDirectGetError('direct-get-disabled', stream)
 
     /** Matching messages in `[from, to)`, ascending. */
     const readRange = async (from: number, to: number): Promise<StoredMsg[]> => {
@@ -142,29 +156,43 @@ export async function loadEarlierJetStreamMessages<T>(
       let next = from
       while (next < to) {
         const batch = Math.min(to - next, MAX_REQUEST_BATCH)
-        const messages = await untilCancelled(
-          manager.direct.getBatch(stream, { seq: next, next_by_subj: filter, batch })
-        )
+        const messages = await untilCancelled(() => {
+          const opening = manager.direct.getBatch(stream, {
+            seq: next,
+            next_by_subj: filter,
+            batch,
+          })
+          // A cancel while the request opens stops the iterator it resolves to.
+          opening.then(
+            (iterator) => {
+              if (cancellation.signal.aborted) iterator.stop()
+            },
+            () => undefined
+          )
+          return opening
+        })
         const stop = () => messages.stop()
         cancellation.signal.addEventListener('abort', stop, { once: true })
         let received = 0
         let passedRange = false
         try {
+          if (cancellation.signal.aborted) stop()
           for await (const message of messages) {
             received += 1
             // The server ignores an upper bound on batch reads, so drop the overshoot.
             if (message.seq >= to) {
               passedRange = true
-              messages.stop()
               break
             }
             found.push(message)
           }
         } catch (error) {
           // No matching message at or after `next`.
-          if ((error as { code?: unknown }).code !== MESSAGE_NOT_FOUND) throw error
+          if (!isMessageNotFound(error)) throw error
         } finally {
           cancellation.signal.removeEventListener('abort', stop)
+          // Releases the request's inbox even when the batch ended early.
+          messages.stop()
         }
         if (cancellation.signal.aborted) throw cancellation.signal.reason
         // A short batch means the stream has no more matches.
@@ -174,15 +202,17 @@ export async function loadEarlierJetStreamMessages<T>(
       return found
     }
 
-    const firstSeq = info.state.first_seq
-    let upper = Math.min(options.before, info.state.last_seq + 1)
+    const lastSequence = info.state.last_seq
+    let upper = Math.min(options.before ?? lastSequence + 1, lastSequence + 1)
+    // An empty stream can report first_seq 0; it has nothing below any cursor.
+    const lowest = info.state.messages === 0 ? upper : Math.max(info.state.first_seq, 1)
     // Ranges are read newest first; each holds its messages in ascending order.
     const ranges: StoredMsg[][] = []
     let total = 0
     let remaining = scanLimit
     let span = Math.min(limit, scanLimit)
-    while (info.state.messages > 0 && upper > firstSeq && remaining > 0) {
-      const lower = Math.max(firstSeq, upper - span)
+    while (upper > lowest && remaining > 0) {
+      const lower = Math.max(lowest, upper - span)
       const range = await readRange(lower, upper)
       remaining -= upper - lower
       upper = lower
@@ -198,18 +228,67 @@ export async function loadEarlierJetStreamMessages<T>(
       try {
         value = options.codec.decode(message.data)
       } catch (error) {
-        throw new JetStreamDecodeError(message.subject, { stream, sequence: message.seq }, error)
+        throw terminalRecoveryError(
+          new JetStreamDecodeError(message.subject, { stream, sequence: message.seq }, error)
+        )
       }
       return { value, subject: message.subject, sequence: message.seq }
     })
-    const exhausted = upper <= firstSeq && total <= limit
     return {
-      messages,
-      before: total >= limit ? messages[0]!.sequence : upper,
-      exhausted,
+      page: {
+        messages,
+        before: total >= limit ? messages[0]!.sequence : upper,
+        exhausted: upper <= lowest && total <= limit,
+      },
+      lastSequence,
+      epoch: info.created,
     }
   } finally {
     signal?.removeEventListener('abort', cancel)
     finished()
   }
+}
+
+/**
+ * Reads one page of the newest messages matching `filter` with a stream sequence below
+ * `before`, oldest first. It uses direct get, so it creates no consumer, and the page never
+ * enters a live session's state.
+ *
+ * Direct get reads forward only. The call reads forward over the `limit` sequences below
+ * `before`, then over twice as many below those, and so on, until it has `limit` messages,
+ * reaches the stream's first sequence, or has examined `scanLimit` sequences. When it stops at
+ * the scan limit, the page can hold fewer than `limit` messages, or none, with `exhausted`
+ * false; pass its `before` to continue the scan.
+ *
+ * A missing stream, or one without `allow_direct`, rejects with `JetStreamDirectGetError`.
+ * Aborting `signal` or closing the runtime rejects with `NatsRuntimeRequestAbortedError`.
+ */
+export async function loadEarlierJetStreamMessages<T>(
+  runtime: NatsRuntime,
+  options: LoadEarlierJetStreamMessagesOptions<T>
+): Promise<JetStreamMessagePage<T>> {
+  if (options === null || typeof options !== 'object') {
+    throw new TypeError('loadEarlierJetStreamMessages options must be an object')
+  }
+  if (typeof options.stream !== 'string' || options.stream.length === 0) {
+    throw new TypeError('loadEarlierJetStreamMessages stream must be a non-empty string')
+  }
+  if (typeof options.filter !== 'string' || options.filter.length === 0) {
+    throw new TypeError('loadEarlierJetStreamMessages filter must be a non-empty string')
+  }
+  if (!Number.isSafeInteger(options.before) || options.before < 1) {
+    throw new RangeError('loadEarlierJetStreamMessages before must be a positive integer')
+  }
+  if (!Number.isSafeInteger(options.limit) || options.limit < 1) {
+    throw new RangeError('loadEarlierJetStreamMessages limit must be a positive integer')
+  }
+  const scanLimit = validateScanLimit(options.scanLimit)
+  if (
+    options.codec === null ||
+    typeof options.codec !== 'object' ||
+    typeof options.codec.decode !== 'function'
+  ) {
+    throw new TypeError('loadEarlierJetStreamMessages requires a NatsPayloadCodec')
+  }
+  return (await readEarlierMessages(runtime, { ...options, scanLimit })).page
 }

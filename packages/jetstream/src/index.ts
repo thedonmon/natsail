@@ -86,10 +86,13 @@ export {
   defineWindowedJetStreamSession,
   type JetStreamMessageWindow,
   type WindowedJetStreamSessionOptions,
+  type WindowedJetStreamStart,
 } from './windowed-session.js'
 
 export {
+  JetStreamDirectGetError,
   loadEarlierJetStreamMessages,
+  type JetStreamDirectGetErrorCode,
   type JetStreamMessage,
   type JetStreamMessagePage,
   type LoadEarlierJetStreamMessagesOptions,
