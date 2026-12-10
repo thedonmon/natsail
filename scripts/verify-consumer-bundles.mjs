@@ -9,10 +9,10 @@ const budgets = {
   '@natsail/core': 12_000,
   '@natsail/checkpoints': 1_600,
   '@natsail/session': 4_080,
-  '@natsail/jetstream': 19_980,
-  '@natsail/react': 20_820,
+  '@natsail/jetstream': 20_100,
+  '@natsail/react': 19_780,
   '@natsail/rxjs': 9_480,
-  '@natsail/effect': 22_390,
+  '@natsail/effect': 21_350,
   '@natsail/browser-broker': 12_000,
   '@natsail/opentelemetry': 600,
 }
@@ -50,8 +50,19 @@ export async function verifyConsumerBundles(consumerRoot) {
     return { code, outputs }
   }
 
+  const packages = {}
   for (const [name, budget] of Object.entries(budgets)) {
-    await bundle(name, `export * from '${name}'\n`, budget)
+    packages[name] = await bundle(name, `export * from '${name}'\n`, budget)
+  }
+  assert(
+    packages['@natsail/jetstream'].code.includes('Cannot reset JetStream consumer'),
+    'The JetStream bundle must carry consumer resets'
+  )
+  for (const name of ['@natsail/react', '@natsail/effect']) {
+    assert(
+      !packages[name].code.includes('Cannot reset JetStream consumer'),
+      `${name} retained the JetStream processor reset controller`
+    )
   }
   const codecs = await bundle(
     'core/codecs-only',

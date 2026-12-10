@@ -1113,10 +1113,226 @@ describe('durable JetStream processor reset', () => {
     await expect.poll(() => received.includes(4)).toBe(true)
   })
 
-  it('applies resets made during recovery backoff to the next attempt', async () => {
-    const { client, consumer, controller, manager, runtime, stream, subject } = await fixture(
-      'reset-during-backoff'
+  it('leaves the consumer untouched when a reset is aborted and the paused processor fails instead of stopping', async () => {
+    const { client, consumer, controller, manager, pullStopped, runtime, runtimeConnection, stream, subject } =
+      await fixture('reset-abort-no-live')
+    await client.publish(subject, 'boom')
+    const ctrl = controller('owned')
+    await expect(ctrl.reconcile()).resolves.toMatchObject({ status: 'created' })
+
+    // A bound processor leaves the consumer in place when it fails.
+    const entered = deferred<void>()
+    const failNow = deferred<void>()
+    const lease = processJetStream(
+      runtime,
+      {
+        stream,
+        consumer: { mode: 'bind', name: consumer },
+        filter: subject,
+        start: 'all',
+        codec: natsCodecs.text,
+      },
+      async () => {
+        entered.resolve()
+        await failNow.promise
+        throw new Error('handler blew up')
+      }
     )
+    closeAfterTest.push(() => lease.close().catch(() => undefined))
+    await lease.ready
+    await entered.promise
+    const before = await manager.consumers.info(stream, consumer)
+    const resets = beforeRequest(
+      runtimeConnection,
+      `$JS.API.CONSUMER.RESET.${stream}.${consumer}`,
+      async () => {},
+      10
+    )
+
+    const abort = new AbortController()
+    const paused = pullStopped()
+    const reset = ctrl.reset({ after: 0, signal: abort.signal })
+    await paused
+    abort.abort(new Error('operator cancelled'))
+    await expect(reset).rejects.toThrow('operator cancelled')
+    failNow.resolve()
+    await expect(lease.closed).rejects.toThrow('handler blew up')
+
+    // The controller's next operation runs after the abandoned reset has finished.
+    await ctrl.refresh()
+    expect(resets()).toBe(0)
+    const after = await manager.consumers.info(stream, consumer)
+    expect(after.delivered.stream_seq).toBe(before.delivered.stream_seq)
+    expect(after.ack_floor.stream_seq).toBe(before.ack_floor.stream_seq)
+  })
+
+  it('finishes a failed reset before the same controller deletes and recreates the consumer', async () => {
+    const { client, consumer, controller, manager, pullStopped, runtime, runtimeConnection, stream, subject } =
+      await fixture('reset-failure-then-replace')
+    for (let seq = 1; seq <= 3; seq += 1) {
+      await client.publish(subject, `m${seq}`)
+    }
+
+    const entered = deferred<void>()
+    const release = deferred<void>()
+    const lease = processJetStream(
+      runtime,
+      {
+        stream,
+        consumer: { mode: 'owned', name: consumer },
+        filter: subject,
+        start: 'all',
+        acknowledgement: { mode: 'confirmed', timeoutMs: 2_000 },
+        codec: natsCodecs.text,
+      },
+      async ({ cursor }) => {
+        if (cursor.sequence === 1) {
+          entered.resolve()
+          await release.promise
+        }
+      }
+    )
+    closeAfterTest.push(() => lease.close().catch(() => undefined))
+    await lease.ready
+    await entered.promise
+    const original = await manager.consumers.info(stream, consumer)
+
+    // The first reset fails. Its resync, which restores the paused processor's prefetched
+    // messages, is held until the replacement consumer exists or, if the controller waits
+    // for the resync as it should, until a moment has passed.
+    const resetPrefix = `$JS.API.CONSUMER.RESET.${stream}.${consumer}`
+    const createPrefix = `$JS.API.CONSUMER.CREATE.${stream}.${consumer}`
+    const resync = deferred<void>()
+    const fallback = setTimeout(() => resync.resolve(), 500)
+    closeAfterTest.push(async () => clearTimeout(fallback))
+    const resyncedConsumers: string[] = []
+    let resets = 0
+    const request = runtimeConnection.request
+    closeAfterTest.push(async () => {
+      runtimeConnection.request = request
+    })
+    runtimeConnection.request = async function (requested, ...rest) {
+      if (requested.startsWith(createPrefix)) resync.resolve()
+      if (!requested.startsWith(resetPrefix)) return request.call(runtimeConnection, requested, ...rest)
+      resets += 1
+      if (resets === 1) throw new Error('network down')
+      await resync.promise
+      const reply = await request.call(runtimeConnection, requested, ...rest)
+      resyncedConsumers.push(reply.json<{ created: string }>().created)
+      return reply
+    }
+
+    const ctrl = controller('owned')
+    const paused = pullStopped()
+    const failed = ctrl.reset({ after: 0 })
+    const replaced = ctrl.delete().then(() => ctrl.reconcile())
+    await paused
+    release.resolve()
+
+    await expect(failed).rejects.toThrow('network down')
+    await expect(replaced).resolves.toMatchObject({ status: 'created' })
+    const replacement = await manager.consumers.info(stream, consumer)
+    expect(replacement.created).not.toBe(original.created)
+    expect(resyncedConsumers).toEqual([original.created])
+  })
+
+  it('does not hold the recovery boundary of a processor that had not started pulling when a reset failed', async () => {
+    const { client, consumer, controller, manager, runtime, runtimeConnection, stream, subject } =
+      await fixture('reset-failure-unstarted')
+    const ctrl = controller('owned')
+    await expect(ctrl.reconcile()).resolves.toMatchObject({ status: 'created' })
+
+    const resets = beforeRequest(
+      runtimeConnection,
+      `$JS.API.CONSUMER.RESET.${stream}.${consumer}`,
+      async () => {
+        throw new Error('network down')
+      },
+      2
+    )
+    // The processor starts while the reset validates, so it waits for its startup turn
+    // until the reset has failed.
+    const received: number[] = []
+    let lease: ReturnType<typeof processJetStream> | undefined
+    beforeRequest(runtimeConnection, `$JS.API.CONSUMER.INFO.${stream}.${consumer}`, async () => {
+      lease = processJetStream(
+        runtime,
+        {
+          stream,
+          consumer: { mode: 'owned', name: consumer },
+          filter: subject,
+          start: 'all',
+          acknowledgement: { mode: 'confirmed', timeoutMs: 2_000 },
+          recovery: { maxAttempts: 5, delayMs: 10 },
+          codec: natsCodecs.text,
+        },
+        ({ cursor }) => {
+          received.push(cursor.sequence)
+        }
+      )
+      const started = lease
+      closeAfterTest.push(() => started.close().catch(() => undefined))
+    })
+    await expect(ctrl.reset({ after: 0 })).rejects.toThrow('network down')
+    expect(resets()).toBe(1)
+    await lease!.ready
+
+    for (let seq = 1; seq <= 3; seq += 1) {
+      await client.publish(subject, `m${seq}`)
+    }
+    await expect.poll(() => received).toEqual([1, 2, 3])
+    await expect
+      .poll(async () => (await manager.consumers.info(stream, consumer)).ack_floor.stream_seq)
+      .toBe(3)
+
+    // A replacement consumer resumes after what this processor acknowledged.
+    await manager.consumers.delete(stream, consumer)
+    await expect.poll(() => lease!.inspect().restarts, { timeout: 5_000 }).toBeGreaterThan(0)
+    await client.publish(subject, 'm4')
+    await expect.poll(() => received, { timeout: 5_000 }).toEqual([1, 2, 3, 4])
+    const recreated = await manager.consumers.info(stream, consumer)
+    expect(recreated.config.opt_start_seq).toBe(4)
+  })
+
+  it('binds a fresh manager after an acquisition on a new connection is aborted', async () => {
+    const { consumer, stream, subject } = await fixture('reset-manager-reconnect')
+    const connections: NatsConnection[] = []
+    const runtime = createNatsRuntime({
+      connect: async () => {
+        const connection = await connectToTestNats()
+        connections.push(connection)
+        return connection
+      },
+    })
+    closeAfterTest.push(() => runtime.close())
+    const ctrl = createJetStreamProcessorController(runtime, {
+      stream,
+      consumer: { mode: 'owned', name: consumer },
+      filter: subject,
+      start: 'all',
+    })
+    await expect(ctrl.reconcile()).resolves.toMatchObject({ status: 'created' })
+
+    await connections[0]!.close()
+    const replacement = await runtime.connection()
+    expect(connections).toHaveLength(2)
+    const abort = new AbortController()
+    beforeRequest(replacement, '$JS.API.INFO', async () => {
+      abort.abort(new Error('cancelled while binding'))
+    })
+    await expect(ctrl.reset({ after: 0, signal: abort.signal })).rejects.toThrow(
+      'cancelled while binding'
+    )
+
+    await expect(ctrl.reset({ after: 0 })).resolves.toMatchObject({
+      status: 'reset',
+      resetSequence: 1,
+    })
+  })
+
+  it('applies resets made during recovery backoff to the next attempt', async () => {
+    const { client, consumer, controller, manager, runtime, runtimeConnection, stream, subject } =
+      await fixture('reset-during-backoff')
     for (let seq = 1; seq <= 6; seq += 1) {
       await client.publish(subject, `m${seq}`)
     }
@@ -1145,15 +1361,37 @@ describe('durable JetStream processor reset', () => {
 
     // While the processor waits to retry, an operator restores the consumer, resets it, and
     // it disappears again. The next attempt recreates it from the reset, not from its own floor.
+    // The reset holds the consumer's turn from before the restore until after the second
+    // delete, so a retry that fires meanwhile waits for it instead of racing the operator.
+    const operator = createNatsRuntime({ connect: connectToTestNats })
+    closeAfterTest.push(() => operator.close())
     const resetDuringBackoff = async (after: number, whileDown = async () => {}) => {
       await manager.consumers.delete(stream, consumer)
       await expect.poll(() => lease.inspect().phase, { timeout: 5_000 }).toBe('reconnecting')
-      await whileDown()
-      const ctrl = controller('owned')
-      await expect(ctrl.reconcile()).resolves.toMatchObject({ status: 'created' })
-      await ctrl.reset({ after })
-      await manager.consumers.delete(stream, consumer)
       received.length = 0
+      const request = runtimeConnection.request
+      runtimeConnection.request = async function (requested, ...rest) {
+        const reply = await request.call(runtimeConnection, requested, ...rest)
+        if (requested.startsWith(`$JS.API.CONSUMER.RESET.${stream}.${consumer}`)) {
+          runtimeConnection.request = request
+          await manager.consumers.delete(stream, consumer)
+        }
+        return reply
+      }
+      closeAfterTest.push(async () => {
+        runtimeConnection.request = request
+      })
+      beforeRequest(runtimeConnection, `$JS.API.CONSUMER.INFO.${stream}.${consumer}`, async () => {
+        await whileDown()
+        const restore = createJetStreamProcessorController(operator, {
+          stream,
+          consumer: { mode: 'owned', name: consumer },
+          filter: subject,
+          start: 'all',
+        })
+        await expect(restore.reconcile()).resolves.toMatchObject({ status: 'created' })
+      })
+      await controller('owned').reset({ after })
     }
 
     // Backward: replay 3..6.

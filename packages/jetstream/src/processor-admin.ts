@@ -718,8 +718,11 @@ async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undef
 
 /** @internal Live processor target coordinated around consumer resets. */
 export interface JetStreamProcessorResetTarget {
-  /** Stops pulling and resolves once no delivery is in flight. */
-  pauseForReset(): Promise<void>
+  /**
+   * Stops pulling and resolves once no delivery is in flight: `true` when it closed a live
+   * pull, whose prefetched messages the server still holds as pending.
+   */
+  pauseForReset(): Promise<boolean>
   finishResetPause(): void
   applyReset(after: number, info: ConsumerInfo): void
   /** Stops advancing the recovery boundary past messages a failed reset left pending. */
@@ -766,55 +769,6 @@ export class ConsumerResetCoordinator {
     return release
   }
 
-  async runReset(
-    signal: AbortSignal | undefined,
-    after: number,
-    validate: () => Promise<void>,
-    reset: (sequence?: number) => Promise<ConsumerResetResponse>
-  ): Promise<ConsumerResetResponse> {
-    const release = await this.acquire(signal)
-    let paused: JetStreamProcessorResetTarget[] = []
-    let stopped: Promise<unknown> | undefined
-    let applied = false
-    try {
-      // Everything that can reject the reset runs before any processor stops pulling.
-      await raceWithAbort(validate(), signal)
-      paused = [...this.processors]
-      const pauses = paused.map((processor) => processor.pauseForReset())
-      stopped = Promise.allSettled(pauses)
-      await raceWithAbort(Promise.all(pauses), signal)
-      throwIfAborted(signal)
-      const info = await reset(after + 1)
-      this.apply(after, info)
-      applied = true
-      return info
-    } finally {
-      const resume = () => {
-        for (const processor of paused) processor.finishResetPause()
-        release()
-      }
-      if (applied || stopped === undefined) resume()
-      // Pausing closed live pulls, so their prefetched messages are still pending on the
-      // server. Once every processor has stopped, restart delivery at the acknowledgement
-      // floor; if that fails too, keep the recovery boundaries below the stranded messages.
-      else
-        void stopped
-          .then(() => reset())
-          .then(
-            (info) => this.apply(info.reset_seq - 1, info),
-            () => {
-              for (const processor of paused) processor.holdRecoveryBoundary()
-            }
-          )
-          .finally(resume)
-    }
-  }
-
-  private apply(after: number, info: ConsumerInfo): void {
-    for (const processor of this.processors) processor.applyReset(after, info)
-    for (const listener of this.resetListeners) listener(after)
-  }
-
   private cleanupIfIdle(): void {
     if (this.turns === 0 && this.processors.size === 0 && this.resetListeners.size === 0) {
       this.onEmpty()
@@ -844,6 +798,73 @@ export function jetStreamResetCoordinator(
     byConsumer.set(key, coordinator)
   }
   return coordinator
+}
+
+/**
+ * Runs one reset in the consumer's turn. Every check runs before any processor stops pulling.
+ * If the reset fails after a pause closed a live pull, the consumer restarts at its
+ * acknowledgement floor so the dropped prefetched messages are redelivered; if that fails
+ * too, those processors keep their recovery boundaries below the stranded messages. An
+ * abort while processors pause rejects at once and hands that cleanup to `linger`.
+ */
+async function runConsumerReset(
+  coordinator: ConsumerResetCoordinator,
+  signal: AbortSignal | undefined,
+  after: number,
+  validate: () => Promise<void>,
+  reset: (sequence?: number) => Promise<ConsumerResetResponse>,
+  linger: (cleanup: Promise<void>) => void
+): Promise<ConsumerResetResponse> {
+  const release = await coordinator.acquire(signal)
+  let paused: JetStreamProcessorResetTarget[] = []
+  let pauses: Promise<boolean>[] = []
+  const apply = (resetAfter: number, info: ConsumerInfo) => {
+    for (const processor of coordinator.processors) processor.applyReset(resetAfter, info)
+    for (const listener of coordinator.resetListeners) listener(resetAfter)
+  }
+  const recover = async () => {
+    const results = await Promise.allSettled(pauses)
+    const stranded = paused.filter((_, index) => {
+      const result = results[index]!
+      return result.status === 'fulfilled' && result.value
+    })
+    if (stranded.length > 0) {
+      try {
+        const info = await reset()
+        apply(info.reset_seq - 1, info)
+      } catch {
+        for (const processor of stranded) processor.holdRecoveryBoundary()
+      }
+    }
+    for (const processor of paused) processor.finishResetPause()
+    release()
+  }
+  let lingering = false
+  try {
+    await raceWithAbort(validate(), signal)
+    paused = [...coordinator.processors]
+    pauses = paused.map((processor) => processor.pauseForReset())
+    const allPaused = Promise.all(pauses)
+    void allPaused.catch(() => undefined)
+    try {
+      await raceWithAbort(allPaused, signal)
+    } catch (error) {
+      if (signal?.aborted) {
+        lingering = true
+        linger(recover())
+      }
+      throw error
+    }
+    throwIfAborted(signal)
+    const info = await reset(after + 1)
+    apply(after, info)
+    for (const processor of paused) processor.finishResetPause()
+    release()
+    return info
+  } catch (error) {
+    if (!lingering) await recover()
+    throw error
+  }
 }
 
 function supportsConsumerReset(version: string | undefined): boolean {
@@ -934,9 +955,13 @@ function snapshotAdminOptions(
   }
 }
 
-class ProcessorController implements JetStreamProcessorController {
-  private tail: Promise<void> = Promise.resolve()
-  private consumerConnection?: NatsConnection
+/**
+ * Reconciles, inspects, and deletes one processor consumer. Running processors need only
+ * this; the public controller adds the operator actions, so processors do not bundle them.
+ */
+class ProcessorController {
+  protected tail: Promise<void> = Promise.resolve()
+  protected consumerConnection?: NatsConnection
   private managerApi?: JetStreamManager
   private active: JetStreamProcessorNormalizedConfig | undefined
   private state: JetStreamProcessorConsumerStateInspection | undefined
@@ -947,8 +972,8 @@ class ProcessorController implements JetStreamProcessorController {
   private replacementBoundary: number | undefined
 
   constructor(
-    private readonly runtime: NatsRuntime,
-    private readonly options: JetStreamProcessorAdminOptions,
+    protected readonly runtime: NatsRuntime,
+    protected readonly options: JetStreamProcessorAdminOptions,
     private readonly context: JetStreamProcessorReconcileContext,
     private readonly tracksRecoveryBoundary: boolean
   ) {
@@ -973,163 +998,12 @@ class ProcessorController implements JetStreamProcessorController {
     })
   }
 
-  refresh(): Promise<JetStreamProcessorReconciliationInspection> {
-    return this.serialize(async () => {
-      const consumers = await this.consumers()
-      await this.read(consumers)
-      return this.inspect()
-    })
-  }
-
   reconcile(): Promise<JetStreamProcessorReconciliationResult> {
     return this.serialize(async () => {
       const consumers = await this.consumers()
       const result = await this.reconcileWith(consumers)
       this.lastReconciliation = result
       return structuredClone(result)
-    })
-  }
-
-  pause(until: Date): Promise<JetStreamProcessorPauseResult> {
-    if (this.options.consumer.mode === 'bind') {
-      return Promise.reject(
-        new JetStreamProcessorConfigurationError(
-          'ownership-required',
-          'A bound JetStream processor is inspect-only and cannot be paused'
-        )
-      )
-    }
-    if (Number.isNaN(until.getTime()) || until.getTime() <= Date.now()) {
-      return Promise.reject(new RangeError('JetStream processor pause date must be in the future'))
-    }
-    return this.serialize(async () => {
-      const consumers = await this.consumers()
-      await consumers.pause(this.options.stream, this.options.consumer.name, until)
-      await this.read(consumers)
-      return { status: 'paused', until: until.toISOString(), inspection: this.inspect() }
-    })
-  }
-
-  resume(): Promise<JetStreamProcessorResumeResult> {
-    if (this.options.consumer.mode === 'bind') {
-      return Promise.reject(
-        new JetStreamProcessorConfigurationError(
-          'ownership-required',
-          'A bound JetStream processor is inspect-only and cannot be resumed'
-        )
-      )
-    }
-    return this.serialize(async () => {
-      const consumers = await this.consumers()
-      await consumers.resume(this.options.stream, this.options.consumer.name)
-      await this.read(consumers)
-      return { status: 'resumed', inspection: this.inspect() }
-    })
-  }
-
-  reset(options: JetStreamProcessorResetOptions): Promise<JetStreamProcessorResetResult> {
-    if (this.options.consumer.mode !== 'owned') {
-      return Promise.reject(
-        new JetStreamProcessorConfigurationError(
-          'ownership-required',
-          'Only an owned JetStream processor consumer can be reset'
-        )
-      )
-    }
-    if (
-      typeof options !== 'object' ||
-      options === null ||
-      !Number.isSafeInteger(options.after) ||
-      options.after < 0 ||
-      options.after === Number.MAX_SAFE_INTEGER
-    ) {
-      return Promise.reject(
-        new RangeError(
-          'JetStream processor reset after must be a non-negative safe integer with room for the next sequence'
-        )
-      )
-    }
-    if (options.signal?.aborted) {
-      return Promise.reject(abortReason(options.signal))
-    }
-    const configured = configuredBoundary(this.options.start)
-    if (configured !== undefined && options.after < configured) {
-      return Promise.reject(
-        new JetStreamProcessorConfigurationError(
-          'reconciliation-rejected',
-          `Cannot reset JetStream consumer below its configured start boundary ${configured}`
-        )
-      )
-    }
-
-    const { stream, consumer } = this.options
-    return this.serialize(async () => {
-      let consumers!: ConsumerAPI
-      const info = await jetStreamResetCoordinator(this.runtime, stream, consumer.name).runReset(
-        options.signal,
-        options.after,
-        async () => {
-          const manager = await this.manager(false, options.signal)
-          if (!supportsConsumerReset(this.consumerConnection?.info?.version)) {
-            throw new JetStreamProcessorConfigurationError(
-              'unsupported-server',
-              'Resetting a JetStream consumer requires NATS server 2.14 or later'
-            )
-          }
-          consumers = manager.consumers
-          const current = await this.read(consumers)
-          if (!this.isOwned(current)) {
-            throw new JetStreamProcessorConfigurationError(
-              'ownership-required',
-              'The active JetStream consumer is not marked as owned by NATSail'
-            )
-          }
-          if (current.config.deliver_policy === DeliverPolicy.New) {
-            throw new JetStreamProcessorConfigurationError(
-              'reconciliation-rejected',
-              'Cannot reset a JetStream consumer with deliver policy "new"'
-            )
-          }
-          if (
-            current.config.deliver_policy === DeliverPolicy.StartSequence &&
-            current.config.opt_start_seq !== undefined &&
-            options.after + 1 < current.config.opt_start_seq
-          ) {
-            throw new JetStreamProcessorConfigurationError(
-              'reconciliation-rejected',
-              `Cannot reset JetStream consumer before its start sequence ${current.config.opt_start_seq}`
-            )
-          }
-          const { last_seq } = (await manager.streams.info(stream)).state
-          if (options.after > last_seq) {
-            throw new RangeError(
-              `Cannot reset JetStream consumer after sequence ${options.after} past stream last sequence ${last_seq}`
-            )
-          }
-        },
-        async (sequence) => {
-          let reset: ConsumerResetResponse
-          try {
-            reset = await consumers.reset(stream, consumer.name, sequence)
-          } catch (error) {
-            if (isInvalidResetError(error)) {
-              throw new JetStreamProcessorConfigurationError(
-                'reconciliation-rejected',
-                error.message
-              )
-            }
-            throw error
-          }
-          this.applyResetState(reset.reset_seq - 1, reset)
-          return reset
-        }
-      )
-      return {
-        status: 'reset',
-        after: options.after,
-        resetSequence: info.reset_seq,
-        inspection: this.inspect(),
-      }
     })
   }
 
@@ -1167,7 +1041,7 @@ class ProcessorController implements JetStreamProcessorController {
     })
   }
 
-  private serialize<T>(operation: () => Promise<T>): Promise<T> {
+  protected serialize<T>(operation: () => Promise<T>): Promise<T> {
     const run = this.tail.then(operation, operation)
     this.tail = run.then(
       () => undefined,
@@ -1176,7 +1050,7 @@ class ProcessorController implements JetStreamProcessorController {
     return run
   }
 
-  private async manager(
+  protected async manager(
     allowCachedOnShutdown = true,
     signal?: AbortSignal
   ): Promise<JetStreamManager> {
@@ -1193,16 +1067,19 @@ class ProcessorController implements JetStreamProcessorController {
     if (this.managerApi !== undefined && this.consumerConnection === connection) {
       return this.managerApi
     }
+    // Cache the pair only once the manager exists, so an aborted acquisition cannot leave
+    // the new connection paired with the old connection's manager.
+    const manager = await raceWithAbort(jetstreamManager(connection), signal)
     this.consumerConnection = connection
-    this.managerApi = await raceWithAbort(jetstreamManager(connection), signal)
-    return this.managerApi
+    this.managerApi = manager
+    return manager
   }
 
-  private async consumers(): Promise<ConsumerAPI> {
+  protected async consumers(): Promise<ConsumerAPI> {
     return (await this.manager(true)).consumers
   }
 
-  private async read(consumers: ConsumerAPI): Promise<ConsumerInfo> {
+  protected async read(consumers: ConsumerAPI): Promise<ConsumerInfo> {
     let info: ConsumerInfo
     try {
       info = await consumers.info(this.options.stream, this.options.consumer.name)
@@ -1306,7 +1183,7 @@ class ProcessorController implements JetStreamProcessorController {
     return inRange ? { after: boundary } : undefined
   }
 
-  private isOwned(info: ConsumerInfo): boolean {
+  protected isOwned(info: ConsumerInfo): boolean {
     return info.config.metadata?.[ownedMetadataKey] === ownedMetadataValue
   }
 
@@ -1477,17 +1354,181 @@ class ProcessorController implements JetStreamProcessorController {
   }
 }
 
+class OperatorProcessorController
+  extends ProcessorController
+  implements JetStreamProcessorController
+{
+  refresh(): Promise<JetStreamProcessorReconciliationInspection> {
+    return this.serialize(async () => {
+      const consumers = await this.consumers()
+      await this.read(consumers)
+      return this.inspect()
+    })
+  }
+
+  pause(until: Date): Promise<JetStreamProcessorPauseResult> {
+    if (this.options.consumer.mode === 'bind') {
+      return Promise.reject(
+        new JetStreamProcessorConfigurationError(
+          'ownership-required',
+          'A bound JetStream processor is inspect-only and cannot be paused'
+        )
+      )
+    }
+    if (Number.isNaN(until.getTime()) || until.getTime() <= Date.now()) {
+      return Promise.reject(new RangeError('JetStream processor pause date must be in the future'))
+    }
+    return this.serialize(async () => {
+      const consumers = await this.consumers()
+      await consumers.pause(this.options.stream, this.options.consumer.name, until)
+      await this.read(consumers)
+      return { status: 'paused', until: until.toISOString(), inspection: this.inspect() }
+    })
+  }
+
+  resume(): Promise<JetStreamProcessorResumeResult> {
+    if (this.options.consumer.mode === 'bind') {
+      return Promise.reject(
+        new JetStreamProcessorConfigurationError(
+          'ownership-required',
+          'A bound JetStream processor is inspect-only and cannot be resumed'
+        )
+      )
+    }
+    return this.serialize(async () => {
+      const consumers = await this.consumers()
+      await consumers.resume(this.options.stream, this.options.consumer.name)
+      await this.read(consumers)
+      return { status: 'resumed', inspection: this.inspect() }
+    })
+  }
+
+  reset(options: JetStreamProcessorResetOptions): Promise<JetStreamProcessorResetResult> {
+    if (this.options.consumer.mode !== 'owned') {
+      return Promise.reject(
+        new JetStreamProcessorConfigurationError(
+          'ownership-required',
+          'Only an owned JetStream processor consumer can be reset'
+        )
+      )
+    }
+    if (
+      typeof options !== 'object' ||
+      options === null ||
+      !Number.isSafeInteger(options.after) ||
+      options.after < 0 ||
+      options.after === Number.MAX_SAFE_INTEGER
+    ) {
+      return Promise.reject(
+        new RangeError(
+          'JetStream processor reset after must be a non-negative safe integer with room for the next sequence'
+        )
+      )
+    }
+    if (options.signal?.aborted) {
+      return Promise.reject(abortReason(options.signal))
+    }
+    const configured = configuredBoundary(this.options.start)
+    if (configured !== undefined && options.after < configured) {
+      return Promise.reject(
+        new JetStreamProcessorConfigurationError(
+          'reconciliation-rejected',
+          `Cannot reset JetStream consumer below its configured start boundary ${configured}`
+        )
+      )
+    }
+
+    const { stream, consumer } = this.options
+    return this.serialize(async () => {
+      let consumers!: ConsumerAPI
+      const info = await runConsumerReset(
+        jetStreamResetCoordinator(this.runtime, stream, consumer.name),
+        options.signal,
+        options.after,
+        async () => {
+          const manager = await this.manager(false, options.signal)
+          if (!supportsConsumerReset(this.consumerConnection?.info?.version)) {
+            throw new JetStreamProcessorConfigurationError(
+              'unsupported-server',
+              'Resetting a JetStream consumer requires NATS server 2.14 or later'
+            )
+          }
+          consumers = manager.consumers
+          const current = await this.read(consumers)
+          if (!this.isOwned(current)) {
+            throw new JetStreamProcessorConfigurationError(
+              'ownership-required',
+              'The active JetStream consumer is not marked as owned by NATSail'
+            )
+          }
+          if (current.config.deliver_policy === DeliverPolicy.New) {
+            throw new JetStreamProcessorConfigurationError(
+              'reconciliation-rejected',
+              'Cannot reset a JetStream consumer with deliver policy "new"'
+            )
+          }
+          if (
+            current.config.deliver_policy === DeliverPolicy.StartSequence &&
+            current.config.opt_start_seq !== undefined &&
+            options.after + 1 < current.config.opt_start_seq
+          ) {
+            throw new JetStreamProcessorConfigurationError(
+              'reconciliation-rejected',
+              `Cannot reset JetStream consumer before its start sequence ${current.config.opt_start_seq}`
+            )
+          }
+          const { last_seq } = (await manager.streams.info(stream)).state
+          if (options.after > last_seq) {
+            throw new RangeError(
+              `Cannot reset JetStream consumer after sequence ${options.after} past stream last sequence ${last_seq}`
+            )
+          }
+        },
+        async (sequence) => {
+          let reset: ConsumerResetResponse
+          try {
+            reset = await consumers.reset(stream, consumer.name, sequence)
+          } catch (error) {
+            if (isInvalidResetError(error)) {
+              throw new JetStreamProcessorConfigurationError(
+                'reconciliation-rejected',
+                error.message
+              )
+            }
+            throw error
+          }
+          this.applyResetState(reset.reset_seq - 1, reset)
+          return reset
+        },
+        (cleanup) => {
+          // Later operations wait for the abandoned reset's processors to resume.
+          this.tail = this.tail.then(() => cleanup)
+        }
+      )
+      return {
+        status: 'reset',
+        after: options.after,
+        resetSequence: info.reset_seq,
+        inspection: this.inspect(),
+      }
+    })
+  }
+}
+
 export function createJetStreamProcessorController(
   runtime: NatsRuntime,
   options: JetStreamProcessorAdminOptions
 ): JetStreamProcessorController {
   const snapshot = snapshotAdminOptions(options)
   validateJetStreamProcessorAdminOptions(snapshot)
-  return new ProcessorController(runtime, snapshot, {}, false)
+  return new OperatorProcessorController(runtime, snapshot, {}, false)
 }
 
 /** @internal Lets a recovering processor carry a failed replacement boundary to its next attempt. */
-export interface JetStreamProcessorRecoveryController extends JetStreamProcessorController {
+export interface JetStreamProcessorRecoveryController extends Pick<
+  JetStreamProcessorController,
+  'inspect' | 'reconcile' | 'delete'
+> {
   pendingReplacementBoundary(): number | undefined
   applyResetState(after: number, info: ConsumerInfo): void
 }
