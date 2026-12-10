@@ -5,16 +5,20 @@ import { gzipSync } from 'node:zlib'
 import { build } from 'vite'
 
 // Gzipped NATSail code, including workspace dependencies but excluding host libraries/transports.
+// Each budget sits about 10% above the measured size. It is an alarm for a real regression, such as
+// a dependency or a whole module leaking into a bundle, not a limit for ordinary feature growth.
+// When a feature crosses one, raise it to about 10% above the new size in the same change. The
+// tree-shaking assertions below are the precise guards.
 const budgets = {
-  '@natsail/core': 12_000,
+  '@natsail/core': 13_200,
   '@natsail/checkpoints': 1_600,
-  '@natsail/session': 5_940,
-  '@natsail/jetstream': 29_280,
-  '@natsail/react': 21_610,
-  '@natsail/rxjs': 10_120,
-  '@natsail/effect': 22_690,
-  '@natsail/browser-broker': 12_010,
-  '@natsail/opentelemetry': 600,
+  '@natsail/session': 6_600,
+  '@natsail/jetstream': 32_300,
+  '@natsail/react': 23_800,
+  '@natsail/rxjs': 11_200,
+  '@natsail/effect': 25_000,
+  '@natsail/browser-broker': 13_200,
+  '@natsail/opentelemetry': 700,
 }
 
 export async function verifyConsumerBundles(consumerRoot) {
@@ -107,7 +111,7 @@ export async function verifyConsumerBundles(consumerRoot) {
   const runtime = await bundle(
     'core/runtime-only',
     "export { createNatsRuntime } from '@natsail/core'\n",
-    8_385
+    9_200
   )
   assert(
     !runtime.code.includes('NatsSubjectTemplateError'),

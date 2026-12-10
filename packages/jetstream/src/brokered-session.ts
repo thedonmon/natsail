@@ -12,6 +12,7 @@ import type {
   JetStreamTransport,
 } from './ordered-session.js'
 import { JetStreamResumeError } from './resume-error.js'
+import { terminalRecoveryError } from './terminal-errors.js'
 
 type CoreSubscription = ReturnType<NatsConnection['subscribe']>
 type CoreMsg = Parameters<
@@ -49,7 +50,8 @@ export interface BrokeredJetStreamTransport {
   /**
    * Opens a consumer after `afterSequence`. When the stream no longer holds the message after it,
    * reject with `JetStreamResumeError('retention-gap', ...)`; a resumed reducing session then
-   * rebuilds once from the start.
+   * rebuilds once from the start. Reject with `BrokeredJetStreamRefusedError` when the broker
+   * refuses for good; any other rejection is retried per `recovery`.
    */
   open(request: BrokeredJetStreamOpenRequest): Promise<BrokeredJetStreamConsumer>
   /** Asks the broker to delete the consumer. A rejection is reported, not thrown. */
@@ -81,6 +83,23 @@ export class BrokeredJetStreamError extends Error {
     options?: ErrorOptions
   ) {
     super(message, options)
+  }
+}
+
+/**
+ * The broker refused the session for good, for example because the user may not read the view
+ * or lost access to it. It ends the lease without a retry. `reason` is the broker's own code.
+ */
+export class BrokeredJetStreamRefusedError extends Error {
+  readonly name = 'BrokeredJetStreamRefusedError'
+
+  constructor(
+    readonly reason: string,
+    message = `The broker refused the session: ${reason}`,
+    options?: ErrorOptions
+  ) {
+    super(message, options)
+    terminalRecoveryError(this)
   }
 }
 
@@ -199,8 +218,13 @@ export function brokeredJetStreamTransport(
           signal,
         })
       } catch (error) {
-        // The broker says the stream no longer holds `afterSequence`.
-        if (error instanceof JetStreamResumeError) throw error
+        // The broker says the stream no longer holds `afterSequence`, or refuses for good.
+        if (
+          error instanceof JetStreamResumeError ||
+          error instanceof BrokeredJetStreamRefusedError
+        ) {
+          throw error
+        }
         throw new BrokeredJetStreamError('open-failed', 'The broker did not open a consumer', {
           cause: error,
         })
