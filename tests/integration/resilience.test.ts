@@ -55,7 +55,9 @@ async function retryTransient<T>(operation: () => Promise<T>): Promise<T> {
         cause instanceof errors.ConnectionError ||
         (cause instanceof errors.RequestError &&
           (cause.isNoResponders() || cause.cause instanceof errors.TimeoutError)) ||
-        (cause instanceof JetStreamApiError && cause.status === 503)
+        (cause instanceof JetStreamApiError && cause.status === 503) ||
+        // A peer restarted by an earlier test may not have rejoined the cluster yet.
+        (cause instanceof JetStreamApiError && cause.code === 10_005)
       if (!transient || Date.now() >= deadline) throw error
       await delay(100)
     }
