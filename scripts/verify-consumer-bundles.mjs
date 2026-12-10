@@ -9,10 +9,10 @@ const budgets = {
   '@natsail/core': 12_000,
   '@natsail/checkpoints': 1_600,
   '@natsail/session': 4_080,
-  '@natsail/jetstream': 22_610,
-  '@natsail/react': 20_250,
+  '@natsail/jetstream': 22_800,
+  '@natsail/react': 20_430,
   '@natsail/rxjs': 9_780,
-  '@natsail/effect': 21_780,
+  '@natsail/effect': 22_000,
   '@natsail/browser-broker': 12_000,
   '@natsail/opentelemetry': 600,
 }

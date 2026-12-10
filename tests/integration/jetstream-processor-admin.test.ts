@@ -1225,6 +1225,40 @@ describe('durable JetStream processor administration', () => {
     expect(recreated.config.opt_start_seq).toBe(4)
   })
 
+  it('keeps an owned replacement another controller created when the owned processor closes', async () => {
+    const { consumer, controller, manager, runtime, stream, subject } =
+      await fixture('admin-owned-replacement')
+    const lease = processJetStream(
+      runtime,
+      {
+        stream,
+        consumer: { mode: 'owned', name: consumer },
+        filter: subject,
+        start: 'all',
+        recovery: { delayMs: 60_000 },
+        codec: natsCodecs.text,
+      },
+      () => undefined
+    )
+    closeAfterTest.push(() => lease.close().catch(() => undefined))
+    await lease.ready
+    const original = await manager.consumers.info(stream, consumer)
+
+    // Another controller replaces the consumer while the processor waits to recover.
+    const other = controller('owned')
+    await expect(other.delete()).resolves.toEqual({ status: 'deleted' })
+    await expect.poll(() => lease.inspect().phase, { timeout: 10_000 }).toBe('reconnecting')
+    await expect(other.reconcile()).resolves.toMatchObject({ status: 'created' })
+    const replacement = await manager.consumers.info(stream, consumer)
+    expect(replacement.created).not.toBe(original.created)
+
+    await lease.close()
+
+    await expect(manager.consumers.info(stream, consumer)).resolves.toMatchObject({
+      created: replacement.created,
+    })
+  }, 20_000)
+
   it.each([
     ['a start sequence above a zero recovery boundary', { after: 4 }, 'all', 0],
     ['an after-10 start above a recovery boundary of 5', { after: 10 }, { after: 10 }, 5],

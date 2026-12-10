@@ -1016,9 +1016,23 @@ class ProcessorController {
         )
       )
     }
+    return this.deleteOwned().then(() => ({ status: 'deleted' }))
+  }
+
+  /**
+   * @internal
+   * Deletes the owned consumer only while it is still the instance created at `created`.
+   * Resolves false and keeps a replacement that took the name, even one NATSail owns.
+   */
+  deleteInstance(created: string): Promise<boolean> {
+    return this.deleteOwned(created)
+  }
+
+  private deleteOwned(created?: string): Promise<boolean> {
     return this.serialize(async () => {
       const consumers = await this.consumers()
       const current = await this.read(consumers)
+      if (created !== undefined && current.created !== created) return false
       if (!this.isOwned(current)) {
         throw new JetStreamProcessorConfigurationError(
           'ownership-required',
@@ -1037,7 +1051,7 @@ class ProcessorController {
       this.replacementBoundary = undefined
       this.context.resumeAfter = undefined
       this.commitDesired(this.options.start)
-      return { status: 'deleted' }
+      return true
     })
   }
 
@@ -1536,6 +1550,7 @@ export interface JetStreamProcessorRecoveryController extends Pick<
   JetStreamProcessorController,
   'inspect' | 'reconcile' | 'delete'
 > {
+  deleteInstance(created: string): Promise<boolean>
   pendingReplacementBoundary(): number | undefined
   applyResetState(after: number, info: ConsumerInfo): void
 }
