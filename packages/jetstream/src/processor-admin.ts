@@ -964,6 +964,8 @@ class ProcessorController {
   protected consumerConnection?: NatsConnection
   private managerApi?: JetStreamManager
   private active: JetStreamProcessorNormalizedConfig | undefined
+  /** Creation time of the consumer instance `active` describes. */
+  private activeCreated: string | undefined
   private state: JetStreamProcessorConsumerStateInspection | undefined
   private lastReconciliation?: JetStreamProcessorReconciliationResult
   private desired: JetStreamProcessorNormalizedConfig
@@ -1028,10 +1030,22 @@ class ProcessorController {
     return this.deleteOwned(created)
   }
 
+  /** @internal Creation time of the consumer the last read or reconcile observed. */
+  activeConsumerCreated(): string | undefined {
+    return this.activeCreated
+  }
+
   private deleteOwned(created?: string): Promise<boolean> {
     return this.serialize(async () => {
       const consumers = await this.consumers()
-      const current = await this.read(consumers)
+      let current: ConsumerInfo
+      try {
+        current = await this.read(consumers)
+      } catch (error) {
+        // The instance is already gone, which is what a scoped delete wants.
+        if (created !== undefined && isMissingConsumer(error)) return false
+        throw error
+      }
       if (created !== undefined && current.created !== created) return false
       if (!this.isOwned(current)) {
         throw new JetStreamProcessorConfigurationError(
@@ -1047,6 +1061,7 @@ class ProcessorController {
         )
       }
       this.active = undefined
+      this.activeCreated = undefined
       this.state = undefined
       this.replacementBoundary = undefined
       this.context.resumeAfter = undefined
@@ -1109,11 +1124,13 @@ class ProcessorController {
     } catch (error) {
       if (isMissingConsumer(error)) {
         this.active = undefined
+        this.activeCreated = undefined
         this.state = undefined
       }
       throw error
     }
     this.active = normalizeJetStreamProcessorActive(info)
+    this.activeCreated = info.created
     this.state = inspectJetStreamProcessorConsumerState(info)
     // A foreign consumer under the name is not our replacement; keep the boundary until ours exists.
     if (this.options.consumer.mode !== 'owned' || this.isOwned(info)) {
@@ -1163,6 +1180,7 @@ class ProcessorController {
   /** @internal Updates cached consumer state and recovery boundary after a reset. */
   applyResetState(after: number, info: ConsumerInfo): void {
     this.active = normalizeJetStreamProcessorActive(info)
+    this.activeCreated = info.created
     this.state = inspectJetStreamProcessorConsumerState(info)
     if (this.tracksRecoveryBoundary) {
       this.context.resumeAfter = after
@@ -1324,6 +1342,7 @@ class ProcessorController {
           )
         } catch (rollbackError) {
           this.active = undefined
+          this.activeCreated = undefined
           this.state = undefined
           throw new AggregateError(
             [error, rollbackError],
@@ -1331,6 +1350,7 @@ class ProcessorController {
           )
         }
         this.active = normalizeJetStreamProcessorActive(rollbackInfo)
+        this.activeCreated = rollbackInfo.created
         this.state = inspectJetStreamProcessorConsumerState(rollbackInfo)
         this.replacementBoundary = undefined
         throw error
@@ -1551,6 +1571,7 @@ export interface JetStreamProcessorRecoveryController extends Pick<
   'inspect' | 'reconcile' | 'delete'
 > {
   deleteInstance(created: string): Promise<boolean>
+  activeConsumerCreated(): string | undefined
   pendingReplacementBoundary(): number | undefined
   applyResetState(after: number, info: ConsumerInfo): void
 }

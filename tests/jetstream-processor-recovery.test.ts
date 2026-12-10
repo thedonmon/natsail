@@ -76,6 +76,7 @@ function consumer(
     info: vi.fn(async () =>
       currentInfo === undefined
         ? {
+            created: '2026-09-02T00:00:00.000Z',
             config: {
               ack_policy: AckPolicy.Explicit,
               deliver_policy: DeliverPolicy.All,
