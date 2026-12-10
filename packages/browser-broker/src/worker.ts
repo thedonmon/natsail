@@ -643,8 +643,13 @@ class DefaultBrowserBrokerWorkerHost implements BrowserBrokerWorkerHost {
       this.appendDelivery(source, snapshot.value)
     }
     if (snapshot.phase === 'error') {
+      // A source that cannot continue after a tab's cursor asks its tabs to resume.
+      const state =
+        snapshot.error instanceof BrowserBrokerError && snapshot.error.code === 'resume-required'
+          ? 'resume-required'
+          : 'error'
       for (const subscription of source.subscriptions) {
-        this.postState(subscription, 'error', 'source-error', subscription.lastCursor)
+        this.postState(subscription, state, 'source-error', subscription.lastCursor)
       }
     } else if (snapshot.phase === 'closed') {
       for (const subscription of source.subscriptions) {

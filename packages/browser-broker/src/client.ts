@@ -97,6 +97,12 @@ function deferred<T>(): Deferred<T> {
   return { promise, resolve, reject }
 }
 
+/** The newest cursor applied by the newest lease of one `createSource()` source. */
+interface SourcePosition {
+  lease: ClientSourceLease | undefined
+  cursor: BrowserBrokerCursor | undefined
+}
+
 interface PendingClientRequest {
   readonly resolve: (value: unknown) => void
   readonly reject: (error: unknown) => void
@@ -120,10 +126,14 @@ class ClientSourceLease implements BrowserBrokerSubscriptionLease {
   constructor(
     private readonly client: DefaultBrowserBrokerClient,
     descriptor: BrowserBrokerSourceDescriptor,
-    private readonly accept: (value: BrowserBrokerDelivery) => Promise<void>
+    private readonly accept: (value: BrowserBrokerDelivery) => Promise<void>,
+    private readonly position: SourcePosition
   ) {
     this.subscriptionId = `subscription-${client.nextSubscriptionNumber()}`
     this.descriptor = Object.freeze({ ...descriptor })
+    // A later lease of the same source continues after the last delivery an earlier one applied.
+    this.lastCursor = copyCursor(position.cursor)
+    position.lease = this
     this.ready = this.readyState.promise
     this.closed = this.closedState.promise
     void this.closed.catch(() => undefined)
@@ -156,9 +166,9 @@ class ClientSourceLease implements BrowserBrokerSubscriptionLease {
             data: new Uint8Array(item.data),
             ...(cursor === undefined ? {} : { cursor }),
           })
+          if (cursor !== undefined) this.applied(cursor)
           if (this.terminal || !this.client.isCurrentGeneration(generation)) return
         }
-        this.lastCursor = copyCursor(cursor)
         await this.client.ack(this, batch.batchId, cursor, generation)
       })
       .catch((error) => {
@@ -169,6 +179,14 @@ class ClientSourceLease implements BrowserBrokerSubscriptionLease {
   }
 
   fail(error: unknown): void {
+    // That cursor can no longer be served, so the next lease of this source starts fresh.
+    if (
+      error instanceof BrowserBrokerError &&
+      error.code === 'resume-required' &&
+      this.position.lease === this
+    ) {
+      this.position.cursor = undefined
+    }
     this.terminal = true
     if (!this.readySettled) {
       this.readySettled = true
@@ -197,9 +215,15 @@ class ClientSourceLease implements BrowserBrokerSubscriptionLease {
     await this.client.attachLease(this, true)
   }
 
+  private applied(cursor: BrowserBrokerCursor): void {
+    this.lastCursor = cursor
+    if (this.position.lease === this) this.position.cursor = copyCursor(cursor)
+  }
+
   private async attach(): Promise<void> {
     try {
-      await this.client.attachLease(this)
+      // A resumed lease replays the worker's retained history after its cursor.
+      await this.client.attachLease(this, this.lastCursor !== undefined)
       this.attached()
     } catch (error) {
       this.client.failLease(this, error)
@@ -250,7 +274,8 @@ class DefaultBrowserBrokerClient implements BrowserBrokerClient {
   createSource(descriptor: BrowserBrokerSourceDescriptor): BrowserBrokerSessionSource {
     this.assertOpen()
     const parsed = Object.freeze(parseSource(descriptor))
-    return (accept) => new ClientSourceLease(this, parsed, accept)
+    const position: SourcePosition = { lease: undefined, cursor: undefined }
+    return (accept) => new ClientSourceLease(this, parsed, accept, position)
   }
 
   async refreshCredentials(): Promise<void> {
@@ -553,10 +578,12 @@ class DefaultBrowserBrokerClient implements BrowserBrokerClient {
         pending.resolve(message.result)
       } else {
         pending.reject(
-          new BrowserBrokerError(
-            message.error?.code ?? 'invalid-state',
-            message.error?.message ?? 'Browser broker request failed'
-          )
+          message.error?.code === 'resume-required'
+            ? new BrowserBrokerResumeRequiredError()
+            : new BrowserBrokerError(
+                message.error?.code ?? 'invalid-state',
+                message.error?.message ?? 'Browser broker request failed'
+              )
         )
       }
       return

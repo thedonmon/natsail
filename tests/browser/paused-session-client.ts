@@ -2,13 +2,15 @@ import { createElement } from 'react'
 import { createRoot } from 'react-dom/client'
 
 import {
+  BrowserBrokerError,
   createBrowserBrokerClient,
   createSharedWorkerConnector,
+  type BrowserBrokerDelivery,
   type BrowserBrokerStats,
 } from '@natsail/browser-broker'
 import { createNatsRuntime } from '@natsail/core'
 import { NatsProvider, useNatsSession } from '@natsail/react'
-import { createSessionRegistry } from '@natsail/session'
+import { createSessionRegistry, type SessionSource } from '@natsail/session'
 import workerUrl from './nats-shared-worker.ts?sharedworker&url'
 
 const encoder = new TextEncoder()
@@ -31,15 +33,31 @@ void (async () => {
     heartbeatIntervalMs: 250,
     requestTimeoutMs: 2_000,
   })
-  const source = client.createSource({ key: 'acceptance-events', contract: 'core-text:v1' })
+  const key = new URLSearchParams(location.search).get('source') ?? 'acceptance-events'
+  const brokerSource = client.createSource({
+    key,
+    contract: key.startsWith('jetstream:') ? 'jetstream-text:v1' : 'core-text:v1',
+  })
+  // Every delivery this tab's sessions applied, across every lease.
+  const delivered: string[] = []
+  const source: SessionSource<BrowserBrokerDelivery> = (accept) =>
+    brokerSource(async (delivery) => {
+      delivered.push(decoder.decode(delivery.data))
+      await accept(delivery)
+    })
   // Tabs reach NATS only through the broker; the provider runtime is never connected.
   const runtime = createNatsRuntime({
     connect: () => Promise.reject(new Error('This tab reaches NATS through the browser broker')),
   })
 
   function Events() {
-    const snapshot = useNatsSession('acceptance-events', source, { notifications: 'immediate' })
-    const value = snapshot.value ? decoder.decode(snapshot.value.data) : ''
+    const snapshot = useNatsSession(key, source, { notifications: 'immediate' })
+    const value =
+      snapshot.error instanceof BrowserBrokerError
+        ? snapshot.error.code
+        : snapshot.value
+          ? decoder.decode(snapshot.value.data)
+          : ''
     return createElement('output', null, `${snapshot.phase}:${value}`)
   }
 
@@ -60,6 +78,7 @@ void (async () => {
     publish: (value) => client.publish('publish-acceptance-event', encoder.encode(value)),
     stats: () => client.stats(),
     sessionPhase: () => sessions.inspect().sessions[0]?.phase ?? 'released',
+    delivered: () => [...delivered],
   }
   document.documentElement.dataset.natsailPausedSessionReady = 'true'
 })()
@@ -72,6 +91,7 @@ declare global {
       stats(): Promise<BrowserBrokerStats>
       /** The tab registry's session phase; `live` once the worker source is ready. */
       sessionPhase(): string
+      delivered(): string[]
     }
   }
 }

@@ -59,7 +59,7 @@ What the page receives when it comes back depends on the source:
 - A reducing JetStream session rebuilds its state from its configured start. Nothing is lost or applied twice, but the whole retained history is replayed.
 - A Core subscription, or any other source without a checkpoint, misses every message published while it was released. That is fine for presence, typing indicators and other live state. Do not use it for chat history or anything else where a missed message matters.
 
-Through `@natsail/browser-broker`, a hidden tab detaches its leases the same way, but a returning tab attaches a new lease without a cursor and misses what was published while it was hidden. See the [browser broker guide](https://github.com/thedonmon/natsail/blob/main/packages/browser-broker/README.md).
+Through `@natsail/browser-broker`, a hidden tab detaches its leases the same way. A returning tab continues after the last cursor it applied; see [leaving and returning](https://github.com/thedonmon/natsail/blob/main/packages/browser-broker/README.md#leaving-and-returning).
 
 If the session fails while this hook has released it, because another hook kept the session open, the hook shows the error when the page is visible again and it acquires the session.
 

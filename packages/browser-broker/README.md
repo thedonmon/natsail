@@ -100,8 +100,6 @@ Queue limits apply independently to each tab and include its pending items plus 
 
 If source attachment or a tab's downstream handler fails, the client detaches that subscription instead of leaving an unacknowledged host reference behind. Credential updates notify every listener with a separate byte copy. If any listener rejects the revision, the broker invalidates only that tenant/auth identity and leaves other identities live.
 
-A hidden tab can give up its sources with `pauseWhenHidden` from `@natsail/react`. When the tab's own session closes, its lease detaches from the worker. The worker keeps the physical source while another tab is attached, and tears it down `idleTeardownMs` after the last tab detaches. When the tab is visible again, its hook acquires the session and the client attaches a new lease. That lease starts without a cursor: it receives deliveries from the moment it attaches, so the tab misses what was published while it was hidden, even when another tab kept the source open. The exception is a physical source that was torn down and is recreated for this tab, if the worker's `createSource` resumes it from its own checkpoint. Use it for presence and other live state, not for history the tab must not miss.
-
 SharedWorker is not available in every browser or embedding mode. Non-strict applications can supply an explicit tab-local fallback that uses the same protocol and SessionSource contract:
 
 ```ts
@@ -116,6 +114,42 @@ const client = await createBrowserBrokerClient({
 ```
 
 Use `strict: true` when opening a separate per-tab runtime would violate connection, consumer, or cost limits.
+
+## Leaving and returning
+
+A source from `client.createSource()` remembers the cursor of the last delivery its tab applied. When a session closes and later acquires the same source again, for example after `pauseWhenHidden` from `@natsail/react` released it in a hidden tab, the new lease continues after that cursor. Nothing is skipped and nothing is applied twice:
+
+- If another tab kept the physical source open, the worker replays the retained deliveries after the cursor.
+- If the worker tore the source down, `idleTeardownMs` after the last tab detached, it creates the source again and passes the cursor to `createSource` as `resumeAfter`. A JetStream source starts after it.
+
+When the cursor can no longer be served, the lease fails with `BrowserBrokerResumeRequiredError` (code `resume-required`) and the session shows that error. This happens when the worker no longer retains the cursor, or when `createSource` fails with `BrowserBrokerResumeRequiredError`, for example because the stream was purged or retention removed the cursor. The source forgets that cursor, so the next lease starts from the live position instead of failing again. Rebuild any state the tab derived from earlier deliveries.
+
+```ts
+createSource: ({ descriptor, resumeAfter }) => {
+  const source = createJetStreamSessionSource(runtime, {
+    ...streamOptionsFor(descriptor),
+    // A store that loads `resumeAfter` (stream, epoch, sequence) as its checkpoint.
+    resume: { key: descriptor.key, store: checkpointFrom(resumeAfter) },
+  })
+  return (accept) => {
+    const lease = source((delivery) => accept({ data: delivery.value, cursor: delivery.cursor }))
+    const resumeRequired = (error: unknown): never => {
+      throw error instanceof JetStreamResumeError && error.code === 'retention-gap'
+        ? new BrowserBrokerResumeRequiredError(resumeAfter)
+        : error
+    }
+    return {
+      ready: lease.ready.catch(resumeRequired),
+      closed: lease.closed.catch(resumeRequired),
+      close: () => lease.close(),
+    }
+  }
+}
+```
+
+A Core source has no cursor, so a returning tab receives only what is published after it attaches.
+
+A tab that folds deliveries with `createReducingSessionSource()` starts each lease from `initialState()`, so after a resumed lease it holds only the deliveries it missed. Keep that state outside the session, or fold it in the worker and deliver the whole state.
 
 ## Protocol v1
 
