@@ -158,7 +158,7 @@ it('lets a hook release sooner than the provider default', async () => {
 it('never opens the session when it mounts on a hidden page with no delay', async () => {
   const chat = leaseSource()
   setPageVisibility('hidden')
-  await renderInProvider(createElement(Probe, { label: 'a', source: chat.source }), {
+  const view = await renderInProvider(createElement(Probe, { label: 'a', source: chat.source }), {
     pauseWhenHidden: { afterMs: 0 },
   })
   await advance(0)
@@ -166,6 +166,7 @@ it('never opens the session when it mounts on a hidden page with no delay', asyn
   expect(chat.counts.starts).toBe(0)
   await changeVisibility('visible')
   expect(chat.counts.starts).toBe(1)
+  await view.unmount()
 })
 
 it('releases an unselected panel while paused and resumes it when selected again', async () => {
@@ -181,6 +182,8 @@ it('releases an unselected panel while paused and resumes it when selected again
 
   await view.render(panel(false))
   expect(chat.counts).toEqual({ starts: 2, closes: 1 })
+  // The reacquired session has no value yet, so the panel keeps showing the last one.
+  expect(view.container.textContent).toBe('a:live:one|')
   await chat.deliver('two')
   expect(view.container.textContent).toBe('a:live:two|')
   await view.unmount()
