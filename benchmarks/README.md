@@ -17,3 +17,15 @@ pnpm --silent benchmark -- --replay=1000,5000 --bursts=100,500 --batch-size=256 
 The JSON schema is identified by `schemaVersion`. Every RxJS and Effect result reports deliveries, downstream emissions, completed reducer commits verified by the final downstream cursor, replay time, the longest synchronous reducer slice, observed batch sizes, cooperative yield count, average/minimum/maximum duration, throughput, and a checksum taken from the final emitted state. Counts and batch sizes describe one scenario run; timings are aggregated across the requested iterations.
 
 This is a local synthetic adapter-path comparison, not a NATS server-throughput claim or a representative hardware baseline. Use the RxJS and Effect browser labs for end-to-end retained replay, adapter batching, telemetry, and rendering measurements.
+
+## Browser broker fan-out
+
+`benchmarks/browser-broker-fanout.mjs` measures the SharedWorker host's per-delivery cost as the tab count grows. It drives a real `createBrowserBrokerWorker` host through fake MessagePorts: one physical source, every tab subscribed to it, and every batch acknowledged as soon as it is posted. It reports nanoseconds per delivery and per tab delivery.
+
+```sh
+pnpm --silent --filter @natsail/browser-broker... build
+node benchmarks/browser-broker-fanout.mjs --tabs=10,100,500 --deliveries=10000
+node benchmarks/browser-broker-fanout.mjs --telemetry=on
+```
+
+The per-tab cost should stay flat as tabs grow. A rising per-tab cost means some delivery, flush, or acknowledgement path walks every subscription.

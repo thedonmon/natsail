@@ -8,17 +8,25 @@ import {
   createTabLocalBrokerConnector,
   NATS_BROWSER_BROKER_PROTOCOL,
   NATS_BROWSER_BROKER_PROTOCOL_VERSION,
-  parseBrowserBrokerCommand,
-  parseBrowserBrokerMessage,
+  type BrowserBrokerBatchMessage,
+  type BrowserBrokerCommand,
   type BrowserBrokerCredentialSnapshot,
   type BrowserBrokerCursor,
   type BrowserBrokerDelivery,
+  type BrowserBrokerErrorCode,
+  type BrowserBrokerMessage,
+  type BrowserBrokerResult,
   type BrowserBrokerSourceContext,
   type BrowserBrokerSourceFactory,
+  type BrowserBrokerStateMessage,
   type BrowserBrokerWorkerHost,
 } from '@natsail/browser-broker'
 import type { NatsailTelemetryEvent, SubscriptionLease } from '@natsail/core'
-import { createSessionRegistry, type SessionRegistry } from '@natsail/session'
+import {
+  createSessionRegistry,
+  type SessionDefinition,
+  type SessionRegistry,
+} from '@natsail/session'
 
 const identity = { tenant: 'tenant-a', authenticationContext: 'browser-user-v1' }
 const descriptor = { key: 'conversation', contract: 'conversation-events:v1' }
@@ -81,6 +89,8 @@ function controlledSource() {
         data: encoder.encode(value),
         ...(activeCursor === undefined ? {} : { cursor: activeCursor }),
       }),
+    deliver: (source: number, delivery: unknown) =>
+      accepts[source]!(delivery as BrowserBrokerDelivery),
   }
 }
 
@@ -107,79 +117,1320 @@ async function closeAll(
   await Promise.all(sessions.map((registry) => registry.close()))
 }
 
-describe('@natsail/browser-broker', () => {
-  it('validates protocol version and every command shape', () => {
-    expect(() =>
-      parseBrowserBrokerCommand({
-        protocol: NATS_BROWSER_BROKER_PROTOCOL,
-        version: 2,
-        type: 'stats',
-        requestId: 1,
-      })
-    ).toThrow(expect.objectContaining({ code: 'protocol-version' }))
+const protocolEnvelope = {
+  protocol: NATS_BROWSER_BROKER_PROTOCOL,
+  version: NATS_BROWSER_BROKER_PROTOCOL_VERSION,
+}
 
-    expect(() =>
-      parseBrowserBrokerCommand({
-        protocol: NATS_BROWSER_BROKER_PROTOCOL,
-        version: NATS_BROWSER_BROKER_PROTOCOL_VERSION,
-        type: 'ack',
-        requestId: 1,
-        subscriptionId: 'source-1',
-        batchId: 0,
-      })
-    ).toThrow(expect.objectContaining({ code: 'invalid-command' }))
+function credentialBuffer(revision = 1): ArrayBuffer {
+  return encoder.encode(`credential-${revision}`).slice().buffer
+}
 
-    expect(() =>
-      parseBrowserBrokerCommand({
-        protocol: NATS_BROWSER_BROKER_PROTOCOL,
-        version: NATS_BROWSER_BROKER_PROTOCOL_VERSION,
-        type: 'attach',
-        requestId: 1,
-        subscriptionId: 'source-1',
-        source: descriptor,
-      })
-    ).toThrow(expect.objectContaining({ code: 'invalid-command' }))
+const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
 
-    expect(
-      parseBrowserBrokerCommand({
-        protocol: NATS_BROWSER_BROKER_PROTOCOL,
-        version: NATS_BROWSER_BROKER_PROTOCOL_VERSION,
-        type: 'hello',
-        requestId: 1,
-        identity,
-        credentialRevision: 1,
-        credentials: new ArrayBuffer(0),
-      })
-    ).toMatchObject({ type: 'hello', identity })
-
-    const result = {
-      protocol: NATS_BROWSER_BROKER_PROTOCOL,
-      version: NATS_BROWSER_BROKER_PROTOCOL_VERSION,
-      type: 'result',
-      requestId: 1,
+function keyedSource(options: { readonly rejectCredentialUpdates?: boolean } = {}) {
+  const live = new Map<
+    string,
+    {
+      readonly accept: (delivery: BrowserBrokerDelivery) => Promise<void>
+      readonly fail: (error: Error) => void
     }
-    expect(() =>
-      parseBrowserBrokerMessage({
-        ...result,
+  >()
+  const failingStarts = new Map<string, BrowserBrokerDelivery>()
+  const deferredStarts = new Map<string, Promise<void>>()
+  const heldCloses = new Map<string, Promise<void>>()
+  let starts = 0
+  let closes = 0
+  const factory: BrowserBrokerSourceFactory = (context) => {
+    if (options.rejectCredentialUpdates) {
+      context.credentials.subscribe(() => {
+        throw new Error('credentials rejected')
+      })
+    }
+    return (accept) => {
+      starts += 1
+      const key = context.descriptor.key
+      let resolveClosed!: () => void
+      let rejectClosed!: (error: Error) => void
+      const closed = new Promise<void>((resolve, reject) => {
+        resolveClosed = resolve
+        rejectClosed = reject
+      })
+      live.set(key, { accept, fail: rejectClosed })
+      const close = async () => {
+        closes += 1
+        const held = heldCloses.get(key)
+        heldCloses.delete(key)
+        await held
+        resolveClosed()
+      }
+      const ready = deferredStarts.get(key)
+      deferredStarts.delete(key)
+      if (ready) return { ready, closed, close }
+      const delivery = failingStarts.get(key)
+      if (delivery === undefined) return { ready: Promise.resolve(), closed, close }
+      failingStarts.delete(key)
+      void accept(delivery)
+      return { ready: Promise.reject(new Error('source did not open')), closed, close }
+    }
+  }
+  return {
+    factory,
+    get starts() {
+      return starts
+    },
+    get closes() {
+      return closes
+    },
+    emit: (key: string, data: Uint8Array, activeCursor: BrowserBrokerCursor) =>
+      live.get(key)?.accept({ data, cursor: activeCursor }) ?? Promise.resolve(),
+    fail: (key: string) => live.get(key)?.fail(new Error('upstream failed')),
+    /** The next start of this source delivers one item and then fails to become ready. */
+    failNextStart: (key: string, delivery: BrowserBrokerDelivery) => {
+      failingStarts.set(key, delivery)
+    },
+    /** The next start of this source becomes ready only when the test settles it. */
+    deferNextStart: (key: string) => {
+      let resolve!: () => void
+      let reject!: (error: Error) => void
+      deferredStarts.set(
+        key,
+        new Promise<void>((resolvePromise, rejectPromise) => {
+          resolve = resolvePromise
+          reject = rejectPromise
+        })
+      )
+      return { resolve, reject }
+    },
+    /** The next close of this source's lease finishes only when released. */
+    holdNextClose: (key: string) => {
+      let release!: () => void
+      heldCloses.set(
+        key,
+        new Promise<void>((resolve) => {
+          release = resolve
+        })
+      )
+      return release
+    },
+  }
+}
+
+interface FakeTab {
+  readonly port: MessagePort
+  readonly results: BrowserBrokerResult[]
+  readonly states: BrowserBrokerStateMessage[]
+  /** Batches received and not yet acknowledged, by subscription. */
+  readonly batches: Map<string, BrowserBrokerBatchMessage[]>
+  /** When set, the worker's next post to this tab throws, as a closed port does. */
+  broken: boolean
+  /** Breaks the port at the first post this predicate matches. */
+  failOn?: (message: BrowserBrokerMessage) => boolean
+  /** Throws for posts this predicate matches without breaking the port. */
+  throwOn?: (message: BrowserBrokerMessage) => boolean
+  post(data: unknown): void
+  send(command: Record<string, unknown>): Promise<BrowserBrokerResult>
+  hello(revision?: number): Promise<BrowserBrokerResult>
+  attach(subscriptionId: string, key: string): Promise<BrowserBrokerResult>
+}
+
+// A tab speaking the raw protocol to a real worker host through a synchronous fake port.
+function fakeTab(host: BrowserBrokerWorkerHost): FakeTab {
+  let nextRequestId = 1
+  const waiting = new Map<number, (result: BrowserBrokerResult) => void>()
+  const tab: FakeTab = {
+    results: [],
+    states: [],
+    batches: new Map(),
+    broken: false,
+    port: {
+      onmessage: null,
+      onmessageerror: null,
+      start: () => undefined,
+      close: () => undefined,
+      postMessage: (message: BrowserBrokerMessage) => {
+        if (tab.failOn?.(message)) tab.broken = true
+        if (tab.broken) throw new Error('The tab port is closed')
+        if (tab.throwOn?.(message)) throw new Error('The message could not be cloned')
+        if (message.type === 'result') {
+          tab.results.push(message)
+          waiting.get(message.requestId)?.(message)
+          waiting.delete(message.requestId)
+        } else if (message.type === 'batch') {
+          const pending = tab.batches.get(message.subscriptionId) ?? []
+          tab.batches.set(message.subscriptionId, [...pending, message])
+        } else {
+          tab.states.push(message)
+          if (message.state === 'resume-required') tab.batches.delete(message.subscriptionId)
+        }
+      },
+    } as unknown as MessagePort,
+    post: (data) => tab.port.onmessage!.call(tab.port, { data } as MessageEvent),
+    send: (command) => {
+      const requestId = nextRequestId++
+      return new Promise((resolve) => {
+        waiting.set(requestId, resolve)
+        tab.post({ ...protocolEnvelope, requestId, ...command })
+      })
+    },
+    hello: (revision = 1) =>
+      tab.send({
+        type: 'hello',
+        identity,
+        credentialRevision: revision,
+        credentials: credentialBuffer(revision),
+      }),
+    attach: (subscriptionId, key) =>
+      tab.send({
+        type: 'attach',
+        subscriptionId,
+        source: { key, contract: 'events:v1' },
+        reattach: false,
+      }),
+  }
+  host.connect(tab.port)
+  return tab
+}
+
+// Acknowledges every batch until the worker has nothing left to send, counting what it held.
+async function drainQueues(tabs: readonly FakeTab[]) {
+  let queuedItems = 0
+  let queuedBytes = 0
+  for (const tab of tabs) {
+    for (const subscriptionId of [...tab.batches.keys()]) {
+      const next = () => tab.batches.get(subscriptionId)?.shift()
+      for (let batch = next(); batch; batch = next()) {
+        queuedItems += batch.items.length
+        for (const item of batch.items) queuedBytes += item.data.byteLength
+        const result = await tab.send({
+          type: 'ack',
+          subscriptionId,
+          batchId: batch.batchId,
+          cursor: batch.items.at(-1)!.cursor,
+        })
+        expect(result).toMatchObject({ ok: true })
+      }
+    }
+  }
+  return { queuedItems, queuedBytes }
+}
+
+function seededRandom(seed: number): () => number {
+  let state = seed >>> 0
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0
+    let value = Math.imul(state ^ (state >>> 15), 1 | state)
+    value ^= value + Math.imul(value ^ (value >>> 7), 61 | value)
+    return ((value ^ (value >>> 14)) >>> 0) / 4_294_967_296
+  }
+}
+
+interface QueueScenarioCoverage {
+  resumeRequired: number
+  sourceErrors: number
+  closedMidFlush: number
+  detachedWithQueue: number
+  reconnects: number
+  failedStartsWithQueue: number
+  invalidatedWithQueue: number
+  brokenOnAttachState: number
+  brokenOnRetainedBatch: number
+}
+
+async function runQueueScenario(seed: number, coverage: QueueScenarioCoverage): Promise<void> {
+  const random = seededRandom(seed)
+  const pick = <T>(values: readonly T[]): T => values[Math.floor(random() * values.length)]!
+  const maxTabQueueItems = 6
+  let now = 0
+  const source = keyedSource({ rejectCredentialUpdates: true })
+  const sessions = createSessionRegistry()
+  const telemetryEnabled = seed % 2 === 0
+  const gauges = new Map<string, number>()
+  const host = createBrowserBrokerWorker({
+    sessions,
+    createSource: source.factory,
+    sweepIntervalMs: 0,
+    clientTimeoutMs: 1_000,
+    maxTabQueueItems,
+    maxTabQueueBytes: 160,
+    maxBatchItems: 2,
+    maxBatchBytes: 64,
+    maxRetainedItems: 4,
+    telemetryClock: { now: () => now },
+    ...(telemetryEnabled
+      ? {
+          telemetry: {
+            record: (event: NatsailTelemetryEvent) => {
+              if (event.type === 'gauge') gauges.set(event.name, event.value)
+            },
+          },
+        }
+      : {}),
+  })
+  const expectQueueGauges = () => {
+    if (!telemetryEnabled) return
+    const stats = host.inspect()
+    expect({
+      queuedItems: gauges.get('natsail.browser.broker.queue.depth') ?? 0,
+      queuedBytes: gauges.get('natsail.browser.broker.queue.bytes') ?? 0,
+    }).toEqual({ queuedItems: stats.queuedItems, queuedBytes: stats.queuedBytes })
+  }
+  const keys = ['alpha', 'beta']
+  let revision = 1
+  interface ModelTab {
+    readonly tab: FakeTab
+    readonly subscriptions: Map<string, string>
+    readonly acked: Map<string, BrowserBrokerCursor>
+  }
+  let tabs: ModelTab[] = []
+  const sequences = new Map<string, number>()
+  let nextSubscription = 1
+  const live = () => tabs.filter((model) => !model.tab.broken)
+  const lagged = (model: ModelTab, subscriptionId: string) =>
+    model.tab.states.some(
+      (state) => state.subscriptionId === subscriptionId && state.state === 'resume-required'
+    )
+
+  const openTab = async (): Promise<ModelTab> => {
+    const model: ModelTab = { tab: fakeTab(host), subscriptions: new Map(), acked: new Map() }
+    expect(await model.tab.hello(revision)).toMatchObject({ ok: true })
+    tabs.push(model)
+    return model
+  }
+  const attach = async (
+    model: ModelTab,
+    key: string,
+    subscriptionId = `subscription-${nextSubscription++}`,
+    reattach = false
+  ) => {
+    const resumeAfter = model.acked.get(subscriptionId)
+    const result = await model.tab.send({
+      type: 'attach',
+      subscriptionId,
+      source: { key, contract: 'events:v1' },
+      reattach,
+      ...(resumeAfter === undefined ? {} : { resumeAfter }),
+    })
+    expect(result).toMatchObject({ ok: true })
+    model.subscriptions.set(subscriptionId, key)
+  }
+  const nextCursor = (key: string): BrowserBrokerCursor => {
+    const sequence = (sequences.get(key) ?? 0) + 1
+    sequences.set(key, sequence)
+    return { stream: key, sequence }
+  }
+  const emit = async (key: string, size: number) => {
+    const next = nextCursor(key)
+    await source.emit(key, new Uint8Array(size).fill(next.sequence % 256), next)
+    await settle()
+  }
+  const holdsQueue = (model: ModelTab) =>
+    [...model.tab.batches.values()].some((batches) => batches.length > 0)
+  const checkpoint = async () => {
+    now += 5_000
+    for (const model of live()) {
+      expect(await model.tab.send({ type: 'heartbeat' })).toMatchObject({ ok: true })
+    }
+    await settle()
+    await host.sweepIdleClients()
+    tabs = live()
+    const subscribedKeys = tabs.flatMap((model) => [...model.subscriptions.values()])
+    expect(host.inspect()).toMatchObject({
+      tabCount: tabs.length,
+      subscriptionCount: subscribedKeys.length,
+      physicalSourceCount: new Set(subscribedKeys).size,
+    })
+    const counted = host.inspect()
+    const recount = await drainQueues(tabs.map((model) => model.tab))
+    expect({ queuedItems: counted.queuedItems, queuedBytes: counted.queuedBytes }).toEqual(recount)
+    expect(host.inspect()).toMatchObject({ queuedItems: 0, queuedBytes: 0 })
+    expectQueueGauges()
+  }
+
+  for (let step = 0; step < 60; step += 1) {
+    const roll = random()
+    if (live().length === 0 || roll < 0.1) {
+      await attach(await openTab(), pick(keys))
+    } else {
+      const model = pick(live())
+      const subscriptionIds = [...model.subscriptions.keys()]
+      if (roll < 0.36) {
+        await emit(pick(keys), random() < 0.08 ? 80 : 1 + Math.floor(random() * 40))
+      } else if (roll < 0.52) {
+        const subscriptionId = [...model.tab.batches.keys()].find(
+          (id) => (model.tab.batches.get(id)?.length ?? 0) > 0
+        )
+        const batch = subscriptionId && model.tab.batches.get(subscriptionId)!.shift()
+        if (subscriptionId && batch) {
+          const ackCursor = batch.items.at(-1)!.cursor!
+          const result = await model.tab.send({
+            type: 'ack',
+            subscriptionId,
+            batchId: batch.batchId,
+            cursor: ackCursor,
+          })
+          expect(result).toMatchObject({ ok: true })
+          model.acked.set(subscriptionId, ackCursor)
+        }
+      } else if (roll < 0.58) {
+        const missing = keys.filter(
+          (key) => ![...model.subscriptions.values()].includes(key)
+        )
+        if (missing.length > 0) await attach(model, pick(missing))
+      } else if (roll < 0.64) {
+        if (subscriptionIds.length > 0) {
+          const subscriptionId = pick(subscriptionIds)
+          if ((model.tab.batches.get(subscriptionId)?.length ?? 0) > 0) {
+            coverage.detachedWithQueue += 1
+          }
+          const result = await model.tab.send({ type: 'detach', subscriptionId })
+          expect(result).toMatchObject({ ok: true })
+          model.subscriptions.delete(subscriptionId)
+          model.tab.batches.delete(subscriptionId)
+        }
+      } else if (roll < 0.67) {
+        expect(await model.tab.send({ type: 'close' })).toMatchObject({ ok: true })
+        tabs = tabs.filter((candidate) => candidate !== model)
+      } else if (roll < 0.71) {
+        const before = host.inspect().tabCount
+        model.tab.broken = true
+        if (subscriptionIds.length > 0) {
+          await emit(model.subscriptions.get(pick(subscriptionIds))!, 8)
+        }
+        if (host.inspect().tabCount < before) coverage.closedMidFlush += 1
+      } else if (roll < 0.74) {
+        source.fail(pick(keys))
+        await settle()
+      } else if (roll < 0.77) {
+        if (subscriptionIds.length > 0) {
+          const result = await model.tab.send({
+            type: 'restart',
+            subscriptionId: pick(subscriptionIds),
+          })
+          expect(result).toMatchObject({ ok: true })
+        }
+      } else if (roll < 0.82) {
+        // The source restarts, delivers to every subscriber, then never becomes ready.
+        const key = pick(keys)
+        if (![...model.subscriptions.values()].includes(key)) {
+          source.failNextStart(key, { data: new Uint8Array(4).fill(7), cursor: nextCursor(key) })
+          source.fail(key)
+          await settle()
+          const subscriptionId = `subscription-${nextSubscription++}`
+          const result = await model.tab.send({
+            type: 'attach',
+            subscriptionId,
+            source: { key, contract: 'events:v1' },
+            reattach: true,
+          })
+          expect(result).toMatchObject({ ok: false, error: { code: 'source-failed' } })
+          if ((model.tab.batches.get(subscriptionId)?.length ?? 0) > 0) {
+            coverage.failedStartsWithQueue += 1
+          }
+          model.tab.batches.delete(subscriptionId)
+        }
+      } else if (roll < 0.86) {
+        // Every open source rejects new credentials, which closes the identity on every port.
+        const queued = live().some(holdsQueue)
+        revision += 1
+        const result = await model.tab.send({
+          type: 'refresh-credentials',
+          credentialRevision: revision,
+          credentials: credentialBuffer(revision),
+        })
+        if (!result.ok) {
+          expect(result).toMatchObject({ error: { code: 'source-failed' } })
+          if (queued) coverage.invalidatedWithQueue += 1
+          await settle()
+          for (const other of live()) {
+            other.subscriptions.clear()
+            other.acked.clear()
+            other.tab.batches.clear()
+            expect(await other.tab.hello(revision)).toMatchObject({ ok: true })
+          }
+        }
+      } else if (roll < 0.91) {
+        // The port breaks while attach posts its state or replays retained history.
+        const missing = keys.filter((key) => ![...model.subscriptions.values()].includes(key))
+        if (missing.length > 0) {
+          const key = pick(missing)
+          const breaksOn = pick(['state', 'batch'] as const)
+          model.tab.failOn = (message) => {
+            if (message.type !== breaksOn) return false
+            if (breaksOn === 'state') coverage.brokenOnAttachState += 1
+            else coverage.brokenOnRetainedBatch += 1
+            return true
+          }
+          const sequence = sequences.get(key) ?? 0
+          model.tab.post({
+            ...protocolEnvelope,
+            requestId: 1_000_000 + step,
+            type: 'attach',
+            subscriptionId: `subscription-${nextSubscription++}`,
+            source: { key, contract: 'events:v1' },
+            reattach: true,
+            ...(sequence > 2 ? { resumeAfter: { stream: key, sequence: sequence - 2 } } : {}),
+          })
+          await settle()
+          model.tab.broken = true
+        }
+      } else {
+        // Reconnect: the old port goes silent and a new port reattaches from acknowledged cursors.
+        model.tab.broken = true
+        const replacement = await openTab()
+        for (const [subscriptionId, key] of model.subscriptions) {
+          if (lagged(model, subscriptionId)) continue
+          const acked = model.acked.get(subscriptionId)
+          if (acked) replacement.acked.set(subscriptionId, acked)
+          await attach(replacement, key, subscriptionId, true)
+        }
+        coverage.reconnects += 1
+      }
+    }
+    await settle()
+    expectQueueGauges()
+    if (step % 10 === 9) await checkpoint()
+  }
+  await checkpoint()
+  for (const model of tabs) {
+    for (const state of model.tab.states) {
+      if (state.state === 'resume-required') coverage.resumeRequired += 1
+      if (state.state === 'error') coverage.sourceErrors += 1
+    }
+  }
+
+  // Each tab's own counter decides lag: exactly maxTabQueueItems unacknowledged items fit.
+  if (tabs.length === 0) await openTab()
+  for (const model of tabs) await attach(model, 'gamma', `gamma-${tabs.indexOf(model)}`)
+  for (let index = 0; index < maxTabQueueItems; index += 1) await emit('gamma', 1)
+  expect(tabs.filter((model) => lagged(model, `gamma-${tabs.indexOf(model)}`))).toEqual([])
+  await emit('gamma', 1)
+  expect(tabs.filter((model) => lagged(model, `gamma-${tabs.indexOf(model)}`))).toEqual(tabs)
+
+  // The encoded-byte bound is per tab too: four 40-byte items fill 160 bytes, a fifth lags.
+  for (const model of tabs) await attach(model, 'delta', `delta-${tabs.indexOf(model)}`)
+  for (let index = 0; index < 4; index += 1) await emit('delta', 40)
+  expect(tabs.filter((model) => lagged(model, `delta-${tabs.indexOf(model)}`))).toEqual([])
+  await emit('delta', 40)
+  expect(tabs.filter((model) => lagged(model, `delta-${tabs.indexOf(model)}`))).toEqual(tabs)
+
+  // Closing the host with items still queued releases every counter.
+  for (const model of tabs) await attach(model, 'epsilon', `epsilon-${tabs.indexOf(model)}`)
+  await emit('epsilon', 3)
+  await emit('epsilon', 3)
+  expect(host.inspect()).toMatchObject({
+    queuedItems: 2 * tabs.length,
+    queuedBytes: 6 * tabs.length,
+  })
+  expectQueueGauges()
+  await host.close()
+  expect(host.inspect()).toMatchObject({
+    tabCount: 0,
+    physicalSourceCount: 0,
+    subscriptionCount: 0,
+    queuedItems: 0,
+    queuedBytes: 0,
+  })
+  expectQueueGauges()
+  await sessions.close()
+}
+
+// A worker that accepts every command and lets the test post arbitrary messages back.
+function fakeWorkerPort(stats: unknown = {
+  tabCount: 1,
+  activeConnectionCount: 0,
+  physicalSourceCount: 0,
+  subscriptionCount: 0,
+  queuedItems: 0,
+  queuedBytes: 0,
+}) {
+  const commands: BrowserBrokerCommand[] = []
+  let port: MessagePort | undefined
+  return {
+    commands,
+    connect: () => {
+      const channel = new MessageChannel()
+      port = channel.port1
+      port.onmessage = (event: MessageEvent<BrowserBrokerCommand>) => {
+        const command = event.data
+        commands.push(command)
+        const result = command.type === 'stats' ? stats : undefined
+        port!.postMessage({
+          ...protocolEnvelope,
+          type: 'result',
+          requestId: command.requestId,
+          ok: true,
+          ...(result === undefined ? {} : { result }),
+        })
+      }
+      return channel.port2
+    },
+    post: (message: unknown) => port!.postMessage(message),
+    close: () => port?.close(),
+  }
+}
+
+describe('@natsail/browser-broker', () => {
+  it('answers malformed commands with exact error codes and keeps serving every tab', async () => {
+    const source = keyedSource()
+    const sessions = createSessionRegistry()
+    const host = createBrowserBrokerWorker({
+      sessions,
+      createSource: source.factory,
+      sweepIntervalMs: 0,
+    })
+    const tab = fakeTab(host)
+    const bystander = fakeTab(host)
+    expect(await bystander.hello()).toMatchObject({ ok: true })
+    expect(await bystander.attach('subscription-1', 'alpha')).toMatchObject({ ok: true })
+
+    expect(await tab.attach('subscription-1', 'alpha')).toMatchObject({
+      ok: false,
+      error: { code: 'not-connected' },
+    })
+    expect(await tab.hello()).toMatchObject({ ok: true })
+
+    const attach = {
+      type: 'attach',
+      subscriptionId: 'subscription-2',
+      source: { key: 'alpha', contract: 'events:v1' },
+      reattach: false,
+    }
+    const cases: Array<[string, Record<string, unknown>, BrowserBrokerErrorCode]> = [
+      ['unsupported version', { version: 2, type: 'stats' }, 'protocol-version'],
+      ['unknown protocol', { protocol: 'other-protocol', type: 'stats' }, 'invalid-command'],
+      ['unknown command type', { type: 'subscribe' }, 'invalid-command'],
+      ['ack without a batch id', { type: 'ack', subscriptionId: 'subscription-1' }, 'invalid-command'],
+      [
+        'ack with batch id 0',
+        { type: 'ack', subscriptionId: 'subscription-1', batchId: 0 },
+        'invalid-command',
+      ],
+      [
+        'ack with a string cursor sequence',
+        {
+          type: 'ack',
+          subscriptionId: 'subscription-1',
+          batchId: 1,
+          cursor: { stream: 'alpha', sequence: '1' },
+        },
+        'invalid-command',
+      ],
+      ['attach without reattach', { ...attach, reattach: undefined }, 'invalid-command'],
+      ['attach with an array source', { ...attach, source: [] }, 'invalid-command'],
+      [
+        'attach with an empty source key',
+        { ...attach, source: { key: '', contract: 'events:v1' } },
+        'invalid-command',
+      ],
+      [
+        'attach with an unsafe resume sequence',
+        { ...attach, resumeAfter: { stream: 'alpha', sequence: 2 ** 53 } },
+        'invalid-command',
+      ],
+      [
+        'attach with an empty cursor epoch',
+        { ...attach, resumeAfter: { stream: 'alpha', sequence: 1, epoch: '' } },
+        'invalid-command',
+      ],
+      ['detach with a numeric subscription id', { type: 'detach', subscriptionId: 7 }, 'invalid-command'],
+      [
+        'publish with typed-array data',
+        { type: 'publish', operation: 'send', data: new Uint8Array(1) },
+        'invalid-command',
+      ],
+      ['request without an operation', { type: 'request', data: new ArrayBuffer(0) }, 'invalid-command'],
+      [
+        'refresh with a negative revision',
+        { type: 'refresh-credentials', credentialRevision: -1, credentials: credentialBuffer() },
+        'invalid-command',
+      ],
+      [
+        'refresh with an unsafe revision',
+        {
+          type: 'refresh-credentials',
+          credentialRevision: Number.MAX_SAFE_INTEGER + 1,
+          credentials: credentialBuffer(),
+        },
+        'invalid-command',
+      ],
+      [
+        'hello with string credentials',
+        { type: 'hello', identity, credentialRevision: 1, credentials: 'credential-1' },
+        'invalid-command',
+      ],
+      [
+        'a second hello',
+        { type: 'hello', identity, credentialRevision: 1, credentials: credentialBuffer() },
+        'invalid-state',
+      ],
+    ]
+    for (const [name, command, code] of cases) {
+      expect(await tab.send(command), name).toMatchObject({ ok: false, error: { code } })
+    }
+
+    // Without a usable requestId the worker cannot address a reply, so it drops the command.
+    const answered = tab.results.length
+    for (const data of [
+      null,
+      'stats',
+      [],
+      { ...protocolEnvelope, type: 'stats' },
+      { ...protocolEnvelope, type: 'stats', requestId: 0 },
+      { ...protocolEnvelope, type: 'stats', requestId: '9' },
+      { ...protocolEnvelope, type: 'stats', requestId: 1.5 },
+      { ...protocolEnvelope, type: 'stats', requestId: 2 ** 53 },
+    ]) {
+      tab.post(data)
+    }
+    expect(await tab.send({ type: 'stats' })).toMatchObject({
+      ok: true,
+      result: { tabCount: 2, subscriptionCount: 1 },
+    })
+    expect(tab.results.slice(answered)).toHaveLength(1)
+
+    expect(await tab.attach('subscription-1', 'alpha')).toMatchObject({ ok: true })
+    await source.emit('alpha', encoder.encode('still-served'), cursor(1))
+    for (const receiver of [tab, bystander]) {
+      const [batch] = receiver.batches.get('subscription-1')!
+      expect(decoder.decode(batch!.items[0]!.data)).toBe('still-served')
+    }
+    expect(await drainQueues([tab, bystander])).toEqual({ queuedItems: 2, queuedBytes: 24 })
+
+    await host.close()
+    await sessions.close()
+  })
+
+  it.each([
+    [
+      'an unsupported protocol version',
+      { ...protocolEnvelope, version: 2, type: 'state', subscriptionId: 'x', state: 'live' },
+      'protocol-version',
+    ],
+    ['a non-object message', 'garbage', 'invalid-state'],
+    [
+      'a batch without items',
+      { ...protocolEnvelope, type: 'batch', subscriptionId: 'subscription-1', batchId: 1, items: [] },
+      'invalid-state',
+    ],
+    [
+      'a batch item with typed-array data',
+      {
+        ...protocolEnvelope,
+        type: 'batch',
+        subscriptionId: 'subscription-1',
+        batchId: 1,
+        items: [{ data: new Uint8Array(1) }],
+      },
+      'invalid-state',
+    ],
+    [
+      'a batch with batch id 0',
+      {
+        ...protocolEnvelope,
+        type: 'batch',
+        subscriptionId: 'subscription-1',
+        batchId: 0,
+        items: [{ data: new ArrayBuffer(1) }],
+      },
+      'invalid-state',
+    ],
+    [
+      'an unknown source state',
+      { ...protocolEnvelope, type: 'state', subscriptionId: 'subscription-1', state: 'paused' },
+      'invalid-state',
+    ],
+    [
+      'a state with a negative cursor sequence',
+      {
+        ...protocolEnvelope,
+        type: 'state',
+        subscriptionId: 'subscription-1',
+        state: 'live',
+        cursor: { stream: 'alpha', sequence: -1 },
+      },
+      'invalid-state',
+    ],
+    [
+      'a successful result carrying an error',
+      {
+        ...protocolEnvelope,
+        type: 'result',
+        requestId: 999,
         ok: true,
         error: { code: 'unavailable', message: 'contradiction' },
-      })
-    ).toThrow(expect.objectContaining({ code: 'invalid-state' }))
-    expect(() => parseBrowserBrokerMessage({ ...result, ok: false })).toThrow(
-      expect.objectContaining({ code: 'invalid-state' })
-    )
-    expect(() =>
-      parseBrowserBrokerMessage({
-        ...result,
+      },
+      'invalid-state',
+    ],
+    [
+      'a failed result with an unknown code',
+      {
+        ...protocolEnvelope,
+        type: 'result',
+        requestId: 999,
         ok: false,
-        result: 'contradiction',
-        error: { code: 'unavailable', message: 'failed' },
-      })
-    ).toThrow(expect.objectContaining({ code: 'invalid-state' }))
-    expect(parseBrowserBrokerMessage({ ...result, ok: true, result: 'accepted' })).toMatchObject({
-      ok: true,
-      result: 'accepted',
+        error: { code: 'teapot', message: 'unknown' },
+      },
+      'invalid-state',
+    ],
+  ])('fails every lease on %s from the worker and stays usable', async (_name, message, code) => {
+    const worker = fakeWorkerPort()
+    const client = await createBrowserBrokerClient({
+      identity,
+      credentials,
+      connect: worker.connect,
+      heartbeatIntervalMs: 0,
     })
+    const first = client.createSource(descriptor)(async () => undefined)
+    const second = client.createSource({ key: 'other', contract: 'events:v1' })(
+      async () => undefined
+    )
+    await Promise.all([first.ready, second.ready])
+
+    worker.post(message)
+
+    await expect(first.closed).rejects.toMatchObject({ code })
+    await expect(second.closed).rejects.toMatchObject({ code })
+    await vi.waitFor(() =>
+      expect(
+        worker.commands.flatMap((command) =>
+          command.type === 'detach' ? [command.subscriptionId] : []
+        )
+      ).toEqual([first.subscriptionId, second.subscriptionId])
+    )
+
+    await expect(client.stats()).resolves.toMatchObject({ tabCount: 1 })
+    const values: string[] = []
+    const replacement = client.createSource(descriptor)(async (delivery) => {
+      values.push(decoder.decode(delivery.data))
+    })
+    await replacement.ready
+    worker.post({
+      ...protocolEnvelope,
+      type: 'batch',
+      subscriptionId: replacement.subscriptionId,
+      batchId: 1,
+      items: [{ data: encoder.encode('after').slice().buffer, cursor: cursor(1) }],
+    })
+    await vi.waitFor(() => expect(values).toEqual(['after']))
+    await vi.waitFor(() =>
+      expect(worker.commands).toContainEqual(
+        expect.objectContaining({ type: 'ack', subscriptionId: replacement.subscriptionId })
+      )
+    )
+
+    await client.close()
+    worker.close()
+  })
+
+  it('keeps queue counters and gauges exact through lag, detach, tab loss, failures, and reconnects', async () => {
+    const coverage: QueueScenarioCoverage = {
+      resumeRequired: 0,
+      sourceErrors: 0,
+      closedMidFlush: 0,
+      detachedWithQueue: 0,
+      reconnects: 0,
+      failedStartsWithQueue: 0,
+      invalidatedWithQueue: 0,
+      brokenOnAttachState: 0,
+      brokenOnRetainedBatch: 0,
+    }
+    for (let seed = 1; seed <= 12; seed += 1) await runQueueScenario(seed, coverage)
+    for (const [path, count] of Object.entries(coverage)) {
+      expect(count, path).toBeGreaterThan(0)
+    }
+  })
+
+  it.each([
+    ['its connecting state', (message: BrowserBrokerMessage) => message.type === 'state'],
+    ['its first retained batch', (message: BrowserBrokerMessage) => message.type === 'batch'],
+  ])('drops a reattaching tab whose port breaks on %s without leaking queue counts', async (
+    _name,
+    failOn
+  ) => {
+    const source = keyedSource()
+    const sessions = createSessionRegistry()
+    const host = createBrowserBrokerWorker({
+      sessions,
+      createSource: source.factory,
+      sweepIntervalMs: 0,
+      maxBatchItems: 1,
+    })
+    const holder = fakeTab(host)
+    expect(await holder.hello()).toMatchObject({ ok: true })
+    expect(await holder.attach('subscription-1', 'alpha')).toMatchObject({ ok: true })
+    await source.emit('alpha', encoder.encode('one'), cursor(1))
+    await source.emit('alpha', encoder.encode('two'), cursor(2))
+    const tab = fakeTab(host)
+    expect(await tab.hello()).toMatchObject({ ok: true })
+
+    tab.failOn = failOn
+    tab.post({
+      ...protocolEnvelope,
+      requestId: 99,
+      type: 'attach',
+      subscriptionId: 'subscription-1',
+      source: { key: 'alpha', contract: 'events:v1' },
+      reattach: true,
+    })
+    await settle()
+
+    expect(tab.broken).toBe(true)
+    expect(host.inspect()).toMatchObject({
+      tabCount: 1,
+      subscriptionCount: 1,
+      queuedItems: 2,
+      queuedBytes: 6,
+    })
+    expect(await drainQueues([holder])).toEqual({ queuedItems: 2, queuedBytes: 6 })
+    expect(host.inspect()).toMatchObject({ queuedItems: 0, queuedBytes: 0 })
+    await host.close()
+    expect(host.inspect()).toMatchObject({ tabCount: 0, physicalSourceCount: 0, queuedItems: 0 })
+    await sessions.close()
+  })
+
+  it('does not attach for a tab that closed while attach waited for idle resources', async () => {
+    const source = keyedSource()
+    const sessions = createSessionRegistry()
+    let releaseIdle!: () => void
+    const host = createBrowserBrokerWorker({
+      sessions,
+      createSource: source.factory,
+      sweepIntervalMs: 0,
+      closeIdleResources: () =>
+        new Promise<void>((resolve) => {
+          releaseIdle = resolve
+        }),
+    })
+    const previous = fakeTab(host)
+    const tab = fakeTab(host)
+    expect(await previous.hello()).toMatchObject({ ok: true })
+    expect(await tab.hello()).toMatchObject({ ok: true })
+    expect(await previous.attach('subscription-1', 'alpha')).toMatchObject({ ok: true })
+    const detaching = previous.send({ type: 'detach', subscriptionId: 'subscription-1' })
+    await settle()
+
+    tab.post({
+      ...protocolEnvelope,
+      requestId: 99,
+      type: 'attach',
+      subscriptionId: 'subscription-1',
+      source: { key: 'alpha', contract: 'events:v1' },
+      reattach: false,
+    })
+    tab.broken = true
+    tab.post({ ...protocolEnvelope, requestId: 100, type: 'heartbeat' })
+    await settle()
+    releaseIdle()
+    expect(await detaching).toMatchObject({ ok: true })
+    await settle()
+
+    expect(host.inspect()).toMatchObject({
+      tabCount: 1,
+      physicalSourceCount: 0,
+      subscriptionCount: 0,
+    })
+    await source.emit('alpha', encoder.encode('unclaimed'), cursor(1))
+    expect(host.inspect()).toMatchObject({ queuedItems: 0, queuedBytes: 0 })
+    await host.close()
+    await sessions.close()
+  })
+
+  it('releases a source opened for a tab that closed while the source opened', async () => {
+    const source = keyedSource()
+    const sessions = createSessionRegistry()
+    let tab!: FakeTab
+    const host = createBrowserBrokerWorker({
+      sessions,
+      sweepIntervalMs: 0,
+      createSource: (context) => {
+        // Another of the tab's sources delivers to its broken port while this one opens.
+        if (context.descriptor.key === 'alpha') {
+          tab.broken = true
+          void source.emit('beta', encoder.encode('closes-the-tab'), cursor(1))
+        }
+        return source.factory(context)
+      },
+    })
+    tab = fakeTab(host)
+    expect(await tab.hello()).toMatchObject({ ok: true })
+    expect(await tab.attach('subscription-1', 'beta')).toMatchObject({ ok: true })
+
+    tab.post({
+      ...protocolEnvelope,
+      requestId: 99,
+      type: 'attach',
+      subscriptionId: 'subscription-2',
+      source: { key: 'alpha', contract: 'events:v1' },
+      reattach: false,
+    })
+    await settle()
+
+    expect(host.inspect()).toMatchObject({
+      tabCount: 0,
+      physicalSourceCount: 0,
+      subscriptionCount: 0,
+    })
+    await source.emit('alpha', encoder.encode('unclaimed'), cursor(1))
+    expect(host.inspect()).toMatchObject({ queuedItems: 0, queuedBytes: 0 })
+    await host.close()
+    await sessions.close()
+  })
+
+  it('reports empty queue gauges after a source fails to open with deliveries queued', async () => {
+    const sessions = createSessionRegistry()
+    const telemetry: NatsailTelemetryEvent[] = []
+    let accept!: (delivery: BrowserBrokerDelivery) => Promise<void>
+    let failReady!: (error: Error) => void
+    const host = createBrowserBrokerWorker({
+      sessions,
+      sweepIntervalMs: 0,
+      telemetry: { record: (event) => telemetry.push(event) },
+      createSource: () => (next) => {
+        accept = next
+        return {
+          ready: new Promise<void>((_resolve, reject) => {
+            failReady = reject
+          }),
+          closed: new Promise<void>(() => undefined),
+          close: async () => undefined,
+        }
+      },
+    })
+    const tab = fakeTab(host)
+    expect(await tab.hello()).toMatchObject({ ok: true })
+    const attaching = tab.attach('subscription-1', 'alpha')
+    await settle()
+    await accept({ data: encoder.encode('queued'), cursor: cursor(1) })
+    expect(host.inspect()).toMatchObject({ queuedItems: 1, queuedBytes: 6 })
+
+    failReady(new Error('source did not open'))
+
+    expect(await attaching).toMatchObject({ ok: false, error: { code: 'source-failed' } })
+    const gauge = (name: string) =>
+      telemetry.filter((event) => event.type === 'gauge' && event.name === name).at(-1)
+    expect(host.inspect()).toMatchObject({ queuedItems: 0, queuedBytes: 0 })
+    expect(gauge('natsail.browser.broker.queue.depth')).toMatchObject({ value: 0 })
+    expect(gauge('natsail.browser.broker.queue.bytes')).toMatchObject({ value: 0 })
+    await host.close()
+    await sessions.close()
+  })
+
+  it('waits for a tab that is already closing before the host close resolves', async () => {
+    const sessions = createSessionRegistry()
+    let accept!: (delivery: BrowserBrokerDelivery) => Promise<void>
+    let releaseSource!: () => void
+    let sourceClosed = false
+    const host = createBrowserBrokerWorker({
+      sessions,
+      sweepIntervalMs: 0,
+      createSource: () => (next) => {
+        accept = next
+        return {
+          ready: Promise.resolve(),
+          closed: new Promise<void>(() => undefined),
+          close: () =>
+            new Promise<void>((resolve) => {
+              releaseSource = () => {
+                sourceClosed = true
+                resolve()
+              }
+            }),
+        }
+      },
+    })
+    const tab = fakeTab(host)
+    expect(await tab.hello()).toMatchObject({ ok: true })
+    expect(await tab.attach('subscription-1', 'alpha')).toMatchObject({ ok: true })
+    tab.broken = true
+    await accept({ data: encoder.encode('closes-the-tab'), cursor: cursor(1) })
+
+    let hostClosed = false
+    const closing = host.close().then(() => {
+      hostClosed = true
+    })
+    await settle()
+    expect(hostClosed).toBe(false)
+
+    releaseSource()
+    await closing
+    expect(sourceClosed).toBe(true)
+    expect(host.inspect()).toMatchObject({
+      tabCount: 0,
+      physicalSourceCount: 0,
+      subscriptionCount: 0,
+      queuedItems: 0,
+    })
+    await sessions.close()
+  })
+
+  it('rejects a malformed stats result from the worker as invalid-state', async () => {
+    const worker = fakeWorkerPort({ tabCount: -1 })
+    const client = await createBrowserBrokerClient({
+      identity,
+      credentials,
+      connect: worker.connect,
+      heartbeatIntervalMs: 0,
+    })
+
+    await expect(client.stats()).rejects.toMatchObject({ code: 'invalid-state' })
+    await expect(client.publish('still-usable')).resolves.toBeUndefined()
+
+    await client.close()
+    worker.close()
+  })
+
+  it('keeps a source alive for its opener when a racing tab closes while attaching', async () => {
+    const source = keyedSource()
+    const sessions = createSessionRegistry()
+    const host = createBrowserBrokerWorker({ sessions, createSource: source.factory, sweepIntervalMs: 0 })
+    const opener = fakeTab(host)
+    const racer = fakeTab(host)
+    expect(await opener.hello()).toMatchObject({ ok: true })
+    expect(await racer.hello()).toMatchObject({ ok: true })
+
+    // Both command queues start idle, so the racer reaches the source right after the opener yields.
+    await settle()
+    racer.failOn = (message) => message.type === 'state'
+    const attaching = opener.attach('subscription-1', 'alpha')
+    racer.post({
+      ...protocolEnvelope,
+      requestId: 99,
+      type: 'attach',
+      subscriptionId: 'subscription-1',
+      source: { key: 'alpha', contract: 'events:v1' },
+      reattach: false,
+    })
+
+    expect(await attaching).toMatchObject({ ok: true })
+    await settle()
+    expect(racer.broken).toBe(true)
+    expect(host.inspect()).toMatchObject({
+      tabCount: 1,
+      physicalSourceCount: 1,
+      subscriptionCount: 1,
+    })
+    await source.emit('alpha', encoder.encode('delivered'), cursor(1))
+    expect(opener.batches.get('subscription-1')).toHaveLength(1)
+    await host.close()
+    await sessions.close()
+  })
+
+  it('fails both tabs that share an opening source which then fails to become ready', async () => {
+    const source = keyedSource()
+    const sessions = createSessionRegistry()
+    const host = createBrowserBrokerWorker({ sessions, createSource: source.factory, sweepIntervalMs: 0 })
+    const opener = fakeTab(host)
+    const racer = fakeTab(host)
+    expect(await opener.hello()).toMatchObject({ ok: true })
+    expect(await racer.hello()).toMatchObject({ ok: true })
+    await settle()
+    const start = source.deferNextStart('alpha')
+
+    const opening = opener.attach('subscription-1', 'alpha')
+    await settle()
+    const racing = racer.attach('subscription-1', 'alpha')
+    await settle()
+    expect(host.inspect()).toMatchObject({ physicalSourceCount: 1, subscriptionCount: 2 })
+    start.reject(new Error('source did not open'))
+
+    const failed = { ok: false, error: { code: 'source-failed' } }
+    expect(await opening).toMatchObject(failed)
+    expect(await racing).toMatchObject(failed)
+    await settle()
+    expect(host.inspect()).toMatchObject({ physicalSourceCount: 0, subscriptionCount: 0 })
+    expect(source.starts).toBe(1)
+    for (const tab of [opener, racer]) {
+      expect(await tab.attach('subscription-1', 'alpha')).toMatchObject({ ok: true })
+    }
+    await source.emit('alpha', encoder.encode('delivered'), cursor(1))
+    for (const tab of [opener, racer]) expect(tab.batches.get('subscription-1')).toHaveLength(1)
+    await host.close()
+    await sessions.close()
+  })
+
+  it('restarts a source that fails while opening for a tab that joins it, keeping both tabs', async () => {
+    const source = keyedSource()
+    const sessions = createSessionRegistry()
+    const host = createBrowserBrokerWorker({ sessions, createSource: source.factory, sweepIntervalMs: 0 })
+    const opener = fakeTab(host)
+    const racer = fakeTab(host)
+    expect(await opener.hello()).toMatchObject({ ok: true })
+    expect(await racer.hello()).toMatchObject({ ok: true })
+    await settle()
+    const start = source.deferNextStart('alpha')
+
+    const opening = opener.attach('subscription-1', 'alpha')
+    await settle()
+    source.fail('alpha')
+    await settle()
+    expect(sessions.inspect().sessions[0]?.phase).toBe('error')
+    expect(await racer.attach('subscription-1', 'alpha')).toMatchObject({ ok: true })
+    start.resolve()
+
+    expect(await opening).toMatchObject({ ok: true })
+    expect(source.starts).toBe(2)
+    expect(host.inspect()).toMatchObject({ physicalSourceCount: 1, subscriptionCount: 2 })
+    await source.emit('alpha', encoder.encode('delivered'), cursor(1))
+    for (const tab of [opener, racer]) expect(tab.batches.get('subscription-1')).toHaveLength(1)
+    await host.close()
+    await sessions.close()
+  })
+
+  it('opens a fresh source for a tab that attaches while the final detach tears it down', async () => {
+    const source = keyedSource()
+    const sessions = createSessionRegistry()
+    const host = createBrowserBrokerWorker({ sessions, createSource: source.factory, sweepIntervalMs: 0 })
+    const leaving = fakeTab(host)
+    const joining = fakeTab(host)
+    expect(await leaving.hello()).toMatchObject({ ok: true })
+    expect(await joining.hello()).toMatchObject({ ok: true })
+    expect(await leaving.attach('subscription-1', 'alpha')).toMatchObject({ ok: true })
+    await settle()
+    const releaseClose = source.holdNextClose('alpha')
+
+    let detached = false
+    const detaching = leaving
+      .send({ type: 'detach', subscriptionId: 'subscription-1' })
+      .finally(() => {
+        detached = true
+      })
+    const joined = joining.attach('subscription-1', 'alpha')
+
+    // The old source is still closing when the joining tab attaches and receives from a new one.
+    expect(await joined).toMatchObject({ ok: true })
+    expect(detached).toBe(false)
+    expect(source.closes).toBe(1)
+    expect(source.starts).toBe(2)
+    expect(host.inspect()).toMatchObject({ physicalSourceCount: 1, subscriptionCount: 1 })
+    await source.emit('alpha', encoder.encode('delivered'), cursor(1))
+    expect(joining.batches.get('subscription-1')).toHaveLength(1)
+
+    releaseClose()
+    expect(await detaching).toMatchObject({ ok: true })
+    expect(host.inspect()).toMatchObject({ physicalSourceCount: 1, subscriptionCount: 1 })
+    await source.emit('alpha', encoder.encode('still-delivered'), cursor(2))
+    expect(joining.batches.get('subscription-1')).toHaveLength(1)
+    expect(await drainQueues([joining])).toEqual({ queuedItems: 2, queuedBytes: 24 })
+    await host.close()
+    await sessions.close()
+  })
+
+  it('still releases idle resources when a failed source open cannot release its session', async () => {
+    const registry = createSessionRegistry()
+    const sessions = new Proxy(registry, {
+      get(target, property) {
+        if (property === 'acquire') {
+          return (definition: SessionDefinition<unknown>) =>
+            new Proxy(target.acquire(definition), {
+              get: (handle, name) =>
+                name === 'release'
+                  ? () => {
+                      throw new Error('release failed')
+                    }
+                  : Reflect.get(handle, name),
+            })
+        }
+        const value = Reflect.get(target, property)
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    })
+    const closeIdleResources = vi.fn(async () => undefined)
+    const host = createBrowserBrokerWorker({
+      sessions,
+      sweepIntervalMs: 0,
+      closeIdleResources,
+      createSource: () => (accept) => {
+        void accept({ data: 'not-bytes' } as unknown as BrowserBrokerDelivery)
+        return {
+          ready: Promise.resolve(),
+          closed: new Promise<void>(() => undefined),
+          close: async () => undefined,
+        }
+      },
+    })
+    const tab = fakeTab(host)
+    expect(await tab.hello()).toMatchObject({ ok: true })
+
+    const result = await tab.attach('subscription-1', 'alpha')
+
+    expect(closeIdleResources).toHaveBeenCalledOnce()
+    expect(result).toMatchObject({
+      ok: false,
+      error: { code: 'source-failed', message: 'Source delivery data must be Uint8Array' },
+    })
+    expect(host.inspect()).toMatchObject({ physicalSourceCount: 0, subscriptionCount: 0 })
+    await host.close()
+    await registry.close()
+  })
+
+  it('fails an attach whose live state cannot be posted to the tab', async () => {
+    const source = keyedSource()
+    const sessions = createSessionRegistry()
+    const host = createBrowserBrokerWorker({ sessions, createSource: source.factory, sweepIntervalMs: 0 })
+    const tab = fakeTab(host)
+    expect(await tab.hello()).toMatchObject({ ok: true })
+    // Throws once, as postMessage does for a message it cannot clone; the port stays usable.
+    tab.throwOn = (message) => message.type === 'state' && message.state === 'live'
+
+    expect(await tab.attach('subscription-1', 'alpha')).toMatchObject({
+      ok: false,
+      error: { code: 'unavailable' },
+    })
+    await settle()
+    expect(host.inspect()).toMatchObject({
+      tabCount: 0,
+      physicalSourceCount: 0,
+      subscriptionCount: 0,
+    })
+    await host.close()
+    await sessions.close()
+  })
+
+  it('stops a reattach whose port breaks on retained history before restarting the source', async () => {
+    const source = keyedSource()
+    const sessions = createSessionRegistry()
+    const telemetry: NatsailTelemetryEvent[] = []
+    const host = createBrowserBrokerWorker({
+      sessions,
+      createSource: source.factory,
+      sweepIntervalMs: 0,
+      telemetry: { record: (event) => telemetry.push(event) },
+    })
+    const holder = fakeTab(host)
+    expect(await holder.hello()).toMatchObject({ ok: true })
+    expect(await holder.attach('subscription-1', 'alpha')).toMatchObject({ ok: true })
+    await source.emit('alpha', encoder.encode('retained'), cursor(1))
+    source.fail('alpha')
+    await settle()
+    const startsBefore = source.starts
+    const tab = fakeTab(host)
+    expect(await tab.hello()).toMatchObject({ ok: true })
+
+    tab.failOn = (message) => message.type === 'batch'
+    tab.post({
+      ...protocolEnvelope,
+      requestId: 99,
+      type: 'attach',
+      subscriptionId: 'subscription-1',
+      source: { key: 'alpha', contract: 'events:v1' },
+      reattach: true,
+    })
+    await settle()
+
+    expect(tab.broken).toBe(true)
+    expect(source.starts).toBe(startsBefore)
+    const attachedEvents = telemetry.filter(
+      (event) => event.attributes?.action === 'subscription-attached'
+    )
+    expect(attachedEvents).toHaveLength(1)
+    expect(host.inspect()).toMatchObject({
+      tabCount: 1,
+      physicalSourceCount: 1,
+      subscriptionCount: 1,
+    })
+    await host.close()
+    await sessions.close()
   })
 
   it('shares one physical SessionSource for two tabs and reference-counts final teardown', async () => {
@@ -612,6 +1863,196 @@ describe('@natsail/browser-broker', () => {
     expect(closes).toBe(1)
 
     await closeAll([client], [host], [sessions])
+  })
+
+  it.each([
+    ['string data', { data: 'not-bytes', cursor: cursor(2) }],
+    ['an invalid cursor', { data: encoder.encode('bad'), cursor: { stream: 'S', sequence: -1 } }],
+  ])('fails every tab and releases a live source that delivers %s', async (_name, invalid) => {
+    const source = controlledSource()
+    const sessions = createSessionRegistry()
+    const host = createHost(source, { sessions, createSource: source.factory })
+    const clients = await Promise.all(
+      [0, 1].map(() =>
+        createBrowserBrokerClient({
+          identity,
+          credentials,
+          connect: connector(host),
+          heartbeatIntervalMs: 0,
+        })
+      )
+    )
+    const values: string[][] = [[], []]
+    const outcomes: unknown[] = []
+    const leases = clients.map((client, index) =>
+      client.createSource(descriptor)(async (delivery) => {
+        values[index]!.push(decoder.decode(delivery.data))
+      })
+    )
+    for (const lease of leases) {
+      lease.closed.then(
+        () => outcomes.push('closed'),
+        (error: unknown) => outcomes.push((error as { code?: string }).code)
+      )
+    }
+    await Promise.all(leases.map((lease) => lease.ready))
+    await source.emit(0, 'valid', cursor(1))
+    await vi.waitFor(() => expect(values).toEqual([['valid'], ['valid']]))
+
+    await source.deliver(0, invalid)
+
+    await vi.waitFor(() => expect(outcomes).toEqual(['source-failed', 'source-failed']))
+    await vi.waitFor(() =>
+      expect(host.inspect()).toMatchObject({
+        physicalSourceCount: 0,
+        subscriptionCount: 0,
+        queuedItems: 0,
+        queuedBytes: 0,
+      })
+    )
+    expect(source.closes).toBe(1)
+    expect(values).toEqual([['valid'], ['valid']])
+
+    const reopened = clients[0]!.createSource(descriptor)(async (delivery) => {
+      values[0]!.push(decoder.decode(delivery.data))
+    })
+    await reopened.ready
+    expect(source.opens).toBe(2)
+    await source.emit(1, 'fresh', cursor(1))
+    await vi.waitFor(() => expect(values[0]).toEqual(['valid', 'fresh']))
+
+    await reopened.close()
+    await closeAll(clients, [host], [sessions])
+  })
+
+  it('fails an attach with source-failed when its source fails before becoming ready', async () => {
+    const source = keyedSource()
+    const sessions = createSessionRegistry()
+    const host = createBrowserBrokerWorker({ sessions, createSource: source.factory, sweepIntervalMs: 0 })
+    const tab = fakeTab(host)
+    expect(await tab.hello()).toMatchObject({ ok: true })
+    expect(await tab.attach('subscription-1', 'beta')).toMatchObject({ ok: true })
+    const start = source.deferNextStart('alpha')
+
+    const attaching = tab.attach('subscription-2', 'alpha')
+    await settle()
+    await source.emit('alpha', 'not-bytes' as unknown as Uint8Array, cursor(1))
+    start.resolve()
+
+    expect(await attaching).toMatchObject({ ok: false, error: { code: 'source-failed' } })
+    expect(tab.states).toContainEqual(
+      expect.objectContaining({ subscriptionId: 'subscription-2', state: 'error' })
+    )
+    expect(host.inspect()).toMatchObject({
+      tabCount: 1,
+      physicalSourceCount: 1,
+      subscriptionCount: 1,
+    })
+    await source.emit('beta', encoder.encode('healthy'), cursor(1))
+    expect(tab.batches.get('subscription-1')).toHaveLength(1)
+    await host.close()
+    await sessions.close()
+  })
+
+  it('keeps the port and healthy leases when a reattached source fails before becoming ready', async () => {
+    const firstSource = keyedSource()
+    const firstSessions = createSessionRegistry()
+    const firstHost = createBrowserBrokerWorker({
+      sessions: firstSessions,
+      createSource: firstSource.factory,
+      sweepIntervalMs: 0,
+    })
+    const secondSource = keyedSource()
+    const secondSessions = createSessionRegistry()
+    const secondHost = createBrowserBrokerWorker({
+      sessions: secondSessions,
+      createSource: secondSource.factory,
+      sweepIntervalMs: 0,
+    })
+    let activeHost = firstHost
+    const client = await createBrowserBrokerClient({
+      identity,
+      credentials,
+      connect: () => connector(activeHost)(),
+      heartbeatIntervalMs: 0,
+    })
+    const failing = client.createSource({ key: 'alpha', contract: 'events:v1' })(
+      async () => undefined
+    )
+    const received: string[] = []
+    const healthy = client.createSource({ key: 'beta', contract: 'events:v1' })(async (delivery) => {
+      received.push(decoder.decode(delivery.data))
+    })
+    await Promise.all([failing.ready, healthy.ready])
+    const start = secondSource.deferNextStart('alpha')
+
+    activeHost = secondHost
+    const reconnecting = client.reconnect()
+    await vi.waitFor(() => expect(secondSource.starts).toBe(1))
+    await secondSource.emit('alpha', 'not-bytes' as unknown as Uint8Array, cursor(1))
+    start.resolve()
+
+    await expect(reconnecting).resolves.toBeUndefined()
+    await expect(failing.closed).rejects.toMatchObject({ code: 'source-failed' })
+    await secondSource.emit('beta', encoder.encode('after-reconnect'), cursor(1))
+    await vi.waitFor(() => expect(received).toEqual(['after-reconnect']))
+    await expect(client.stats()).resolves.toMatchObject({ tabCount: 1, subscriptionCount: 1 })
+
+    await healthy.close()
+    await closeAll([client], [firstHost, secondHost], [firstSessions, secondSessions])
+  })
+
+  it('reports a failed source once when a tab hook re-enters it during the error post', async () => {
+    const source = keyedSource()
+    const sessions = createSessionRegistry()
+    const telemetry: NatsailTelemetryEvent[] = []
+    const host = createBrowserBrokerWorker({
+      sessions,
+      createSource: source.factory,
+      sweepIntervalMs: 0,
+      telemetry: { record: (event) => telemetry.push(event) },
+    })
+    const first = fakeTab(host)
+    const second = fakeTab(host)
+    for (const tab of [first, second]) {
+      expect(await tab.hello()).toMatchObject({ ok: true })
+      expect(await tab.attach('subscription-1', 'alpha')).toMatchObject({ ok: true })
+    }
+    let reentered = false
+    first.failOn = (message) => {
+      if (!reentered && message.type === 'state' && message.state === 'error') {
+        reentered = true
+        void source.emit('alpha', 'still-not-bytes' as unknown as Uint8Array, cursor(2))
+        first.post({
+          ...protocolEnvelope,
+          requestId: 99,
+          type: 'attach',
+          subscriptionId: 'subscription-2',
+          source: { key: 'alpha', contract: 'events:v1' },
+          reattach: false,
+        })
+      }
+      return false
+    }
+
+    await source.emit('alpha', 'not-bytes' as unknown as Uint8Array, cursor(1))
+    await settle()
+
+    expect(reentered).toBe(true)
+    expect(
+      telemetry.filter((event) => event.attributes?.action === 'physical-source-failed')
+    ).toHaveLength(1)
+    for (const tab of [first, second]) {
+      expect(tab.states.filter((state) => state.state === 'error')).toHaveLength(1)
+    }
+    // The re-entrant attach opened a fresh source instead of joining the failed one.
+    expect(first.results.find((result) => result.requestId === 99)).toMatchObject({ ok: true })
+    expect(source.starts).toBe(2)
+    expect(host.inspect()).toMatchObject({ physicalSourceCount: 1, subscriptionCount: 1 })
+    await source.emit('alpha', encoder.encode('fresh'), cursor(3))
+    expect(first.batches.get('subscription-2')).toHaveLength(1)
+    await host.close()
+    await sessions.close()
   })
 
   it('releases a source whose initial broker snapshot is invalid', async () => {

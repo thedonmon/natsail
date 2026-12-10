@@ -117,13 +117,13 @@ Use `strict: true` when opening a separate per-tab runtime would violate connect
 
 ## Protocol v1
 
-Every message carries `protocol: 'natsail.browser-broker'` and `version: 1`. Tab commands are `hello`, `attach`, `detach`, `ack`, `refresh-credentials`, `publish`, `request`, `restart`, `stats`, `heartbeat`, and `close`. Each `attach` includes a required `reattach` boolean. A reattach replays complete retained unacknowledged history; truncated history produces `resume-required` instead of a partial replay. Worker messages are `result`, `state`, and `batch`. `parseBrowserBrokerCommand()` and `parseBrowserBrokerMessage()` reject malformed fields and unsupported versions.
+Every message carries `protocol: 'natsail.browser-broker'` and `version: 1`. Tab commands are `hello`, `attach`, `detach`, `ack`, `refresh-credentials`, `publish`, `request`, `restart`, `stats`, `heartbeat`, and `close`. Each `attach` includes a required `reattach` boolean. A reattach replays complete retained unacknowledged history; truncated history produces `resume-required` instead of a partial replay. Worker messages are `result`, `state`, and `batch`. Both sides validate every message. The worker answers a malformed command with `invalid-command`, or `protocol-version` for another protocol version, and keeps serving the port; a command without a positive integer `requestId` gets no answer. The client fails every lease on its port with `invalid-state`, or `protocol-version`, when the worker sends a malformed message, rejects a malformed `stats()` result with `invalid-state`, and stays usable for new leases and requests.
 
 The protocol is same-origin transport, not authorization. The worker source factory must still enforce the authenticated tenant's allowed source mapping. Never accept an arbitrary NATS subject, stream, or consumer name from an untrusted page.
 
 ## Telemetry
 
-Pass a Core `NatsailTelemetrySink` as `telemetry` to the worker and the client. The package reports active tabs, physical sources, caller-reported upstream connections, aggregate queue item/byte depth, lag, fallback, source restart, connection reconnect, and worker replacement. Attributes contain only stable action/source dimensions; tenant IDs, auth contexts, credentials, source keys, contracts, stream names, and cursors are excluded.
+Pass a Core `NatsailTelemetrySink` as `telemetry` to the worker and the client. Without a sink the worker does no telemetry work. The package reports active tabs, physical sources, caller-reported upstream connections, aggregate queue item/byte depth, lag, fallback, source restart, connection reconnect, and worker replacement. Attributes contain only stable action/source dimensions; tenant IDs, auth contexts, credentials, source keys, contracts, stream names, and cursors are excluded.
 
 Call `broker.reportConnection('opened' | 'reconnected' | 'closed')` from the upstream connection lifecycle to populate physical-connection telemetry accurately. Use `closeIdleResources` to close and reset the worker runtime after the final physical source or broker host closes; later work waits for cleanup before the application recreates it.
 
