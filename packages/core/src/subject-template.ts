@@ -101,13 +101,14 @@ interface SubjectTemplateTypeError<Message extends string> {
 
 /**
  * Compile-time template check for `defineSubject`. A plain `string` template cannot infer its
- * parameters, so it must be a string literal or template literal type.
+ * parameters, so it must be a string literal or template literal type. Each check is written as
+ * `true extends ...` because a union template distributes to `boolean` when any member fails.
  */
 type SubjectTemplateCheck<Template extends string> = string extends Template
   ? SubjectTemplateTypeError<'template must be a string literal type'>
-  : HasPartialParamToken<SubjectTokens<Template>> extends true
+  : true extends HasPartialParamToken<SubjectTokens<Template>>
     ? SubjectTemplateTypeError<'parameters must be whole {name} tokens'>
-    : HasDuplicate<SubjectParamList<Template>> extends true
+    : true extends HasDuplicate<SubjectParamList<Template>>
       ? SubjectTemplateTypeError<'parameter names must be unique'>
       : unknown
 
@@ -116,7 +117,7 @@ type SubjectTemplateCheck<Template extends string> = string extends Template
  * literal `*` or `>` token have no concrete subject, so their parameter type is `never`.
  */
 export type SubjectParams<Template extends string> =
-  HasLiteralWildcard<Template> extends true
+  true extends HasLiteralWildcard<Template>
     ? never
     : [SubjectParamNames<Template>] extends [never]
       ? Record<string, never>
