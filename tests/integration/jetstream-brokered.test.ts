@@ -92,6 +92,8 @@ describe('brokered JetStream push consumers', () => {
       /** Idle heartbeat of each next consumer; falls back to HEARTBEAT_MS. */
       heartbeats: [] as number[],
       rejections: 0,
+      /** Report a retention gap on this many next opens after a cursor, as after a session expired. */
+      gaps: 0,
       /** Acknowledge closes without deleting, as if the broker lost them. */
       keepClosed: false,
       /** Name the stream and consumer in each open reply. */
@@ -133,6 +135,11 @@ describe('brokered JetStream push consumers', () => {
         return
       }
       const served = broker.stream ?? stream
+      if (afterSequence !== undefined && broker.gaps > 0) {
+        broker.gaps -= 1
+        reply(message, { error: 'session expired and retention passed the cursor', retentionGap: true })
+        return
+      }
       if (afterSequence !== undefined) {
         const { state } = await manager.streams.info(served)
         if (afterSequence + 1 < state.first_seq) {
@@ -412,6 +419,38 @@ describe('brokered JetStream push consumers', () => {
     await second.ready
     expect(second.getSnapshot().value).toMatchObject({ phase: 'live', data: [7, 8, 9, 10] })
     expect(setup.broker.opens).toEqual([undefined, 2, undefined])
+  })
+
+  it('publishes replay progress over the last published data only when asked', async () => {
+    const setup = await fixture('brokered-progress')
+    await setup.publish(...Array.from({ length: 40 }, (_, index) => index + 1))
+    const snapshots: JetStreamStateSnapshot<readonly number[]>[] = []
+    const lease = createReducingJetStreamSessionSource(
+      setup.runtime,
+      { transport: setup.transport, codec: json, batchPolicy: { maxItems: 8 }, replayProgressMs: 0 },
+      {
+        scope: 'values',
+        initial: (): readonly number[] => [],
+        reduce: (state, { value }) => [...state, value],
+      }
+    )(async (snapshot) => {
+      snapshots.push(snapshot)
+    })
+    cleanups.unshift(() => lease.close().catch(() => undefined))
+    await lease.caughtUp
+
+    const [first, ...rest] = snapshots
+    const progress = rest.filter(({ phase }) => phase === 'replaying')
+    expect(progress.length).toBeGreaterThan(1)
+    for (const snapshot of progress) {
+      // The state being built never shows; only the counts move.
+      expect(snapshot.data).toBe(first!.data)
+      expect(snapshot.replay.delivered + snapshot.replay.remaining!).toBe(40)
+    }
+    const delivered = progress.map(({ replay }) => replay.delivered)
+    expect(delivered).toEqual([...delivered].sort((a, b) => a - b))
+    expect(snapshots.at(-1)).toMatchObject({ phase: 'live', replay: { delivered: 40, remaining: 0 } })
+    expect(snapshots.at(-1)!.data).toHaveLength(40)
   })
 
   it('starts after a cursor and reports replay until it catches up', async () => {
@@ -884,6 +923,31 @@ describe('brokered JetStream push consumers', () => {
       await expect.poll(() => snapshots.at(-1)?.data).toEqual([1, 2, 3])
       expect(lease.inspect()).toMatchObject({ phase: 'live', restarts: 1 })
       expect(setup.broker.closeRequests.map(({ reason }) => reason)).toEqual(['reopen'])
+    })
+
+    it('rebuilds a live reducing session when a reopen finds its cursor gone', async () => {
+      const setup = await fixture('brokered-live-gap')
+      await setup.publish(1, 2)
+      const snapshots: JetStreamStateSnapshot<readonly (number | string)[]>[] = []
+      const lease = createReducingJetStreamSessionSource(
+        setup.runtime,
+        { transport: setup.transport, codec: json, recovery: { delayMs: 0 } },
+        logReducer
+      )(async (snapshot) => {
+        snapshots.push(snapshot)
+      })
+      cleanups.unshift(() => lease.close().catch(() => undefined))
+      await lease.caughtUp
+      await setup.side({ side: 'gone-after-rebuild' })
+      await expect.poll(() => snapshots.at(-1)?.data).toEqual([1, 2, 'gone-after-rebuild'])
+
+      // The broker session expired, and retention passed the cursor before the reopen.
+      setup.broker.gaps = 1
+      await setup.side({ reopen: true })
+      await expect.poll(() => setup.broker.opens).toEqual([undefined, 2, undefined])
+      await expect.poll(() => snapshots.at(-1)?.data).toEqual([1, 2])
+      // One restart for the reopen, one for the rebuild.
+      expect(lease.inspect()).toMatchObject({ phase: 'live', restarts: 2 })
     })
 
     it('applies what the broker sent before replying before it reports caught up', async () => {

@@ -221,6 +221,13 @@ export type ReducingJetStreamSessionOptions<T> = JetStreamSubscriptionOptions<T>
   scheduler?: NatsailScheduler
   /** Cooperative serial reducer time slice. */
   workBudget?: NatsailWorkBudget
+  /**
+   * Publishes replay progress at most once per this many milliseconds while state is being
+   * built: a snapshot that changes only `replay.delivered` and `replay.remaining` and keeps the
+   * last published `data` and `phase` by reference, so a selector on `data` does not re-render.
+   * Off by default: the session publishes nothing between its first snapshot and catch-up.
+   */
+  replayProgressMs?: number
 }
 
 /** Reads a broker-created push consumer instead of opening an ordered consumer. */
@@ -255,7 +262,7 @@ export type BrokeredReducingJetStreamSessionOptions<T, Side = never> = Omit<
 > &
   Pick<
     ReducingJetStreamSessionOptions<T>,
-    'batchPolicy' | 'liveBatchMs' | 'scheduler' | 'workBudget'
+    'batchPolicy' | 'liveBatchMs' | 'scheduler' | 'workBudget' | 'replayProgressMs'
   >
 
 export type JetStreamStatePhase = 'replaying' | 'live' | 'reconnecting'
@@ -268,6 +275,7 @@ export interface JetStreamStateSnapshot<State> {
   readonly restarts: number
   readonly replay: {
     readonly delivered: number
+    /** 0 once live; while state is built, set only on the progress snapshots of `replayProgressMs`. */
     readonly remaining?: number
   }
 }
@@ -2701,6 +2709,14 @@ export interface BatchReducingSessionConfig<
   readonly resumeFrom?: JetStreamReducerCheckpoint<State> | undefined
   /** Adds `suspend()` to the lease, so a session registry can keep and resume it. */
   readonly resumable?: boolean
+  /**
+   * Rebuilds from the start whenever the stream can no longer serve the session's cursor, at any
+   * point in the lease, under the same guard as a broker restart. Without it, only a kept cursor
+   * that a resumed session cannot use rebuilds, once, before it first catches up.
+   */
+  readonly rebuildOnLostCursor?: boolean
+  /** Publishes replay progress at most this often while state is built. */
+  readonly replayProgressMs?: number
   readonly buildSnapshot: (base: JetStreamStateSnapshot<State>) => Snapshot
 }
 
@@ -2830,9 +2846,12 @@ export function openBatchReducingSession<
       ...(phase === 'live' ? { remaining: 0 } : {}),
     },
   })
+  // The base of the newest published snapshot; progress snapshots keep its data and phase.
+  let shown: JetStreamStateSnapshot<State> | undefined
   const publish = (phase: JetStreamStatePhase) => {
     publishedPhase = phase
-    const value = config.buildSnapshot(snapshot(phase))
+    shown = snapshot(phase)
+    const value = config.buildSnapshot(shown)
     const update = pending.then(() => {
       // A close, failure, or disconnect can land while an earlier snapshot is still applying.
       if (phase === 'replaying') return accept(value)
@@ -2847,33 +2866,29 @@ export function openBatchReducingSession<
   // Only a rebuild that follows a caught-up session replaces the attempt at once; another one
   // before the rebuild catches up waits and counts as a recovery attempt, so it cannot loop hot.
   let rebuildImmediately = false
-  let brokerRestartUnsettled = false
+  let rebuildUnsettled = false
   const requestRebuild = (immediately = true) => {
     rebuildRequested = true
     rebuildImmediately = immediately
   }
   // A kept cursor the stream can no longer serve, or one from another stream or stream
-  // incarnation, rebuilds once from the configured start. Only before the resumed session first
-  // catches up; later, the same errors mean what they mean for a fresh session.
+  // incarnation, rebuilds from the configured start. With `rebuildOnLostCursor`, so does any
+  // cursor the session loses later; otherwise only a resumed session's, before it catches up.
   let resumeRebuildable = config.resumeFrom !== undefined
   const transformError = (error: unknown) => {
     // The broker lost the session's cursor, so its state can only be rebuilt from the start.
-    if (isBrokerRestart(error)) {
-      requestRebuild(!brokerRestartUnsettled)
-      brokerRestartUnsettled = true
-      return new Error(`${(error as Error).message}; rebuilding from the start`, { cause: error })
-    }
-    if (
-      resumeRebuildable &&
-      !hydrated &&
-      error instanceof JetStreamResumeError &&
-      (error.code === 'retention-gap' ||
-        error.code === 'checkpoint-epoch-mismatch' ||
-        error.code === 'checkpoint-stream-mismatch')
-    ) {
+    const lostCursor =
+      isBrokerRestart(error) ||
+      (error instanceof JetStreamResumeError &&
+        (config.rebuildOnLostCursor || (resumeRebuildable && !hydrated)) &&
+        (error.code === 'retention-gap' ||
+          error.code === 'checkpoint-epoch-mismatch' ||
+          error.code === 'checkpoint-stream-mismatch'))
+    if (lostCursor) {
       resumeRebuildable = false
-      requestRebuild()
-      return new Error(`${error.message}; rebuilding from the start`, { cause: error })
+      requestRebuild(!rebuildUnsettled)
+      rebuildUnsettled = true
+      return new Error(`${(error as Error).message}; rebuilding from the start`, { cause: error })
     }
     return config.transformError ? config.transformError(error, () => requestRebuild()) : error
   }
@@ -2885,6 +2900,33 @@ export function openBatchReducingSession<
     const phase = lease.inspect().phase
     if (phase === 'closed' || phase === 'error') return undefined
     return phase === 'live' ? 'live' : 'reconnecting'
+  }
+
+  const progressMs = config.replayProgressMs
+  const clock = config.scheduler ?? natsailDefaultScheduler
+  let progressAt = Number.NEGATIVE_INFINITY
+  // Deliveries the current attempt folded; its reply's pending count, less these, remain.
+  let attemptDelivered = 0
+  /** Publishes replay progress over the last published data, at most once per `progressMs`. */
+  const publishProgress = () => {
+    if (progressMs === undefined || shown === undefined) return
+    const now = clock.now()
+    if (now - progressAt < progressMs) return
+    progressAt = now
+    const base = shown
+    const remaining = Math.max(0, lease.inspect().initialPending - attemptDelivered)
+    const value = config.buildSnapshot({
+      ...base,
+      restarts,
+      replay: { delivered: replayDelivered, remaining },
+    })
+    const update = pending.then(() => {
+      // Catch-up publishes the built state instead; a close or failure publishes nothing.
+      if (hydrated || shown !== base || publishablePhase() === undefined) return
+      return accept(value)
+    })
+    pending = update.catch(() => undefined)
+    return update
   }
 
   let activeBatcher: NatsailBatcher<JetStreamDelivery<Value> | SideEntry> | undefined
@@ -2899,7 +2941,7 @@ export function openBatchReducingSession<
       const phase = publishablePhase()
       if (phase === undefined) return
       hydrated = true
-      brokerRestartUnsettled = false
+      rebuildUnsettled = false
       replayDelivered = result.delivered
       // A live batch can commit while catch-up waits on the replaying snapshot.
       if (result.cursor && (!cursor || result.cursor.sequence > cursor.sequence)) {
@@ -2923,6 +2965,7 @@ export function openBatchReducingSession<
       cursor = undefined
       replayDelivered = 0
     }
+    attemptDelivered = 0
     const batcher: NatsailBatcher<JetStreamDelivery<Value> | SideEntry> = createNatsailBatcher(
       itemPolicy,
       async (items) => {
@@ -2945,8 +2988,13 @@ export function openBatchReducingSession<
           delivered += deliveries.length
           from = to
         }
-        if (!hydrated) replayDelivered += delivered
-        const phase = hydrated ? publishablePhase() : undefined
+        if (!hydrated) {
+          replayDelivered += delivered
+          attemptDelivered += delivered
+          if (delivered > 0) await publishProgress()
+          return
+        }
+        const phase = publishablePhase()
         if (phase !== undefined) await publish(phase)
       },
       {
@@ -3145,9 +3193,16 @@ export function createReducingJetStreamSessionSource<Value, State, Side = never>
     liveBatchMs: _liveBatchMs,
     scheduler,
     workBudget,
+    replayProgressMs,
     recovery = {},
     ...targetOptions
   } = options
+  if (
+    replayProgressMs !== undefined &&
+    (!Number.isFinite(replayProgressMs) || replayProgressMs < 0)
+  ) {
+    throw new TypeError('JetStream replayProgressMs must be a finite non-negative number')
+  }
   const subscriptionOptions = isBrokered(targetOptions)
     ? brokeredSubscriptionOptions(targetOptions, 'all')
     : targetOptions
@@ -3174,6 +3229,8 @@ export function createReducingJetStreamSessionSource<Value, State, Side = never>
         workBudget,
         resumable: true,
         resumeFrom: checkpoint,
+        rebuildOnLostCursor: true,
+        ...(replayProgressMs === undefined ? {} : { replayProgressMs }),
         initialState: () => reducer.initial(),
         applyBatch: async (state, deliveries, work) => {
           work?.reset()
@@ -3225,7 +3282,7 @@ export function defineReducingJetStreamSession<Value, State, Side = never>(
     : sessionContract(effectiveOptions)
   return defineSession({
     key,
-    contract: `${target}|reducer:${reducer.scope}|${reducingBatchContractSuffix(reducingBatchPolicy(options), options.workBudget)}`,
+    contract: `${target}|reducer:${reducer.scope}|${reducingBatchContractSuffix(reducingBatchPolicy(options), options.workBudget)}${options.replayProgressMs === undefined ? '' : `|progress:${options.replayProgressMs}`}`,
     source: createReducingJetStreamSessionSource(runtime, effectiveOptions, reducer),
   })
 }
