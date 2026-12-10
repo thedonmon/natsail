@@ -94,6 +94,26 @@ describe('JetStream KV state sessions', () => {
     }
   }
 
+  /** Holds the session's consumer deletes until `release`, and reports when one starts. */
+  async function holdConsumerDeletes(runtime: ReturnType<typeof createNatsRuntime>, stream: string) {
+    const connection = await runtime.connection()
+    const request = connection.request
+    const started = gate()
+    const released = gate()
+    connection.request = async function (subject, ...rest) {
+      if (subject.startsWith(`$JS.API.CONSUMER.DELETE.${stream}.`)) {
+        started.open()
+        await released.opened
+      }
+      return request.call(connection, subject, ...rest)
+    }
+    cleanups.unshift(async () => {
+      released.open()
+      connection.request = request
+    })
+    return { started: started.opened, release: released.open }
+  }
+
   it('hydrates many keys and revisions using last-per-subject without replaying old revisions', async () => {
     const { kv, bucket, runtime, streamConsumers } = await kvFixture({ history: 10 })
     const codec = natsCodecs.json<{ rev: number }>()
@@ -347,6 +367,85 @@ describe('JetStream KV state sessions', () => {
     await macrotask()
 
     expect(phases).toEqual(['replaying'])
+  })
+
+  it('does not publish live when catch-up finishes waiting while a close is in flight', async () => {
+    const { kv, bucket, runtime, stream } = await kvFixture()
+    await kv.put('a', '1')
+
+    const replaying = gate()
+    const phases: string[] = []
+    const lease = createKvSessionSource(runtime, { bucket, codec: natsCodecs.text })(
+      async (snapshot) => {
+        phases.push(snapshot.phase)
+        if (snapshot.phase === 'replaying') await replaying.opened
+      }
+    )
+    cleanups.unshift(() => lease.close().catch(() => undefined))
+    await expect.poll(() => lease.inspect().phase).toBe('live')
+
+    // The close waits on its consumer delete while the replaying snapshot is accepted.
+    const deletes = await holdConsumerDeletes(runtime, stream)
+    const closing = lease.close()
+    await deletes.started
+    replaying.open()
+    await macrotask()
+    deletes.release()
+    await closing
+
+    expect(phases).toEqual(['replaying'])
+  })
+
+  it('does not publish live when a decode failure lands while catch-up waits to publish', async () => {
+    const { kv, bucket, runtime, stream } = await kvFixture()
+    const codec = natsCodecs.json<string>()
+    await kv.put('a', codec.encode('a1'))
+
+    const replaying = gate()
+    const phases: string[] = []
+    const lease = createKvSessionSource(runtime, { bucket, codec })(async (snapshot) => {
+      phases.push(snapshot.phase)
+      if (snapshot.phase === 'replaying') await replaying.opened
+    })
+    cleanups.unshift(() => lease.close().catch(() => undefined))
+    await expect.poll(() => lease.inspect().phase).toBe('live')
+
+    // The failed attempt waits on its consumer delete while the replaying snapshot is accepted.
+    const deletes = await holdConsumerDeletes(runtime, stream)
+    await kv.put('a', 'not json')
+    await deletes.started
+    replaying.open()
+    await macrotask()
+    deletes.release()
+    await expect(lease.closed).rejects.toBeInstanceOf(JetStreamDecodeError)
+    await macrotask()
+
+    expect(phases).not.toContain('live')
+  })
+
+  it('publishes reconnecting when the session loses its consumer while catch-up waits to publish', async () => {
+    const { kv, bucket, manager, runtime, stream, streamConsumers } = await kvFixture()
+    await kv.put('a', '1')
+
+    const replaying = gate()
+    const phases: string[] = []
+    const lease = createKvSessionSource(runtime, {
+      bucket,
+      codec: natsCodecs.text,
+      recovery: { delayMs: 60_000 },
+    })(async (snapshot) => {
+      phases.push(snapshot.phase)
+      if (snapshot.phase === 'replaying') await replaying.opened
+    })
+    cleanups.unshift(() => lease.close().catch(() => undefined))
+    await expect.poll(() => lease.inspect().phase).toBe('live')
+
+    for (const name of await streamConsumers()) await manager.consumers.delete(stream, name)
+    await expect.poll(() => lease.inspect().phase, { timeout: 5_000 }).toBe('reconnecting')
+    replaying.open()
+    await lease.caughtUp
+
+    await expect.poll(() => phases).toEqual(['replaying', 'reconnecting'])
   })
 
   it('does not publish live when a rebuilt session fails while catch-up waits to publish', async () => {
