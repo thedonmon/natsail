@@ -1094,7 +1094,7 @@ class CoreSubscription<T> implements CoreSubscriptionLease {
   private readonly capacity: number | undefined
   // Unread messages live in queue[head..]. The array grows on demand, so a large maxPending
   // costs nothing until messages queue; consumed slots are compacted away in amortized O(1).
-  private queue: Msg[] = []
+  private queue: (Msg | undefined)[] = []
   private head = 0
   private dropped = 0
   private overflowReported = false
@@ -1332,6 +1332,8 @@ class CoreSubscription<T> implements CoreSubscriptionLease {
   private shift(): Msg {
     const queue = this.queue
     const message = queue[this.head]!
+    // Clear the slot so a consumed message is not kept alive until the next compaction.
+    queue[this.head] = undefined
     this.head += 1
     if (this.head === queue.length) {
       queue.length = 0
