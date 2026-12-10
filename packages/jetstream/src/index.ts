@@ -51,7 +51,6 @@ export {
 } from './processor-policy.js'
 
 import {
-  createJetStreamProcessorController,
   createJetStreamProcessorControllerForRecovery,
   inspectJetStreamProcessorConsumerState,
   jetStreamResetCoordinator,
@@ -1305,7 +1304,9 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease, JetStreamProcess
   private handlerFailure?: unknown
   private recoveryBoundary: number | undefined
   /** A reset's request to stop pulling: `paused` once nothing is in flight, `gate` to resume. */
-  private pauseState: { readonly paused: Deferred<void>; readonly gate: Deferred<void> } | undefined
+  private pauseState:
+    | { readonly paused: Deferred<boolean>; readonly gate: Deferred<void> }
+    | undefined
   private consumerState: JetStreamProcessorConsumerStateInspection = {
     pendingAcknowledgements: 0,
     pendingMessages: 0,
@@ -1381,17 +1382,17 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease, JetStreamProcess
   }
 
   /** @internal */
-  pauseForReset(): Promise<void> {
+  pauseForReset(): Promise<boolean> {
     if (this.stopping() || this.settled) {
       return Promise.reject(new Error('JetStream processor is closed'))
     }
     if (!this.pauseState) {
-      const paused = deferred<void>()
+      const paused = deferred<boolean>()
       this.pauseState = { paused, gate: deferred<void>() }
       void paused.promise.catch(() => undefined)
       // Before startup pulls, its startup turn queues behind this reset and the pull loop
       // parks on the gate if it is still set, so nothing can be in flight.
-      if (!this.pulling) paused.resolve()
+      if (!this.pulling) paused.resolve(false)
       void this.messages?.close().catch(() => undefined)
     }
     return this.pauseState.paused.promise
@@ -1506,7 +1507,7 @@ class JetStreamProcessor<T> implements JetStreamProcessorLease, JetStreamProcess
       while (!this.stopping()) {
         const pause = this.pauseState
         if (pause) {
-          pause.paused.resolve()
+          pause.paused.resolve(true)
           await pause.gate.promise
           continue
         }
@@ -1996,7 +1997,11 @@ class RecoveringJetStreamProcessor<T>
       unexpectedClose: 'The named JetStream processor closed unexpectedly',
       details: { stream: options.stream, consumer: options.consumer.name },
     })
-    this.initialInspection = createJetStreamProcessorController(runtime, options).inspect()
+    this.initialInspection = createJetStreamProcessorControllerForRecovery(
+      runtime,
+      options,
+      undefined
+    ).inspect()
     const coordinator = jetStreamResetCoordinator(runtime, options.stream, options.consumer.name)
     // A live attempt applies a reset itself. A settled attempt no longer hears resets, so
     // the next attempt must start from this boundary instead of the failed attempt's.
