@@ -5,13 +5,13 @@ import {
   type NatsRuntimeEvent,
 } from '@natsail/core'
 
-import {
-  JetStreamResumeError,
-  type JetStreamFeed,
-  type JetStreamFeedMessage,
-  type JetStreamStart,
-  type JetStreamTransport,
+import type {
+  JetStreamFeed,
+  JetStreamFeedMessage,
+  JetStreamStart,
+  JetStreamTransport,
 } from './ordered-session.js'
+import { JetStreamResumeError } from './resume-error.js'
 
 type CoreSubscription = ReturnType<NatsConnection['subscribe']>
 type CoreMsg = Parameters<
@@ -54,6 +54,11 @@ export interface BrokeredJetStreamTransport {
   open(request: BrokeredJetStreamOpenRequest): Promise<BrokeredJetStreamConsumer>
   /** Asks the broker to delete the consumer. A rejection is reported, not thrown. */
   close(consumer: { readonly deliverSubject: string }): Promise<void>
+  /**
+   * Names what the broker serves through this transport, such as `chat:42`. It is part of a
+   * reducing session's contract, so a kept checkpoint is only resumed on the same view.
+   */
+  readonly scope: string
   /** The consumer's idle heartbeat. Two silent intervals fail the attempt. Defaults to 5,000. */
   readonly heartbeatMs?: number
 }
@@ -133,11 +138,21 @@ export function validateBrokeredJetStreamTransport(transport: BrokeredJetStreamT
   if (typeof transport?.open !== 'function' || typeof transport.close !== 'function') {
     throw new TypeError('A brokered JetStream transport requires open and close functions')
   }
+  if (typeof transport.scope !== 'string' || transport.scope.length === 0) {
+    throw new TypeError('A brokered JetStream transport requires a non-empty scope')
+  }
   const heartbeatMs = transport.heartbeatMs ?? 5_000
   if (!Number.isFinite(heartbeatMs) || heartbeatMs <= 0) {
     throw new RangeError('A brokered JetStream heartbeatMs must be a positive finite number')
   }
   return heartbeatMs
+}
+
+function streamMismatch(stream: string, expected: string): JetStreamResumeError {
+  return new JetStreamResumeError(
+    'checkpoint-stream-mismatch',
+    `The brokered JetStream consumer reads stream ${stream}, but the cursor is in ${expected}`
+  )
 }
 
 /** Consumers this lease left behind; a late delivery from one of them is ignored. */
@@ -149,12 +164,15 @@ const RETIRED_CONSUMERS = 16
  */
 export function brokeredJetStreamTransport(
   runtime: NatsRuntime,
-  transport: BrokeredJetStreamTransport
+  transport: BrokeredJetStreamTransport,
+  /** The stream of the cursor the lease resumes after, if any. */
+  resumedStream?: string
 ): JetStreamTransport {
   const heartbeatMs = validateBrokeredJetStreamTransport(transport)
   const retired: string[] = []
-  // The stream of the newest delivery, so a reopened attempt can name its starting cursor.
-  const lastStream: { value?: string } = {}
+  // The stream every delivery after a cursor must come from: the resumed cursor's stream, then
+  // the stream of the newest delivery. It also names a reopened attempt's starting cursor.
+  const lastStream: { value?: string } = resumedStream === undefined ? {} : { value: resumedStream }
   const release = async (deliverSubject: string) => {
     try {
       await transport.close({ deliverSubject })
@@ -172,6 +190,8 @@ export function brokeredJetStreamTransport(
   return {
     streamReader: async () => undefined,
     async open(start: JetStreamStart, signal: AbortSignal): Promise<JetStreamFeed> {
+      // An attempt that starts over may read any stream; one after a cursor must stay on it.
+      if (typeof start !== 'object') delete lastStream.value
       let consumer: BrokeredJetStreamConsumer
       try {
         consumer = await transport.open({
@@ -198,6 +218,13 @@ export function brokeredJetStreamTransport(
           if (value !== undefined && (typeof value !== 'string' || value.length === 0)) {
             throw new TypeError(`A brokered JetStream ${name} must be a non-empty string`)
           }
+        }
+        if (
+          consumer.stream !== undefined &&
+          lastStream.value !== undefined &&
+          consumer.stream !== lastStream.value
+        ) {
+          throw streamMismatch(consumer.stream, lastStream.value)
         }
         // The attempt can close while the broker answers; never subscribe for a closed attempt.
         signal.throwIfAborted()
@@ -404,6 +431,10 @@ class BrokeredFeed implements JetStreamFeed {
           `The brokered JetStream consumer delivered from stream ${info.stream}, not ${this.consumerStream}`
         )
       )
+      return
+    }
+    if (this.lastStream.value !== undefined && info.stream !== this.lastStream.value) {
+      this.fail(streamMismatch(info.stream, this.lastStream.value))
       return
     }
     this.lastActivity = Date.now()

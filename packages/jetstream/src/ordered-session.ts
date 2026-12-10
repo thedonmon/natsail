@@ -37,6 +37,13 @@ import {
   type SubscriptionLease,
 } from '@natsail/core'
 import {
+  JetStreamResumeError,
+  type JetStreamResumeErrorCode,
+  type JetStreamResumeErrorDetails,
+} from './resume-error.js'
+
+export { JetStreamResumeError, type JetStreamResumeErrorCode, type JetStreamResumeErrorDetails }
+import {
   defineSession,
   type ResumableSubscriptionLease,
   type SessionDefinition,
@@ -273,37 +280,6 @@ export interface JetStreamCheckpointCoalescing {
   readonly maxWaitMs?: number
   /** Timer host for `maxWaitMs`. Defaults to the host scheduler. */
   readonly scheduler?: NatsailScheduler
-}
-
-export type JetStreamResumeErrorCode =
-  | 'checkpoint-stream-mismatch'
-  | 'checkpoint-epoch-mismatch'
-  | 'checkpoint-scope-mismatch'
-  | 'retention-gap'
-
-export interface JetStreamResumeErrorDetails {
-  checkpointSequence?: number
-  firstAvailableSequence?: number
-}
-
-export class JetStreamResumeError extends Error {
-  readonly name = 'JetStreamResumeError'
-  readonly checkpointSequence?: number
-  readonly firstAvailableSequence?: number
-
-  constructor(
-    readonly code: JetStreamResumeErrorCode,
-    message: string,
-    details: JetStreamResumeErrorDetails = {}
-  ) {
-    super(message)
-    if (details.checkpointSequence !== undefined) {
-      this.checkpointSequence = details.checkpointSequence
-    }
-    if (details.firstAvailableSequence !== undefined) {
-      this.firstAvailableSequence = details.firstAvailableSequence
-    }
-  }
 }
 
 export class JetStreamDuplicateError extends Error {
@@ -2808,12 +2784,28 @@ export function openBatchReducingSession<
     return update
   }
 
-  const transformError =
-    config.transformError &&
-    ((error: unknown) =>
-      config.transformError!(error, () => {
-        rebuildRequested = true
-      }))
+  const requestRebuild = () => {
+    rebuildRequested = true
+  }
+  // A kept cursor the stream can no longer serve, or one from another stream or stream
+  // incarnation, rebuilds once from the configured start. Only before the resumed session first
+  // catches up; later, the same errors mean what they mean for a fresh session.
+  let resumeRebuildable = config.resumeFrom !== undefined
+  const transformError = (error: unknown) => {
+    if (
+      resumeRebuildable &&
+      !hydrated &&
+      error instanceof JetStreamResumeError &&
+      (error.code === 'retention-gap' ||
+        error.code === 'checkpoint-epoch-mismatch' ||
+        error.code === 'checkpoint-stream-mismatch')
+    ) {
+      resumeRebuildable = false
+      requestRebuild()
+      return new Error(`${error.message}; rebuilding from the start`, { cause: error })
+    }
+    return config.transformError ? config.transformError(error, requestRebuild) : error
+  }
 
   let closing = false
   /** The phase to publish now, or nothing once the session is closing or has failed. */
@@ -2943,15 +2935,24 @@ export function openBatchReducingSession<
   let suspension: Promise<JetStreamReducerCheckpoint<State> | undefined> | undefined
   const suspend = () =>
     (suspension ??= (async () => {
-      if (closing) return undefined
+      const phase = lease.inspect().phase
+      const ended =
+        closing ||
+        config.subscriptionOptions.signal?.aborted === true ||
+        phase === 'closed' ||
+        phase === 'error'
+      // A pending rebuild means the state and cursor are the ones being thrown away.
+      const discarded = rebuildRequested
       // A partial batch is dropped; its deliveries come again after the kept cursor.
-      await close()
+      await close().catch(() => undefined)
       await activeBatcher?.settled()
       const failed = await lease.closed.then(
         () => false,
         () => true
       )
-      if (failed || cursor === undefined) return undefined
+      if (ended || discarded || failed || rebuildRequested || cursor === undefined) {
+        return undefined
+      }
       // State and cursor only change together, in a batch or at catch-up.
       const checkpoint = { state, cursor }
       // The last value matches the checkpoint and is no longer live until a resume is ready.
@@ -3009,33 +3010,22 @@ export function createReducingJetStreamSessionSource<Value, State>(
     ? brokeredSubscriptionOptions(targetOptions, 'all')
     : targetOptions
 
-  return (accept, checkpoint) => {
-    let rebuilt = false
-    return openBatchReducingSession(
+  return (accept, checkpoint) =>
+    openBatchReducingSession(
       {
         runtime,
         subscriptionOptions,
-        ...(brokered ? { transport: brokeredJetStreamTransport(runtime, brokered) } : {}),
+        ...(brokered
+          ? {
+              transport: brokeredJetStreamTransport(runtime, brokered, checkpoint?.cursor.stream),
+            }
+          : {}),
         recovery,
         batchPolicy,
         scheduler,
         workBudget,
         resumable: true,
         resumeFrom: checkpoint,
-        // A kept cursor the stream can no longer serve rebuilds once from the configured start.
-        transformError: (error, rebuild) => {
-          if (
-            checkpoint !== undefined &&
-            !rebuilt &&
-            error instanceof JetStreamResumeError &&
-            (error.code === 'retention-gap' || error.code === 'checkpoint-epoch-mismatch')
-          ) {
-            rebuilt = true
-            rebuild()
-            return new Error(`${error.message}; rebuilding from the start`, { cause: error })
-          }
-          return error
-        },
         initialState: () => reducer.initial(),
         applyBatch: async (state, deliveries, work) => {
           work?.reset()
@@ -3050,7 +3040,6 @@ export function createReducingJetStreamSessionSource<Value, State>(
       },
       accept
     ) as ResumableJetStreamLease<Value, State>
-  }
 }
 
 function isBrokered<T extends { readonly transport?: unknown }>(
@@ -3071,6 +3060,7 @@ export function defineReducingJetStreamSession<Value, State>(
     ? JSON.stringify({
         kind: 'jetstream-brokered',
         heartbeatMs: validateBrokeredJetStreamTransport(effectiveOptions.transport),
+        scope: effectiveOptions.transport.scope,
         recovery: recoveryContract(effectiveOptions.recovery),
       })
     : sessionContract(effectiveOptions)

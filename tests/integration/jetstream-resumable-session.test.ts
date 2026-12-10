@@ -77,6 +77,11 @@ describe('resumable reducing JetStream sessions', () => {
     await publish('d', 'e')
     reduced.length = 0
     const second = registry.acquire(definition)
+    const shown: Chat[] = []
+    second.subscribe(() => {
+      const value = second.getSnapshot().value as Chat | undefined
+      if (value) shown.push(value)
+    })
     // The kept state, marked as replaying, before the new consumer delivers anything.
     expect(second.getSnapshot().value).toMatchObject({
       phase: 'replaying',
@@ -90,6 +95,11 @@ describe('resumable reducing JetStream sessions', () => {
       cursor: { sequence: 5 },
     })
     expect(reduced).toEqual([4, 5])
+    // Every value shown while resuming builds on the kept state; none starts empty.
+    expect(shown.map(({ data }) => data.slice(0, 3))).toEqual(
+      shown.map(() => ['a', 'b', 'c'])
+    )
+    expect(shown.length).toBeGreaterThan(0)
 
     await publish('f')
     await expect
@@ -129,6 +139,26 @@ describe('resumable reducing JetStream sessions', () => {
       data: ['x'],
       cursor: { sequence: 1 },
     })
+  })
+
+  it('resumes with nothing new after the kept cursor', async () => {
+    const { definition, publish, reduced, registry } = await fixture('resume-nothing-new')
+    await publish('a', 'b')
+    const first = registry.acquire(definition)
+    await first.ready
+    await first.release()
+
+    reduced.length = 0
+    const second = registry.acquire(definition)
+    await second.ready
+    expect(second.getSnapshot().value).toMatchObject({
+      phase: 'live',
+      data: ['a', 'b'],
+      cursor: { sequence: 2 },
+    })
+    expect(reduced).toEqual([])
+    await publish('c')
+    await expect.poll(() => (second.getSnapshot().value as Chat).data).toEqual(['a', 'b', 'c'])
   })
 
   it('keeps nothing from a session that never applied a delivery', async () => {
