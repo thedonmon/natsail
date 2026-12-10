@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 
-import { act, createElement } from 'react'
+import { act, createElement, Profiler } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type {
@@ -203,6 +203,70 @@ describe('React explicit-ack processor adapter', () => {
 
     await view.unmount()
     expect(close).toHaveBeenCalledOnce()
+    await view.sessions.close()
+  })
+
+  it('commits when phase, restarts or error change, not on every delivery notification', async () => {
+    let inspection = processorInspection()
+    const listeners = new Set<() => void>()
+    mocks.processJetStream.mockReturnValue({
+      ready: Promise.resolve(),
+      closed: new Promise(() => undefined),
+      close: async () => undefined,
+      inspect: () => inspection,
+      subscribe: (listener: () => void) => {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+    })
+    const notify = (patch: Partial<JetStreamProcessorInspection>) =>
+      act(async () => {
+        inspection = processorInspection({ ...inspection, ...patch })
+        for (const listener of listeners) listener()
+      })
+    let commits = 0
+
+    function ProcessorProbe() {
+      const snapshot = useNatsJetStreamProcessor(
+        'quiet-processor',
+        {
+          stream: 'EVENTS',
+          consumer: { mode: 'owned', name: 'quiet_processor' },
+          filter: 'events.>',
+          start: 'all',
+          decode: () => 'decoded',
+        },
+        async () => undefined
+      )
+      const error = snapshot.error instanceof Error ? `:${snapshot.error.message}` : ''
+      return createElement('output', null, `${snapshot.phase}:${snapshot.restarts}${error}`)
+    }
+
+    const view = await renderInProvider(
+      createElement(Profiler, { id: 'processor', onRender: () => (commits += 1) }, createElement(ProcessorProbe))
+    )
+    expect(view.container.textContent).toBe('live:0')
+    const commitsBeforeDeliveries = commits
+
+    // The processor notifies once on delivery and once on acknowledgement.
+    for (let sequence = 1; sequence <= 1_000; sequence += 1) {
+      await notify({ pendingAcknowledgements: 1, delivered: { consumer: sequence, stream: sequence } })
+      await notify({ pendingAcknowledgements: 0, acknowledged: { consumer: sequence, stream: sequence } })
+    }
+    expect(commits - commitsBeforeDeliveries).toBe(0)
+
+    await notify({ phase: 'error', error: new Error('handler failed') })
+    expect(view.container.textContent).toBe('error:0:handler failed')
+    expect(commits - commitsBeforeDeliveries).toBe(1)
+
+    await notify({ restarts: 1 })
+    expect(view.container.textContent).toBe('error:1:handler failed')
+
+    await notify({ error: new Error('handler failed again') })
+    expect(view.container.textContent).toBe('error:1:handler failed again')
+    expect(commits - commitsBeforeDeliveries).toBe(3)
+
+    await view.unmount()
     await view.sessions.close()
   })
 })

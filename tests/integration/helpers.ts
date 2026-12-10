@@ -16,7 +16,9 @@ const userPasswordServer = process.env.NATS_USER_PASSWORD_URL ?? 'nats://127.0.0
 const nkeyServer = process.env.NATS_NKEY_URL ?? 'nats://127.0.0.1:4226'
 const tlsServer = process.env.NATS_TLS_URL ?? 'tls://127.0.0.1:4227'
 const jwtServer = process.env.NATS_JWT_URL ?? 'nats://127.0.0.1:4228'
-const generatedFixtureRoot = new URL('../../.generated/nats-fixtures/', import.meta.url)
+// A variable base keeps Vite's web transform (jsdom tests) from rewriting this into an asset URL.
+const moduleUrl = import.meta.url
+const generatedFixtureRoot = new URL('../../.generated/nats-fixtures/', moduleUrl)
 const nkeySeedFile = fileURLToPath(new URL('nkey/client.seed', generatedFixtureRoot))
 const tlsCaFile = fileURLToPath(new URL('tls/server-cert.pem', generatedFixtureRoot))
 const jwtCredsFile = fileURLToPath(new URL('jwt/client.creds', generatedFixtureRoot))
