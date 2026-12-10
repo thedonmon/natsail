@@ -2408,11 +2408,10 @@ class RequestManyIterator<T> implements AsyncIterator<T, undefined>, RuntimeReso
       }
       const message = next!.value
       let value = decodePayload(this.options, message)
-      if (isPromiseLike(value)) {
-        value = (await untilClosed(Promise.resolve(value))) as T
-        if (signal.aborted) throw signal.reason
-        if (this.finished) return done
-      }
+      if (isPromiseLike(value)) value = (await untilClosed(Promise.resolve(value))) as T
+      // Also covers a synchronous decode that aborts or calls return() re-entrantly.
+      if (signal.aborted) throw signal.reason
+      if (this.finished) return done
       this.responses += 1
       if (this.options.until?.(value, message) || this.responses >= this.options.maxResponses) {
         this.finish(false)
