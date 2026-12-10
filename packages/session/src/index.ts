@@ -40,6 +40,11 @@ export interface SessionDefinition<T> {
   /** Stable description of every source option that affects delivery semantics. */
   readonly contract: string
   readonly source: SessionSource<T>
+  /**
+   * `false` closes this session when its last handle releases, even in a registry created with
+   * `retain`, and never resumes it from a kept checkpoint. Every acquire of a key must agree.
+   */
+  readonly retain?: false
 }
 
 export class SessionContractMismatchError extends Error {
@@ -205,6 +210,9 @@ export function defineSession<T>(definition: SessionDefinition<T>): SessionDefin
   if (definition.contract.length === 0) {
     throw new TypeError('Session definition contract must not be empty')
   }
+  if (definition.retain !== undefined && definition.retain !== false) {
+    throw new TypeError('Session definition retain must be false or omitted')
+  }
   return Object.freeze({ ...definition })
 }
 
@@ -280,9 +288,12 @@ export interface ResumableSessionReducer<Value, State, Cursor> {
   readonly cursorLost: (error: unknown) => boolean
 }
 
-/** One published state: `replaying` until the source lease is ready, then `live`. */
+/**
+ * One published state: `replaying` (from the start) or `resuming` (from a kept checkpoint) until
+ * the source lease is ready, then `live`.
+ */
 export interface ResumableReducedState<State, Cursor> {
-  readonly phase: 'replaying' | 'live'
+  readonly phase: 'replaying' | 'resuming' | 'live'
   readonly data: State
   /** The cursor of the newest delivery folded into `data`. */
   readonly cursor?: Cursor
@@ -346,7 +357,7 @@ export function createResumableReducingSessionSource<Value, State, Cursor>(
       closed.reject(error)
       void inner?.close().catch(() => undefined)
     }
-    const publish = async (phase: 'replaying' | 'live') => {
+    const publish = async (phase: ResumableReducedState<State, Cursor>['phase']) => {
       const next = pair
       try {
         await accept({
@@ -367,7 +378,7 @@ export function createResumableReducingSessionSource<Value, State, Cursor>(
       // Handed to `accept` synchronously, before the source can deliver, so a resumed value never
       // shows as live while the source is not ready. Later work and `drain` still wait for it.
       if (!stopped) {
-        const replaying = publish('replaying')
+        const replaying = publish(start === 'start' ? 'replaying' : 'resuming')
         pending = Promise.all([pending, replaying]).then(
           () => undefined,
           () => undefined
@@ -457,7 +468,7 @@ export function createResumableReducingSessionSource<Value, State, Cursor>(
             if (cursor === undefined) return undefined
             // The last value matches the checkpoint and is no longer live until a resume is ready.
             try {
-              await publish('replaying')
+              await publish('resuming')
             } catch {
               return undefined
             }
@@ -515,6 +526,8 @@ class SharedSession<T> {
     private readonly source: SessionSource<T>,
     private readonly events: SessionEventStream,
     private readonly telemetry: NatsailTelemetryReporter,
+    /** False when the definition opted out of the registry's `retain`. */
+    readonly retainable: boolean,
     /** A kept session to resume, or a closing session of this key that may still keep one. */
     resume?: KeptSession<T> | PendingKeptSession<T>
   ) {
@@ -576,6 +589,7 @@ class SharedSession<T> {
   /** True when closing now can keep a checkpoint: a validated, healthy, resumable lease. */
   get keepable(): boolean {
     return (
+      this.retainable &&
       this.contract !== undefined &&
       this.restartPromise === undefined &&
       this.snapshot.phase !== 'error' &&
@@ -992,6 +1006,7 @@ class DefaultSessionRegistry implements SessionRegistry {
     const key = typeof definitionOrKey === 'string' ? definitionOrKey : definitionOrKey.key
     const contract = typeof definitionOrKey === 'string' ? undefined : definitionOrKey.contract
     const source = typeof definitionOrKey === 'string' ? sourceArgument! : definitionOrKey.source
+    const retainable = typeof definitionOrKey === 'string' || definitionOrKey.retain !== false
 
     let session = this.sessions.get(key) as SharedSession<T> | undefined
     if (!session) {
@@ -1001,7 +1016,8 @@ class DefaultSessionRegistry implements SessionRegistry {
         source,
         this.eventStream,
         this.telemetry,
-        this.resumeFor<T>(key, contract)
+        retainable,
+        this.resumeFor<T>(key, contract, retainable)
       )
       this.sessions.set(key, session as SharedSession<unknown>)
       this.recordLifecycle('opened', 'connecting')
@@ -1018,11 +1034,13 @@ class DefaultSessionRegistry implements SessionRegistry {
           valueRevision: session.getSnapshot().valueRevision,
         })
       }
-    } else if (contract !== session.contract) {
+    } else if (contract !== session.contract || retainable !== session.retainable) {
+      const named = (value: string | undefined, keeps: boolean) =>
+        `${value ?? '<unvalidated>'}${keeps ? '' : ' (retain: false)'}`
       throw new SessionContractMismatchError(
         key,
-        session.contract ?? '<unvalidated>',
-        contract ?? '<unvalidated>'
+        named(session.contract, session.retainable),
+        named(contract, retainable)
       )
     }
     const cleanupTimer = this.cleanupTimers.get(key)
@@ -1159,13 +1177,15 @@ class DefaultSessionRegistry implements SessionRegistry {
   /** What a new session for this key resumes from, if anything. */
   private resumeFor<T>(
     key: string,
-    contract: string | undefined
+    contract: string | undefined,
+    retainable: boolean
   ): KeptSession<T> | PendingKeptSession<T> | undefined {
     if (this.options.retain === undefined) return undefined
+    const take = () => (retainable ? this.take<T>(key, contract) : undefined)
     const closing = this.closing.get(key)
     // The closing session may still keep a checkpoint; open after it rather than beside it.
-    if (closing) return { closed: closing, take: () => this.take<T>(key, contract) }
-    return this.take<T>(key, contract)
+    if (closing) return { closed: closing, take }
+    return take()
   }
 
   private take<T>(key: string, contract: string | undefined): KeptSession<T> | undefined {

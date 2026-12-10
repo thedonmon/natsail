@@ -14,7 +14,6 @@ import {
 } from './load-earlier.js'
 import {
   isStreamNotFoundError,
-  JetStreamResumeError,
   openBatchReducingSession,
   reducingBatchContractSuffix,
   reducingBatchPolicy,
@@ -63,8 +62,6 @@ export type WindowedJetStreamSessionOptions<T> = Omit<
     readonly recovery?: JetStreamSessionRecoveryOptions
     /** Shared delivery bounds for replay and live batches. */
     readonly batchPolicy?: NatsailBatchPolicy<JetStreamDelivery<T>>
-    /** Live batch time window. Defaults to 16ms; use 0 to disable time flushes. */
-    readonly liveBatchMs?: number
     /** Timer and monotonic clock for state batching when the default host scheduler is unsuitable. */
     readonly scheduler?: NatsailScheduler
   }
@@ -135,7 +132,6 @@ function prepareWindowedSession<T>(options: WindowedJetStreamSessionOptions<T>) 
     scanLimit: configuredScanLimit,
     codec,
     batchPolicy: configuredBatchPolicy,
-    liveBatchMs,
     scheduler,
     recovery = {},
     ...rest
@@ -156,10 +152,7 @@ function prepareWindowedSession<T>(options: WindowedJetStreamSessionOptions<T>) 
     throw new TypeError('A windowed JetStream session requires a NatsPayloadCodec')
   }
   validateRecovery(recovery)
-  const batchPolicy = reducingBatchPolicy<T>({
-    ...(configuredBatchPolicy === undefined ? {} : { batchPolicy: configuredBatchPolicy }),
-    ...(liveBatchMs === undefined ? {} : { liveBatchMs }),
-  })
+  const batchPolicy = reducingBatchPolicy<T>({ batchPolicy: configuredBatchPolicy })
   const subscriptionOptions: JetStreamSubscriptionOptions<T> = {
     ...rest,
     // A seeded checkpoint replaces this for 'tail'.
@@ -197,11 +190,9 @@ export function createWindowedJetStreamSessionSource<T>(
         batchPolicy,
         scheduler,
         workBudget: undefined,
-        transformError: (error, rebuild) => {
-          if (error instanceof JetStreamResumeError && error.code === 'retention-gap') {
-            rebuild()
-            return new Error(`${error.message}; rebuilding the window`, { cause: error })
-          }
+        // A lost cursor rebuilds the window from its start.
+        rebuildOnLostCursor: true,
+        transformError: (error) => {
           // The consumer reads stream info alongside the tail scan, so either can see it missing.
           if (start === 'tail' && isStreamNotFoundError(error)) {
             return new JetStreamDirectGetError(

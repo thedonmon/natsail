@@ -125,7 +125,7 @@ declare global {
       /** How each chat lease started: `'start'`, or the stream sequence it resumed after. */
       starts(): Array<'start' | number>
       /** Every chat value the session published, in order. */
-      published(): Array<{ phase: 'replaying' | 'live'; data: string[] }>
+      published(): Array<{ phase: 'replaying' | 'resuming' | 'live'; data: string[] }>
     }
   }
 }

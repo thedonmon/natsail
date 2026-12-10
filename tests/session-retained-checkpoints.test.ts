@@ -108,7 +108,7 @@ describe('resumable reducing session source', () => {
     const checkpoint = await suspended
     expect(checkpoint).toEqual({ state: ['a', 'b', 'c'], cursor: 3 })
     // The last value matches the checkpoint and no longer claims to be live.
-    expect(published.at(-1)).toEqual({ phase: 'replaying', data: ['a', 'b', 'c'], cursor: 3 })
+    expect(published.at(-1)).toEqual({ phase: 'resuming', data: ['a', 'b', 'c'], cursor: 3 })
     expect(chat.lease().close).toHaveBeenCalledOnce()
     await expect(lease.closed).resolves.toBeUndefined()
   })
@@ -157,7 +157,7 @@ describe('resumable reducing session source', () => {
     await chat.lease().deliver({ text: 'no cursor' })
 
     await expect(lease.suspend()).resolves.toEqual({ state: ['a'], cursor: 1 })
-    expect(published.at(-1)).toEqual({ phase: 'replaying', data: ['a'], cursor: 1 })
+    expect(published.at(-1)).toEqual({ phase: 'resuming', data: ['a'], cursor: 1 })
   })
 
   it('publishes values folded during replay before suspending so the checkpoint matches them', async () => {
@@ -170,7 +170,7 @@ describe('resumable reducing session source', () => {
     expect(published).toEqual([{ phase: 'replaying', data: [] }])
 
     await expect(lease.suspend()).resolves.toEqual({ state: ['a'], cursor: 1 })
-    expect(published.at(-1)).toEqual({ phase: 'replaying', data: ['a'], cursor: 1 })
+    expect(published.at(-1)).toEqual({ phase: 'resuming', data: ['a'], cursor: 1 })
   })
 
   it('fails the lease instead of hanging ready when a publish rejects', async () => {
@@ -211,7 +211,7 @@ describe('resumable reducing session source', () => {
 
     expect(chat.leases.map(({ start }) => start)).toEqual([{ after: 2 }])
     expect(published).toEqual([
-      { phase: 'replaying', data: ['a', 'b'], cursor: 2 },
+      { phase: 'resuming', data: ['a', 'b'], cursor: 2 },
       { phase: 'live', data: ['a', 'b'], cursor: 2 },
       { phase: 'live', data: ['a', 'b', 'c'], cursor: 3 },
     ])
@@ -310,7 +310,7 @@ describe('session registry retain', () => {
     expect(second.getSnapshot()).toMatchObject({
       phase: 'connecting',
       // The kept data shows at once, marked as replaying until the resumed source is ready.
-      value: { phase: 'replaying', data: ['a', 'b'], cursor: 2 },
+      value: { phase: 'resuming', data: ['a', 'b'], cursor: 2 },
     })
     expect(chat.lease().start).toEqual({ after: 2 })
     expect(registry.inspect().checkpoints).toEqual([])
@@ -357,6 +357,25 @@ describe('session registry retain', () => {
     registry.acquire({ ...chatDefinition(chat.source), key: 'three' })
     expect(chat.lease().start).toBe('start')
     await registry.close()
+  })
+
+  it('closes a definition that opts out of retain, and keeps every acquire of its key in agreement', async () => {
+    const chat = cursorSource()
+    const registry = createSessionRegistry({ retain: {} })
+    const definition = defineSession({ ...chatDefinition(chat.source), retain: false })
+    const first = registry.acquire(definition)
+    chat.lease().ready()
+    await first.ready
+    await chat.lease().deliver({ seq: 1, text: 'a' })
+    expect(() => registry.acquire(chatDefinition(chat.source))).toThrow('retain: false')
+
+    await first.release()
+    await flush()
+    expect(registry.inspect().checkpoints).toEqual([])
+    expect(chat.lease().close).toHaveBeenCalledOnce()
+    expect(() => defineSession({ ...definition, retain: true as unknown as false })).toThrow(
+      TypeError
+    )
   })
 
   it('discards a kept session acquired with another contract', async () => {
@@ -520,7 +539,7 @@ describe('session registry retain', () => {
 
     await first.release()
     const kept = registry.peek<Chat>('chat', 'chat:v1')
-    expect(kept).toMatchObject({ phase: 'connecting', value: { phase: 'replaying', data: ['a'] } })
+    expect(kept).toMatchObject({ phase: 'connecting', value: { phase: 'resuming', data: ['a'] } })
     // The same object until it changes, and peeking does not claim it.
     expect(registry.peek('chat', 'chat:v1')).toBe(kept)
     expect(registry.inspect().checkpoints).toHaveLength(1)

@@ -153,6 +153,13 @@ export class JetStreamCatchUpCancelledError extends Error {
 
 export type JetStreamDuplicateDeliveryPolicy = 'deliver' | 'drop' | 'error'
 
+/**
+ * Action for a payload the codec or decoder rejects. `error` (the default) ends the lease with
+ * `JetStreamDecodeError`. `skip` leaves the message out, reports a `decode-skipped` runtime
+ * diagnostic, and carries on.
+ */
+export type JetStreamDecodeFailurePolicy = 'error' | 'skip'
+
 export interface JetStreamSubscriptionBaseOptions {
   stream: string
   filter: string | readonly string[]
@@ -162,6 +169,8 @@ export interface JetStreamSubscriptionBaseOptions {
   inactiveThresholdMs?: number
   /** Action for a sequence at or behind the committed cursor. Defaults to `drop`. */
   duplicateDeliveryPolicy?: JetStreamDuplicateDeliveryPolicy
+  /** Action for a payload the codec rejects. Defaults to `error`. */
+  decodeFailurePolicy?: JetStreamDecodeFailurePolicy
   /** Resumes from and advances a durable application checkpoint. */
   resume?: JetStreamResumeOptions
 }
@@ -213,10 +222,11 @@ export type ReducingJetStreamSessionOptions<T> = JetStreamSubscriptionOptions<T>
   readonly resume?: never
   readonly transport?: never
   recovery?: JetStreamSessionRecoveryOptions
-  /** Shared delivery bounds used by batch-capable materializers and adapters. */
+  /**
+   * Bounds each batch the reducer folds. Defaults to 256 deliveries or 16ms, whichever comes
+   * first; `{ maxItems: 1 }` publishes every live delivery on its own.
+   */
   batchPolicy?: NatsailBatchPolicy<JetStreamDelivery<T>>
-  /** Legacy-friendly live time-window override. Defaults to 16ms; use 0 to disable time flushes. */
-  liveBatchMs?: number
   /** Timer and monotonic clock for state batching when the default host scheduler is unsuitable. */
   scheduler?: NatsailScheduler
   /** Cooperative serial reducer time slice. */
@@ -235,6 +245,11 @@ export interface BrokeredJetStreamSubscriptionOptions<T, Side = never> {
   transport: BrokeredJetStreamTransport<Side>
   codec: NatsPayloadCodec<T>
   signal?: AbortSignal
+  /**
+   * Action for a payload the codec rejects, or a side message whose `read` throws. Defaults to
+   * `error`.
+   */
+  decodeFailurePolicy?: JetStreamDecodeFailurePolicy
   /** The broker chooses the stream, filter, and start; it starts after the session's cursor. */
   readonly stream?: never
   readonly filter?: never
@@ -262,10 +277,15 @@ export type BrokeredReducingJetStreamSessionOptions<T, Side = never> = Omit<
 > &
   Pick<
     ReducingJetStreamSessionOptions<T>,
-    'batchPolicy' | 'liveBatchMs' | 'scheduler' | 'workBudget' | 'replayProgressMs'
+    'batchPolicy' | 'scheduler' | 'workBudget' | 'replayProgressMs'
   >
 
-export type JetStreamStatePhase = 'replaying' | 'live' | 'reconnecting'
+/**
+ * `replaying` builds state from the start and shows the initial state meanwhile. `resuming` shows
+ * a kept state while the session catches up after its cursor. `reconnecting` shows the last live
+ * state while the session recovers or rebuilds.
+ */
+export type JetStreamStatePhase = 'replaying' | 'resuming' | 'live' | 'reconnecting'
 
 export interface JetStreamStateSnapshot<State> {
   readonly phase: JetStreamStatePhase
@@ -1228,7 +1248,22 @@ class JetStreamSubscription<T> implements JetStreamLease<T> {
         try {
           value = decodeJetStreamPayload(this.options, message)
         } catch (error) {
-          markApplicationDeliveryFailure(new JetStreamDecodeError(message.subject, cursor, error))
+          const failure = new JetStreamDecodeError(message.subject, cursor, error)
+          if (this.options.decodeFailurePolicy !== 'skip') markApplicationDeliveryFailure(failure)
+          this.runtime[NATS_RUNTIME_ADAPTER].reportDiagnostic({
+            source: 'jetstream',
+            code: 'decode-skipped',
+            level: 'warning',
+            message: failure.message,
+            error: failure,
+            details: { subject: message.subject, sequence },
+          })
+          // Like a dropped duplicate, a skipped message still counts toward catch-up.
+          this.advanceInitialReplay()
+          if (replay === 'initial' && assignedInitial === this.initialPending) {
+            await this.batchControl?.flush()
+          }
+          continue
         }
         const delivery: JetStreamDelivery<T> = {
           value,
@@ -2299,6 +2334,14 @@ function validateSubscriptionOptions<T>(options: JetStreamSubscriptionOptions<T>
   ) {
     throw new TypeError('JetStream duplicateDeliveryPolicy must be deliver, drop, or error')
   }
+  validateDecodeFailurePolicy(options.decodeFailurePolicy)
+}
+
+/** @internal */
+export function validateDecodeFailurePolicy(policy: unknown): void {
+  if (policy !== undefined && policy !== 'error' && policy !== 'skip') {
+    throw new TypeError('JetStream decodeFailurePolicy must be error or skip')
+  }
 }
 
 function consumerAllocation(
@@ -2502,6 +2545,7 @@ export function sessionContract<T>(options: JetStreamSessionSourceOptions<T>): s
     start,
     inactiveThresholdMs: options.inactiveThresholdMs ?? null,
     duplicateDeliveryPolicy: options.duplicateDeliveryPolicy ?? 'drop',
+    decodeFailurePolicy: options.decodeFailurePolicy ?? 'error',
     maxBufferedMessages: options.maxBufferedMessages ?? null,
     maxBufferedBytes: options.maxBufferedBytes ?? null,
     resumeKey: options.resume?.key ?? null,
@@ -2605,22 +2649,12 @@ export type ReducingJetStreamSessionSource<Value, State> = (
 
 /** @internal */
 export function reducingBatchPolicy<T>(options: {
-  readonly batchPolicy?: NatsailBatchPolicy<JetStreamDelivery<T>>
-  readonly liveBatchMs?: number
+  readonly batchPolicy?: NatsailBatchPolicy<JetStreamDelivery<T>> | undefined
 }): Readonly<NatsailBatchPolicy<JetStreamDelivery<T>>> {
-  if (
-    options.liveBatchMs !== undefined &&
-    (!Number.isFinite(options.liveBatchMs) || options.liveBatchMs < 0)
-  ) {
-    throw new TypeError('JetStream liveBatchMs must be a finite non-negative number')
-  }
-  const { maxWaitMs: configuredMaxWaitMs, ...policy } = options.batchPolicy ?? {}
   return defineNatsailBatchPolicy({
-    ...policy,
+    ...options.batchPolicy,
     maxItems: options.batchPolicy?.maxItems ?? 256,
-    ...(options.liveBatchMs === 0
-      ? {}
-      : { maxWaitMs: options.liveBatchMs ?? configuredMaxWaitMs ?? 16 }),
+    maxWaitMs: options.batchPolicy?.maxWaitMs ?? 16,
   })
 }
 
@@ -2825,7 +2859,9 @@ export function openBatchReducingSession<
   let cursor: StreamCursor | undefined = resumeFrom?.cursor
   let replayDelivered = 0
   let restarts = 0
-  let publishedPhase: JetStreamStatePhase = 'replaying'
+  // A resumed session shows its kept state as `resuming` until it catches up.
+  const building: JetStreamStatePhase = config.resumeFrom ? 'resuming' : 'replaying'
+  let publishedPhase: JetStreamStatePhase = building
   let pending = Promise.resolve()
   const work =
     config.workBudget === undefined
@@ -2854,7 +2890,7 @@ export function openBatchReducingSession<
     const value = config.buildSnapshot(shown)
     const update = pending.then(() => {
       // A close, failure, or disconnect can land while an earlier snapshot is still applying.
-      if (phase === 'replaying') return accept(value)
+      if (phase === 'replaying' || phase === 'resuming') return accept(value)
       const now = publishablePhase()
       if (now === undefined || (phase === 'live' && now !== 'live')) return
       return accept(value)
@@ -2954,6 +2990,8 @@ export function openBatchReducingSession<
   const open = () => {
     const rebuilding = rebuildRequested || (rebuilds > 0 && !hydrated)
     if (rebuildRequested) {
+      // The last live state stays on screen while the rebuild catches up, as `reconnecting`.
+      if (hydrated && publishedPhase !== 'reconnecting') void publish('reconnecting')
       // A fresh checkpoint store makes the next attempt replay from the configured start.
       rebuildRequested = false
       rebuildImmediately = false
@@ -3062,7 +3100,7 @@ export function openBatchReducingSession<
     () => rebuildRequested && rebuildImmediately
   )
   // Publish only once validation and the runtime reservation succeeded.
-  void publish('replaying')
+  void publish(building)
 
   const unsubscribe = lease.subscribe(() => {
     const inspection = lease.inspect()
@@ -3143,7 +3181,7 @@ export function openBatchReducingSession<
     const checkpoint = { state, cursor, ...(handle === undefined ? {} : { handle }) }
     // The last value matches the checkpoint and is no longer live until a resume is ready.
     try {
-      await publish('replaying')
+      await publish('resuming')
     } catch {
       return undefined
     }
@@ -3188,9 +3226,9 @@ export function createReducingJetStreamSessionSource<Value, State, Side = never>
   const batchPolicy = reducingBatchPolicy(options)
   const brokered = options.transport
   if (brokered) validateBrokeredJetStreamTransport(brokered)
+  validateDecodeFailurePolicy(options.decodeFailurePolicy)
   const {
     batchPolicy: _batchPolicy,
-    liveBatchMs: _liveBatchMs,
     scheduler,
     workBudget,
     replayProgressMs,
@@ -3218,8 +3256,12 @@ export function createReducingJetStreamSessionSource<Value, State, Side = never>
               transport: brokeredJetStreamTransport(
                 runtime,
                 brokered as BrokeredJetStreamTransport<unknown>,
-                checkpoint?.cursor.stream,
-                checkpoint?.handle
+                {
+                  resumedStream: checkpoint?.cursor.stream,
+                  resumedHandle: checkpoint?.handle,
+                  decodeFailurePolicy: (options as BrokeredJetStreamSubscriptionOptions<Value>)
+                    .decodeFailurePolicy,
+                }
               ),
             }
           : {}),
@@ -3266,17 +3308,23 @@ function isBrokered<T extends { readonly transport?: unknown }>(
 export function defineReducingJetStreamSession<Value, State, Side = never>(
   runtime: NatsRuntime,
   key: string,
-  options:
+  options: (
     | ReducingJetStreamSessionOptions<Value>
-    | BrokeredReducingJetStreamSessionOptions<Value, Side>,
+    | BrokeredReducingJetStreamSessionOptions<Value, Side>
+  ) & {
+    /** `false` keeps this session out of a registry's `retain`. See `SessionDefinition.retain`. */
+    readonly retain?: false
+  },
   reducer: JetStreamStateReducer<Value, State, Side>
 ): SessionDefinition<JetStreamStateSnapshot<State>> {
-  const effectiveOptions = { ...options, recovery: options.recovery ?? {} }
+  const { retain, ...sourceOptions } = options
+  const effectiveOptions = { ...sourceOptions, recovery: options.recovery ?? {} }
   const target = isBrokered(effectiveOptions)
     ? JSON.stringify({
         kind: 'jetstream-brokered',
         heartbeatMs: validateBrokeredJetStreamTransport(effectiveOptions.transport),
         scope: effectiveOptions.transport.scope,
+        decodeFailurePolicy: effectiveOptions.decodeFailurePolicy ?? 'error',
         recovery: recoveryContract(effectiveOptions.recovery),
       })
     : sessionContract(effectiveOptions)
@@ -3284,6 +3332,7 @@ export function defineReducingJetStreamSession<Value, State, Side = never>(
     key,
     contract: `${target}|reducer:${reducer.scope}|${reducingBatchContractSuffix(reducingBatchPolicy(options), options.workBudget)}${options.replayProgressMs === undefined ? '' : `|progress:${options.replayProgressMs}`}`,
     source: createReducingJetStreamSessionSource(runtime, effectiveOptions, reducer),
+    ...(retain === undefined ? {} : { retain }),
   })
 }
 
@@ -3306,6 +3355,7 @@ export function createBrokeredJetStreamSessionSource<T, Side = never>(
   options: BrokeredJetStreamSessionSourceOptions<T, Side>
 ): BrokeredJetStreamSessionSource<T> {
   validateBrokeredJetStreamTransport(options.transport)
+  validateDecodeFailurePolicy(options.decodeFailurePolicy)
   const recovery = options.recovery ?? {}
   validateRecovery(recovery)
   const accept = options.side
@@ -3328,7 +3378,8 @@ export function createBrokeredJetStreamSessionSource<T, Side = never>(
     )
     const transport = brokeredJetStreamTransport(
       runtime,
-      options.transport as BrokeredJetStreamTransport<unknown>
+      options.transport as BrokeredJetStreamTransport<unknown>,
+      { decodeFailurePolicy: options.decodeFailurePolicy }
     )
     const attemptTransport: JetStreamTransport = {
       streamReader: () => transport.streamReader(),
@@ -3385,6 +3436,9 @@ function brokeredSubscriptionOptions<T>(
     start,
     codec: options.codec,
     ...(options.signal === undefined ? {} : { signal: options.signal }),
+    ...(options.decodeFailurePolicy === undefined
+      ? {}
+      : { decodeFailurePolicy: options.decodeFailurePolicy }),
     // Recovery attempts reopen after the last delivered sequence.
     resume: { key: 'logical-session', store: createMemoryCheckpointStore() },
   }

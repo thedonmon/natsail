@@ -117,18 +117,18 @@ Sharing works across adapters for definition-based APIs. Effect's `jetStreamEven
 
 ## Atomic replay and UI materialization
 
-`defineReducingJetStreamSession()` folds ordered deliveries into application state. It publishes `reducer.initial()` once as `replaying`, reduces the backlog without publishing, then publishes the full history once at catch-up as `live`. After that, each live batch publishes one reduced state. A history view therefore never renders a half-built transcript. Snapshots report `phase` (`replaying`, `reconnecting`, `live`), the last cursor, replay counts, and package restarts.
+`defineReducingJetStreamSession()` folds ordered deliveries into application state. It publishes `reducer.initial()` once as `replaying`, reduces the backlog without publishing, then publishes the full history once at catch-up as `live`. After that, each live batch publishes one reduced state. A history view therefore never renders a half-built transcript. Snapshots report `phase` (`replaying`, `resuming`, `reconnecting`, `live`), the last cursor, replay counts, and package restarts.
 
 ### Batching
 
 `NatsailBatchPolicy<T>` (core) is the one bounding vocabulary: `maxItems`, `maxBytes` (with `sizeOf`), `maxWaitMs`; at least one is required. A batch flushes at `maxItems`, before an item would exceed `maxBytes`, or `maxWaitMs` after its first item; one item larger than `maxBytes` fails with `NatsailBatchItemTooLargeError`. Completion flushes the partial batch and cancellation discards it; an applying batch always finishes.
 
-Reducing sessions accept `batchPolicy`, `liveBatchMs` (16 ms default, `0` disables the time window), `scheduler`, and `workBudget`. Replay applies in bounded batches, one at a time, with serial reducer calls; the cursor or checkpoint advances only after a batch applies. `workBudget: { yieldAfterMs, scheduler }` makes the reducer loop yield after each slice; use `natsailDefaultScheduler` for host timers.
+Reducing sessions accept `batchPolicy` (256 deliveries or 16 ms by default), `scheduler`, and `workBudget`. Replay applies in bounded batches, one at a time, with serial reducer calls; the cursor or checkpoint advances only after a batch applies. `workBudget: { yieldAfterMs, scheduler }` makes the reducer loop yield after each slice; use `natsailDefaultScheduler` for host timers.
 
 Each adapter applies the same policy in its own idiom:
 
 - React: `notifications: 'immediate' | 'microtask' | 'animation-frame'` on every session hook (`'animation-frame'` by default), plus `batchPolicy` on the reducer hooks.
-- RxJS: `observeNatsJetStreamState()` with `liveBatchMs` or `batchPolicy`, and the generic `batchWithPolicy(policy)` operator.
+- RxJS: `observeNatsJetStreamState()` with `batchPolicy`, `observeNatsJetStreamReplayProgress()`, and the generic `batchWithPolicy(policy)` operator.
 - Effect: `materializeJetStream()` reduces its own consumer in bounded batches (`batchPolicy`, `workBudget`). `jetStreamStates()` coalesces a shared reducing definition (`liveBatchWithin`).
 
 Batching limits application and rendering work. It does not make an unbounded reducer bounded or replace list virtualization.

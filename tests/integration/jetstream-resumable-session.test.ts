@@ -82,9 +82,9 @@ describe('resumable reducing JetStream sessions', () => {
       const value = second.getSnapshot().value as Chat | undefined
       if (value) shown.push(value)
     })
-    // The kept state, marked as replaying, before the new consumer delivers anything.
+    // The kept state, marked as resuming, before the new consumer delivers anything.
     expect(second.getSnapshot().value).toMatchObject({
-      phase: 'replaying',
+      phase: 'resuming',
       data: ['a', 'b', 'c'],
       cursor: { sequence: 3 },
     })

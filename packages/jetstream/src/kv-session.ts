@@ -10,7 +10,6 @@ import type {
 import { defineSession, type SessionDefinition } from '@natsail/session'
 
 import {
-  JetStreamResumeError,
   openBatchReducingSession,
   isStreamNotFoundError,
   reducingBatchContractSuffix,
@@ -77,8 +76,6 @@ export type KvSessionOptions<T> = {
   readonly recovery?: JetStreamSessionRecoveryOptions
   /** Shared batch bounds for replay reduction and live coalescing. */
   readonly batchPolicy?: Omit<NatsailBatchPolicy<unknown>, 'sizeOf'>
-  /** Live batch time window in milliseconds. Defaults to 16ms and must be positive. */
-  readonly liveBatchMs?: number
   /** Timer and monotonic clock for state batching when the default host scheduler is unsuitable. */
   readonly scheduler?: NatsailScheduler
   /** Cooperative serial reducer time slice. */
@@ -200,10 +197,6 @@ function prepareKvSession<T>(options: KvSessionOptions<T>) {
   }
   if (options.recovery) validateRecovery(options.recovery)
   validateBufferOptions(options)
-  // With no time window, live changes would wait for a full batch.
-  if (options.liveBatchMs === 0) {
-    throw new TypeError('JetStream KV liveBatchMs must be a positive number')
-  }
   if (
     options.duplicateDeliveryPolicy !== undefined &&
     !(['deliver', 'drop', 'error'] as const).includes(options.duplicateDeliveryPolicy)
@@ -212,17 +205,15 @@ function prepareKvSession<T>(options: KvSessionOptions<T>) {
   }
 
   const batchPolicy = reducingBatchPolicy<KvChange<T>>({
-    ...(options.batchPolicy === undefined
-      ? {}
-      : {
-          batchPolicy: {
+    batchPolicy:
+      options.batchPolicy === undefined
+        ? undefined
+        : {
             ...options.batchPolicy,
             ...(options.batchPolicy.maxBytes === undefined
               ? {}
               : { sizeOf: (delivery: JetStreamDelivery<KvChange<T>>) => delivery.value.bytes }),
           },
-        }),
-    ...(options.liveBatchMs === undefined ? {} : { liveBatchMs: options.liveBatchMs }),
   })
 
   const prefix = `$KV.${options.bucket}.`
@@ -323,17 +314,10 @@ export function createKvSessionSource<T>(
         batchPolicy,
         scheduler: options.scheduler,
         workBudget: options.workBudget,
-        transformError: (error, rebuild) => {
-          // On a busy bucket, retention drops superseded revisions behind the cursor.
-          // Replay the latest revision of each key into a new map instead of failing.
-          if (error instanceof JetStreamResumeError && error.code === 'retention-gap') {
-            rebuild()
-            return new Error(`${error.message}; replaying the bucket into a new map`, {
-              cause: error,
-            })
-          }
-          return mapKvStreamError(options.bucket, error)
-        },
+        // On a busy bucket, retention drops superseded revisions behind the cursor. Replay the
+        // latest revision of each key into a new map instead of failing.
+        rebuildOnLostCursor: true,
+        transformError: (error) => mapKvStreamError(options.bucket, error),
         initialState: () => {
           publishedWorkingMap = false
           return new Map<string, T>() as ReadonlyMap<string, T>

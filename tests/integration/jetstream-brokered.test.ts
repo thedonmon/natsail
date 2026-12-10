@@ -102,6 +102,8 @@ describe('brokered JetStream push consumers', () => {
       openAtCursor: false,
       /** Refuse every open for good with this reason. */
       refuse: undefined as string | undefined,
+      /** Give every consumer this name, as a broker that keeps one name per session does. */
+      consumerName: undefined as string | undefined,
       /** Serve another stream than the fixture's from the next open. */
       stream: undefined as string | undefined,
     }
@@ -149,6 +151,7 @@ describe('brokered JetStream push consumers', () => {
       }
       const deliverSubject = broker.deliverSubject ?? createInbox()
       const info = await manager.consumers.add(served, {
+        ...(broker.consumerName === undefined ? {} : { name: broker.consumerName }),
         deliver_subject: deliverSubject,
         ack_policy: AckPolicy.None,
         flow_control: true,
@@ -341,7 +344,7 @@ describe('brokered JetStream push consumers', () => {
 
     await setup.publish(4)
     const second = registry.acquire(definition)
-    expect(second.getSnapshot().value).toMatchObject({ phase: 'replaying', data: [1, 2, 3] })
+    expect(second.getSnapshot().value).toMatchObject({ phase: 'resuming', data: [1, 2, 3] })
     await second.ready
     expect(second.getSnapshot().value).toMatchObject({ phase: 'live', data: [1, 2, 3, 4] })
     expect(setup.broker.opens).toEqual([undefined, 3])
@@ -683,6 +686,56 @@ describe('brokered JetStream push consumers', () => {
     expect(received.map(({ cursor }) => cursor.sequence)).toEqual([3, 4])
   })
 
+  it('reads a broker that reuses one consumer name on fresh deliver subjects', async () => {
+    const setup = await fixture('brokered-reused-name')
+    setup.broker.consumerName = `vs_${crypto.randomUUID().slice(0, 8)}`
+    await setup.publish(1, 2)
+    const { lease, values } = deliveries(setup)
+    await lease.caughtUp
+    await setup.side({ reopen: true })
+    await expect.poll(() => setup.broker.opens).toEqual([undefined, 2])
+    await expect.poll(() => lease.inspect().phase).toBe('live')
+
+    await setup.publish(3)
+    await expect.poll(values).toEqual([1, 2, 3])
+  })
+
+  it('reports deliveries it drops from a closed consumer on a reused deliver subject', async () => {
+    const setup = await fixture('brokered-reused-subject')
+    setup.broker.consumerName = `vs_${crypto.randomUUID().slice(0, 8)}`
+    setup.broker.deliverSubject = createInbox()
+    await setup.publish(1)
+    const { lease } = deliveries(setup)
+    await lease.caughtUp
+    await setup.side({ reopen: true })
+    await expect.poll(() => setup.broker.opens).toEqual([undefined, 1])
+
+    // Without `consumer` in the reply, the same name on the same subject reads as the old consumer.
+    await setup.publish(2)
+    await expect
+      .poll(() =>
+        setup.events.filter(
+          (event) => event.type === 'diagnostic' && event.code === 'brokered-retired-delivery'
+        )
+      )
+      .toHaveLength(1)
+  })
+
+  it('skips payloads the codec rejects when asked, with a diagnostic', async () => {
+    const setup = await fixture('brokered-decode-skip')
+    await setup.publish(1)
+    await setup.client.publish(setup.subject, 'not json')
+    await setup.publish(3)
+    const { lease, values } = deliveries(setup, { decodeFailurePolicy: 'skip' })
+    await lease.caughtUp
+
+    expect(values()).toEqual([1, 3])
+    expect(lease.inspect()).toMatchObject({ phase: 'live', restarts: 0 })
+    expect(setup.events).toContainEqual(
+      expect.objectContaining({ code: 'decode-skipped', details: { subject: setup.subject, sequence: 2 } })
+    )
+  })
+
   it('ends the lease without a retry when the broker refuses for good', async () => {
     const setup = await fixture('brokered-refused')
     await setup.publish(1)
@@ -921,6 +974,10 @@ describe('brokered JetStream push consumers', () => {
       await setup.side({ restart: true })
       await expect.poll(() => setup.broker.opens).toEqual([undefined, undefined])
       await expect.poll(() => snapshots.at(-1)?.data).toEqual([1, 2, 3])
+      // The last live state stayed on screen as reconnecting while the rebuild caught up.
+      const rebuilding = snapshots.findIndex(({ phase }) => phase === 'reconnecting')
+      expect(snapshots[rebuilding]?.data).toEqual([1, 2, 'kept-until-restart', 3])
+      expect(snapshots.slice(rebuilding + 1).map(({ phase }) => phase)).not.toContain('replaying')
       expect(lease.inspect()).toMatchObject({ phase: 'live', restarts: 1 })
       expect(setup.broker.closeRequests.map(({ reason }) => reason)).toEqual(['reopen'])
     })
@@ -1031,6 +1088,68 @@ describe('brokered JetStream push consumers', () => {
       cleanups.unshift(() => unfolded.close().catch(() => undefined))
       await expect(unfolded.closed).rejects.toBeInstanceOf(TypeError)
       expect(unfolded.inspect().restarts).toBe(0)
+    })
+
+    it('skips a side message it cannot read when asked, with a diagnostic', async () => {
+      const setup = await fixture('brokered-side-skip')
+      await setup.publish(1)
+      const seen: Array<number | string> = []
+      const { lease } = deliveries(setup, {
+        decodeFailurePolicy: 'skip',
+        side: (value) => void seen.push(value),
+      })
+      await lease.caughtUp
+      setup.admin.publish(setup.broker.sideSubjects.at(-1)!, 'not json')
+      await setup.side({ side: 'after' })
+      await expect.poll(() => seen).toEqual(['after'])
+      expect(lease.inspect()).toMatchObject({ phase: 'live', restarts: 0 })
+      expect(setup.events).toContainEqual(expect.objectContaining({ code: 'decode-skipped' }))
+    })
+
+    it('paces a side subject that is a push consumer itself', async () => {
+      // Heartbeats slower than the test, so only flow control replies keep the backfill moving.
+      const setup = await fixture('brokered-side-push', 60_000)
+      const backfillStream = `BACKFILL_${crypto.randomUUID().replaceAll('-', '_').toUpperCase()}`
+      const backfillSubject = uniqueSubject('brokered-backfill')
+      await setup.manager.streams.add({
+        name: backfillStream,
+        subjects: [backfillSubject],
+        storage: StorageType.Memory,
+      })
+      cleanups.push(() => setup.manager.streams.delete(backfillStream).then(() => undefined))
+      const payload = 'x'.repeat(64 * 1024)
+      const count = 200
+      await Promise.all(
+        Array.from({ length: count }, () => setup.client.publish(backfillSubject, payload))
+      )
+      const transport: BrokeredJetStreamTransport<string> = {
+        ...setup.transport,
+        open: async (request) => {
+          // The broker serves backfill as a second push consumer with flow control.
+          const deliverSubject = createInbox()
+          request.listen(deliverSubject, ({ data }) => ({ side: String(data.length) }), {
+            kind: 'push-consumer',
+          })
+          await setup.manager.consumers.add(backfillStream, {
+            deliver_subject: deliverSubject,
+            ack_policy: AckPolicy.None,
+            flow_control: true,
+            idle_heartbeat: 60_000 * 1_000_000,
+            deliver_policy: DeliverPolicy.All,
+          })
+          return setup.transport.open(request)
+        },
+      }
+      const sides: string[] = []
+      const lease = createBrokeredJetStreamSessionSource(setup.runtime, {
+        transport,
+        codec: json,
+        side: (value) => void sides.push(value),
+      })(async () => undefined, 'start')
+      cleanups.unshift(() => lease.close().catch(() => undefined))
+
+      await expect.poll(() => sides.length, { timeout: 10_000 }).toBe(count)
+      expect(new Set(sides)).toEqual(new Set([String(payload.length)]))
     })
 
     it('closes the broker session when the lease ends after a reopen that never opened', async () => {

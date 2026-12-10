@@ -1,4 +1,4 @@
-import { asyncScheduler, distinctUntilChanged, filter, Observable } from 'rxjs'
+import { asyncScheduler, distinctUntilChanged, filter, map, Observable } from 'rxjs'
 import type { OperatorFunction, SchedulerLike, Subscription } from 'rxjs'
 
 import type {
@@ -239,45 +239,38 @@ export function observeNatsJetStreamReducer<State>(
 
 export interface NatsailJetStreamStateOptions<State = unknown> {
   /**
-   * Maximum time that subsequent cumulative live states are coalesced. The
-   * initial replaying and hydrated live states remain immediate. Defaults to
-   * 16ms; use 0 to observe every reduced live state.
+   * Bounds how subsequent cumulative live states are coalesced. The initial replaying and hydrated
+   * live states remain immediate. Defaults to 16ms; `{ maxItems: 1 }` emits every live state.
    */
-  readonly liveBatchMs?: number
-  /** Shared count/byte/time bounds for cumulative live presentation. */
   readonly batchPolicy?: NatsailBatchPolicy<JetStreamStateSnapshot<State>>
   /** Overrides the RxJS async scheduler, primarily for tests or custom hosts. */
   readonly scheduler?: SchedulerLike
 }
 
+/** How far a reducing session has got while it builds state. */
+export interface NatsailJetStreamReplayProgress {
+  readonly delivered: number
+  readonly remaining: number
+}
+
 /**
  * Emits cumulative reduced JetStream state without duplicate session-lifecycle
  * notifications. Replay and recovery phase changes are immediate; subsequent
- * live states are coalesced to one latest value per bounded render window.
+ * live states are coalesced to one latest value per bounded render window. A state that changes
+ * only replay progress is not emitted; observe it with `observeNatsJetStreamReplayProgress()`.
  */
 export function observeNatsJetStreamState<State>(
   registry: SessionRegistry,
   definition: SessionDefinition<JetStreamStateSnapshot<State>>,
   options: NatsailJetStreamStateOptions<State> = {}
 ): Observable<JetStreamStateSnapshot<State>> {
-  const liveBatchMs = options.liveBatchMs ?? options.batchPolicy?.maxWaitMs ?? 16
-  if (!Number.isFinite(liveBatchMs) || liveBatchMs < 0) {
-    throw new TypeError('NATSail RxJS liveBatchMs must be a finite non-negative number')
-  }
-
   const policy = defineNatsailBatchPolicy<JetStreamStateSnapshot<State>>(
-    options.liveBatchMs === 0
-      ? { maxItems: 1 }
-      : {
-          ...options.batchPolicy,
-          ...(options.liveBatchMs === undefined ? {} : { maxWaitMs: options.liveBatchMs }),
-          ...(options.batchPolicy === undefined && options.liveBatchMs === undefined
-            ? { maxWaitMs: 16 }
-            : {}),
-        }
+    options.batchPolicy ?? { maxWaitMs: 16 }
   )
-  const values = observeNatsSessionValues(registry, definition)
-  if (liveBatchMs === 0) return values
+  const values = observeNatsSessionValues(registry, definition).pipe(
+    distinctUntilChanged(sameExceptProgress)
+  )
+  if (policy.maxItems === 1) return values
   const scheduler = options.scheduler ?? asyncScheduler
 
   return new Observable((subscriber) => {
@@ -318,6 +311,42 @@ export function observeNatsJetStreamState<State>(
       source.unsubscribe()
     }
   })
+}
+
+/**
+ * Emits replay progress while a reducing session defined with `replayProgressMs` builds state,
+ * including a rebuild and a resume, and `undefined` otherwise. Emits only when progress changes.
+ */
+export function observeNatsJetStreamReplayProgress<State>(
+  registry: SessionRegistry,
+  definition: SessionDefinition<JetStreamStateSnapshot<State>>
+): Observable<NatsailJetStreamReplayProgress | undefined> {
+  return observeNatsSessionValues(registry, definition).pipe(
+    map(({ replay }) =>
+      replay.remaining === undefined || replay.remaining === 0
+        ? undefined
+        : { delivered: replay.delivered, remaining: replay.remaining }
+    ),
+    distinctUntilChanged(
+      (previous, next) =>
+        previous === next ||
+        (previous?.delivered === next?.delivered && previous?.remaining === next?.remaining)
+    )
+  )
+}
+
+/** True when `next` changes only replay progress. */
+function sameExceptProgress<State>(
+  previous: JetStreamStateSnapshot<State>,
+  next: JetStreamStateSnapshot<State>
+): boolean {
+  return (
+    previous === next ||
+    (previous.phase === next.phase &&
+      previous.data === next.data &&
+      previous.cursor === next.cursor &&
+      previous.restarts === next.restarts)
+  )
 }
 
 /**

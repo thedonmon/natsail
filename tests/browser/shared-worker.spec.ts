@@ -218,9 +218,9 @@ test.describe('a chat tab on a JetStream source', () => {
       physicalSourceCount: 1,
       subscriptionCount: 2,
     })
-    // The kept value stays replaying until the replayed batches are applied.
+    // The kept value stays resuming until the replayed batches are applied.
     expect((await published(first)).slice(before)).toEqual([
-      { phase: 'replaying', data: ['m1'] },
+      { phase: 'resuming', data: ['m1'] },
       { phase: 'live', data: messages(1, 6) },
     ])
   })
@@ -248,7 +248,7 @@ test.describe('a chat tab on a JetStream source', () => {
       subscriptionCount: 2,
     })
     expect((await published(first)).slice(before)).toEqual([
-      { phase: 'replaying', data: ['m1'] },
+      { phase: 'resuming', data: ['m1'] },
       { phase: 'live', data: messages(1, 11) },
     ])
 
@@ -294,7 +294,7 @@ test.describe('a chat tab on a JetStream source', () => {
     await expect(chat(tab)).toHaveText('live:live:')
     expect(await starts(tab)).toEqual(['start', 1, 'start'])
     expect((await published(tab)).slice(before)).toEqual([
-      { phase: 'replaying', data: ['m1'] },
+      { phase: 'resuming', data: ['m1'] },
       { phase: 'replaying', data: [] },
       { phase: 'live', data: [] },
     ])
