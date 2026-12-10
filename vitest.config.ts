@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url'
 
-import { defineConfig } from 'vitest/config'
+import { configDefaults, defineConfig } from 'vitest/config'
 
 const fromRoot = (path: string) => fileURLToPath(new URL(path, import.meta.url))
 
@@ -20,7 +20,26 @@ export default defineConfig({
     },
   },
   test: {
-    include: ['tests/**/*.test.ts'],
     testTimeout: 10_000,
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: 'default',
+          include: ['tests/**/*.test.ts'],
+          exclude: [...configDefaults.exclude, 'tests/**/*.gc.test.ts'],
+        },
+      },
+      {
+        // Memory tests need a real collector, so their workers start with --expose-gc.
+        extends: true,
+        test: {
+          name: 'gc',
+          include: ['tests/**/*.gc.test.ts'],
+          pool: 'forks',
+          execArgv: ['--expose-gc'],
+        },
+      },
+    ],
   },
 })
