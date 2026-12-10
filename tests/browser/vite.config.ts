@@ -16,6 +16,7 @@ export default defineConfig({
       input: {
         browser: fileURLToPath(new URL('./index.html', import.meta.url)),
         sharedWorker: fileURLToPath(new URL('./shared-worker.html', import.meta.url)),
+        pausedSession: fileURLToPath(new URL('./paused-session.html', import.meta.url)),
       },
     },
   },
@@ -28,6 +29,7 @@ export default defineConfig({
       '@natsail/checkpoints': fromRoot('packages/checkpoints/src/index.ts'),
       '@natsail/core': fromRoot('packages/core/src/index.ts'),
       '@natsail/jetstream': fromRoot('packages/jetstream/src/index.ts'),
+      '@natsail/react': fromRoot('packages/react/src/index.ts'),
       '@natsail/session': fromRoot('packages/session/src/index.ts'),
     },
   },

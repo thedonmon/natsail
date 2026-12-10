@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 
 test('releases a crashed tab while the surviving tab keeps receiving', async ({ context }) => {
   const first = await context.newPage()
@@ -107,4 +107,42 @@ test('shares one physical SessionSource across two tabs', async ({ context }) =>
   await Promise.all(
     [first, second].map((page) => page.evaluate(() => window.natsailBrowserBroker.close()))
   )
+})
+
+test('detaches a hidden tab while another keeps the source, then tears down after the last hides', async ({
+  context,
+}) => {
+  const first = await context.newPage()
+  const second = await context.newPage()
+  for (const page of [first, second]) {
+    await page.goto('/paused-session.html')
+    await expect(page.locator('html')).toHaveAttribute('data-natsail-paused-session-ready', 'true')
+    await expect(page.locator('output')).toHaveText('live:')
+  }
+  const stats = () => second.evaluate(() => window.natsailPausedSession.stats())
+  await expect.poll(stats).toMatchObject({ subscriptionCount: 2, physicalSourceCount: 1 })
+
+  const sessionPhase = (page: Page) =>
+    page.evaluate(() => window.natsailPausedSession.sessionPhase())
+
+  await first.evaluate(() => window.natsailPausedSession.setHidden(true))
+  await expect.poll(() => sessionPhase(first)).toBe('released')
+  await expect.poll(stats).toMatchObject({ subscriptionCount: 1, physicalSourceCount: 1 })
+  await second.evaluate(() => window.natsailPausedSession.publish('first-hidden'))
+  await expect(second.locator('output')).toHaveText('live:first-hidden')
+  await expect(first.locator('output')).toHaveText('live:')
+
+  await second.evaluate(() => window.natsailPausedSession.setHidden(true))
+  await expect.poll(stats).toMatchObject({
+    subscriptionCount: 0,
+    physicalSourceCount: 0,
+    activeConnectionCount: 0,
+  })
+
+  await first.evaluate(() => window.natsailPausedSession.setHidden(false))
+  await expect.poll(() => sessionPhase(first)).toBe('live')
+  await expect(stats()).resolves.toMatchObject({ subscriptionCount: 1, physicalSourceCount: 1 })
+  await first.evaluate(() => window.natsailPausedSession.publish('first-back'))
+  await expect(first.locator('output')).toHaveText('live:first-back')
+  await expect(second.locator('output')).toHaveText('live:first-hidden')
 })

@@ -14,7 +14,7 @@ import {
   type RuntimeResource,
   type SubscriptionLease,
 } from '@natsail/core'
-import { NatsProvider } from '@natsail/react'
+import { NatsProvider, type NatsProviderProps } from '@natsail/react'
 import { createSessionRegistry, type SessionRegistry, type SessionSource } from '@natsail/session'
 import { vi } from 'vitest'
 
@@ -181,18 +181,29 @@ export async function renderInProvider(
   {
     runtime = runtimeStub(),
     sessions = createSessionRegistry(),
-  }: { runtime?: NatsRuntime; sessions?: SessionRegistry } = {}
+    pauseWhenHidden,
+  }: {
+    runtime?: NatsRuntime
+    sessions?: SessionRegistry
+    pauseWhenHidden?: NatsProviderProps['pauseWhenHidden']
+  } = {}
 ) {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   const container = document.createElement('div')
   const root = createRoot(container)
   const render = (next: ReactElement) =>
     act(async () => {
-      root.render(createElement(NatsProvider, { runtime, sessions }, next))
+      root.render(createElement(NatsProvider, { runtime, sessions, pauseWhenHidden }, next))
       await Promise.resolve()
     })
   await render(element)
   return { container, runtime, sessions, render, unmount: () => act(async () => root.unmount()) }
+}
+
+/** Sets `document.visibilityState` and announces it the way a browser does on a tab switch. */
+export function setPageVisibility(state: DocumentVisibilityState): void {
+  Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => state })
+  document.dispatchEvent(new Event('visibilitychange'))
 }
 
 /** Multicast runtime events; every iterator sees every pushed event. */
