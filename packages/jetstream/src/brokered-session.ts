@@ -5,11 +5,12 @@ import {
   type NatsRuntimeEvent,
 } from '@natsail/core'
 
-import type {
-  JetStreamFeed,
-  JetStreamFeedMessage,
-  JetStreamStart,
-  JetStreamTransport,
+import {
+  JetStreamResumeError,
+  type JetStreamFeed,
+  type JetStreamFeedMessage,
+  type JetStreamStart,
+  type JetStreamTransport,
 } from './ordered-session.js'
 
 type CoreSubscription = ReturnType<NatsConnection['subscribe']>
@@ -45,6 +46,11 @@ export interface BrokeredJetStreamConsumer {
  * permission on `$JS.FC.>` for flow control replies.
  */
 export interface BrokeredJetStreamTransport {
+  /**
+   * Opens a consumer after `afterSequence`. When the stream no longer holds the message after it,
+   * reject with `JetStreamResumeError('retention-gap', ...)`; a resumed reducing session then
+   * rebuilds once from the start.
+   */
   open(request: BrokeredJetStreamOpenRequest): Promise<BrokeredJetStreamConsumer>
   /** Asks the broker to delete the consumer. A rejection is reported, not thrown. */
   close(consumer: { readonly deliverSubject: string }): Promise<void>
@@ -173,6 +179,8 @@ export function brokeredJetStreamTransport(
           signal,
         })
       } catch (error) {
+        // The broker says the stream no longer holds `afterSequence`.
+        if (error instanceof JetStreamResumeError) throw error
         throw new BrokeredJetStreamError('open-failed', 'The broker did not open a consumer', {
           cause: error,
         })

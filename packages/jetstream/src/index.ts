@@ -47,6 +47,8 @@ export {
   type JetStreamBufferOptions,
   type JetStreamCatchUp,
   type JetStreamCheckpointCoalescing,
+  type JetStreamReducerCheckpoint,
+  type ResumableJetStreamLease,
   type JetStreamDelivery,
   type JetStreamDuplicateDeliveryPolicy,
   type JetStreamHandler,
