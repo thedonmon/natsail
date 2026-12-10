@@ -62,6 +62,7 @@ What the page receives when it comes back depends on the source:
 
 - A JetStream session with a `resume` checkpoint store, such as `createIndexedDbCheckpointStore()`, continues after its saved cursor. It receives only the messages it missed, with no gap and no repeat.
 - A reducing JetStream session rebuilds its state from its configured start. Nothing is lost or applied twice, but the whole retained history is replayed.
+- A session from a registry created with `retain`, whose source is resumable, such as one built with `createResumableReducingSessionSource()`, shows its kept value from the hook's first render, even in a newly mounted component, and resumes after its checkpoint. Nothing is replayed from the start and the panel never shows an empty state. See [keeping closed sessions](https://github.com/thedonmon/natsail/blob/main/packages/session/README.md#keeping-closed-sessions-to-resume). Pass a definition with a contract; a bare key is never kept.
 - A Core subscription, or any other source without a checkpoint, misses every message published while it was released. That is fine for presence, typing indicators and other live state. Do not use it for chat history or anything else where a missed message matters.
 
 Through `@natsail/browser-broker`, a hidden tab detaches its leases the same way, but a returning tab attaches a new lease without a cursor and misses what was published while it was hidden. See the [browser broker guide](https://github.com/thedonmon/natsail/blob/main/packages/browser-broker/README.md).

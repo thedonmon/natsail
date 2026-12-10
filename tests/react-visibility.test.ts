@@ -4,7 +4,12 @@ import { act, createElement, Fragment } from 'react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { useNatsSession, type NatsSessionOptions } from '@natsail/react'
-import type { SessionSource } from '@natsail/session'
+import {
+  createResumableReducingSessionSource,
+  createSessionRegistry,
+  defineSession,
+  type SessionSource,
+} from '@natsail/session'
 
 import { renderInProvider, setPageVisibility } from './fixtures/fakes'
 
@@ -204,5 +209,60 @@ it('keeps the source while another panel on the same key is selected', async () 
   expect(view.sessions.inspect().sessions).toMatchObject([{ key: 'chat', references: 1 }])
   expect(view.container.textContent).toBe('sidebar:connecting:undefined|open:live:one|')
   expect(chat.counts).toEqual({ starts: 1, closes: 0 })
+  await view.unmount()
+})
+
+it('resumes a remounted panel from its kept value, never from an empty state', async () => {
+  const leases: Array<{ start: unknown; accept(text: string): Promise<void>; ready(): void }> = []
+  let seq = 0
+  const chat = defineSession({
+    key: 'chat',
+    contract: 'chat:v1',
+    source: createResumableReducingSessionSource<{ seq: number; text: string }, string[], number>(
+      (accept, start) => {
+        let ready!: () => void
+        const lease = {
+          ready: new Promise<void>((resolve) => (ready = resolve)),
+          closed: new Promise<void>(() => undefined),
+          close: async () => undefined,
+        }
+        leases.push({ start, accept: (text) => accept({ seq: ++seq, text }), ready })
+        return lease
+      },
+      {
+        initial: () => [],
+        reduce: (state, message) => [...state, message.text],
+        cursor: (message) => message.seq,
+        cursorLost: () => false,
+      }
+    ),
+  })
+  const shown: string[] = []
+  function Panel({ paused }: { paused: boolean }) {
+    const snapshot = useNatsSession(chat, { notifications: 'immediate', paused })
+    const text = snapshot.value?.data.join(',') ?? ''
+    shown.push(text)
+    return createElement('output', null, text)
+  }
+  const lease = () => leases.at(-1)!
+  const view = await renderInProvider(createElement(Panel, { paused: false }), {
+    sessions: createSessionRegistry({ retain: {} }),
+  })
+  await act(async () => lease().ready())
+  await act(async () => void (await lease().accept('one')))
+
+  // Unmount the panel, so the remounted one can only get the value from the registry's cache.
+  await view.render(createElement(Fragment))
+  expect(view.sessions.inspect().checkpoints).toMatchObject([{ key: 'chat' }])
+  const shownBeforeResume = shown.length
+
+  await view.render(createElement(Panel, { paused: false }))
+  expect(lease().start).toEqual({ after: 1 })
+  expect(view.container.textContent).toBe('one')
+  await act(async () => lease().ready())
+  await act(async () => void (await lease().accept('two')))
+
+  expect(view.container.textContent).toBe('one,two')
+  expect(shown.slice(shownBeforeResume)).not.toContain('')
   await view.unmount()
 })
